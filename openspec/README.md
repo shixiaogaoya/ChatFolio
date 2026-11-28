@@ -18,33 +18,53 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；底层核心探针拆分为 4 个独立小切片并行/按序推进。
+> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0 阶段底层核心能力先通过 4 个进行中的小切片推进，并规划 `init-ci` 与 M1–M4 共 15 个小切片按序演进。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| [add-db-decrypt](./changes/add-db-decrypt/proposal.md) | M0 核心底座 | `sqlcipher-decrypt` | `core-crypto` SQLCipher 4 并行增量解密、原子落盘与 `decrypt` 探针 | 进行中 |
-| [add-key-provider](./changes/add-key-provider/proposal.md) | M0 核心底座 | `key-provider` | `core-key` 最小权限只读扫 Key、HMAC 自检、DPAPI 缓存与 `providers/` 协议 | 进行中 |
-| [add-message-db](./changes/add-message-db/proposal.md) | M0 核心底座 | `message-db` | `core-db` 账号探测、`contact`/`session`/`message_*` 分片读取与 Zstd 解压 | 进行中 |
-| [add-media-decode](./changes/add-media-decode/proposal.md) | M0 核心底座 | `media-decode` | `core-media` V1/动态 V2 图片直解、WxAM 拆包降级与内嵌 SILK→WAV | 进行中 |
-| `init-tauri-shell` | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与设置持久化 | 规划中 |
-| `add-setup-wizard` | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 4 步引导初始化界面、自定义工作目录与错误诊断提示 | 规划中 |
-| `add-chat-viewer` | M2 浏览检索 | `message-db`、`media-decode` | 三栏聊天浏览器、`@tanstack/react-virtual` 虚拟滚动与自定义媒体协议 | 规划中 |
-| `add-fts-search` | M2 浏览检索 | `message-db` | 基于 SQLite FTS5 的本地全文检索与结果定位跳转 | 规划中 |
-| `add-html-export` | M3 离线导出 | `exporter` | 离线 HTML 资源目录导出（气泡、语音内嵌播放、引用跳转、时间轴） | 规划中 |
-| `add-data-export` | M3 离线导出 | `exporter` | Markdown 归档与带 `next_since` 增量游标的结构化 JSON 导出 | 规划中 |
+| [add-db-decrypt](./changes/add-db-decrypt/proposal.md) | M0 核心底座 | `sqlcipher-decrypt` | `core-crypto` SQLCipher 4 并行增量解密、运行期 `-wal` 帧解密合并、原子落盘与 `decrypt` 探针 | 进行中 |
+| [add-key-provider](./changes/add-key-provider/proposal.md) | M0 核心底座 | `key-provider` | `core-key` `KeySet` 模型（单主/Per-DB/离线 V2 兜底）、只读扫 Key、HMAC 自检、DPAPI 缓存与 `providers/` `stdin`/`stdout` JSON 协议 | 进行中 |
+| [add-message-db](./changes/add-message-db/proposal.md) | M0 核心底座 | `message-db` | `core-db` 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`、Zstd/XML 解码、`Emoji`/`MergedForward`/只读卡片与游标接口 | 进行中 |
+| [add-media-decode](./changes/add-media-decode/proposal.md) | M0 核心底座 | `media-decode` | `core-media` V1/动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包降级与内嵌 SILK v3 双入口转 WAV | 进行中 |
+| `init-ci` | M0 核心底座 | — | CI 自动执行 OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 规划中 |
+| `init-tauri-shell` | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与 `config.json` 持久化 | 规划中 |
+| `add-setup-wizard` | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 引导初始化界面、本机多账号切换、手动指定离线 `xwechat_files` 目录+手填密钥导入与错误诊断 | 规划中 |
+| `add-chat-viewer` | M2 浏览检索 | `message-db`、`media-decode` | 三栏聊天浏览器、`@tanstack/react-virtual` 虚拟滚动、合并转发/只读卡片渲染与媒体懒加载 | 规划中 |
+| `add-fts-search` | M2 浏览检索 | `message-db` | 独立 `fts.db` + Rust 轻量 CJK 单字与英数原词预分词写入 FTS5（1–2 字短词查询与游标增量追加） | 规划中 |
+| `add-sync-manager` | M2 浏览检索 | `sqlcipher-decrypt`、`message-db`、`media-decode` | 日常一键增量刷新（含 `-wal` 合并与游标同步）及媒体缓存统计与按需清理 | 规划中 |
+| `add-html-export` | M3 离线导出 | `exporter` | 纯 `file://` 双击直开按月/JSONP `<script>` 分片 HTML 导出、内容哈希去重 `assets/`、单/多/全账号与时间筛选及媒体携带开关 | 规划中 |
+| `add-data-export` | M3 离线导出 | `exporter` | 单/多选/全账号与时间区间筛选的 Markdown 归档及带 `next_since` 增量游标的结构化 JSON 导出 | 规划中 |
 | `add-ffmpeg-ci` | M4 构建更新 | `media-decode` | CI 构建期下载校验 LGPL 裁剪版 `ffmpeg` 并作为 Tauri sidecar 打包 | 规划中 |
 | `add-auto-updater` | M4 构建更新 | `updater` | 集成 `tauri-plugin-updater`、minisign 验签更新、代理与手动开关设置 | 规划中 |
+| `add-release-bundle` | M4 构建更新 | `updater` | Windows NSIS 安装版 + 免安装便携版（Portable ZIP）打包与公开首发脱敏核验 | 规划中 |
+
+## 工作目录统一布局
+
+所有运行期数据严格隔离于用户指定工作目录，不写入或锁定原始 `xwechat_files`；V1 同时支持本机多账号切换与手动指定离线目录加手填密钥导入：
+
+```text
+workspace/
+├── config.json                  # 全局配置（工作目录、当前账号、更新与代理偏好）
+├── providers/                   # 外部 KeyProvider 扩展目录（providers/*/provider.json）
+└── accounts/
+    └── <account_id>/            # 按账号隔离的本地数据目录
+        ├── db/                  # 解密后的数据库副本（含 -wal 帧解密合并）
+        ├── media-cache/         # 按内容哈希去重的本地解码媒体缓存
+        ├── fts.db               # 独立 SQLite FTS5 预分词检索库
+        ├── vault.dpapi          # Windows DPAPI 加密的 KeySet 缓存
+        └── manifest.json        # 账号来源、同步状态、增量游标与缓存元数据
+```
 
 ## 核心能力域（`openspec/specs/`）对照表
 
 | 能力域 ID | 中文名称 | 对应模块 | 职责边界 |
 | :--- | :--- | :--- | :--- |
-| `sqlcipher-decrypt` | 数据库增量解密 | `crates/core-crypto` | SQLCipher 4 逐库 PBKDF2-HMAC-SHA512 派生、AES-256-CBC 解密、增量跳过与原子落盘 |
-| `key-provider` | 密钥获取与保险库 | `crates/core-key` | 只读内存扫描、手动填 Key、`providers/` 本地 CLI 协议、HMAC 自检与 DPAPI 加密缓存 |
-| `message-db` | 聊天库读取与检索 | `crates/core-db` | 微信 4.x 分片库读取、跨分片发送者解析、Zstd/XML/Protobuf 解析与 FTS5 搜索索引 |
-| `media-decode` | 媒体离线解码 | `crates/core-media` | V1 与动态 V2 图片离线派生、WxAM 拆包交 `ffmpeg` 与缩略图降级、内嵌 SILK→WAV 转码 |
-| `exporter` | 离线归档导出 | `crates/core-export` | HTML 离线资源包、Markdown 归档、结构化 JSON（游标增量）导出 |
-| `updater` | 签名检查与更新 | `src-tauri` | 基于 `tauri-plugin-updater` 的 GitHub Releases 检查、minisign 验签与代理/开关控制 |
+| `sqlcipher-decrypt` | 数据库增量解密 | `crates/core-crypto` | SQLCipher 4 逐库 PBKDF2-HMAC-SHA512 派生、AES-256-CBC 并行增量解密、运行期 `-wal` 帧解密合并与原子落盘 |
+| `key-provider` | 密钥获取与保险库 | `crates/core-key` | 统一 `KeySet` 模型（单主/Per-DB/离线 V2 兜底）、只读内存扫描、手动填 Key、`providers/*/provider.json`（`stdin`/`stdout` JSON）、HMAC 自检与 `vault.dpapi` |
+| `message-db` | 聊天库读取与检索 | `crates/core-db` | 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`，Zstd/XML 解码、`Emoji`（仅本地缓存）/`MergedForward`/只读卡片及独立 `fts.db` 预分词检索 |
+| `media-decode` | 媒体离线解码 | `crates/core-media` | V1 异或与动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包交外部 LGPL `ffmpeg` 与缩略图降级、内嵌 SILK v3 双入口（内存 BLOB/文件）直转 WAV |
+| `exporter` | 离线归档导出 | `crates/core-export` | 单/多选/全账号与时间区间导出：`file://` 按月/JSONP 分片 HTML（哈希去重 `assets/` 与媒体开关）、Markdown 归档、游标 JSON |
+| `updater` | 签名检查与发布 | `src-tauri` | 基于 `tauri-plugin-updater` 的 GitHub Releases 检查、minisign 验签、代理/开关控制，以及 NSIS / Portable ZIP 发布核验 |
 
 ## 常用校验与工作流命令
 

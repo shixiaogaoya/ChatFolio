@@ -13,15 +13,21 @@
 
 ```text
 crates/
-├── core-crypto   # SQLCipher 4 并行增量解密、PBKDF2/HMAC 校验、原子落盘
-├── core-key      # 只读扫描、手动导入、providers/ 本地 CLI 协议、DPAPI 缓存
-├── core-db       # 微信 4.x 分片数据库读取、Zstd/XML 解码、FTS5 搜索索引
-├── core-media    # V1/动态V2 图片解密、WxAM 拆包交 ffmpeg、内嵌 SILK→WAV
-├── core-export   # HTML 离线目录 / Markdown / 游标 JSON 导出
+├── core-crypto   # SQLCipher 4 并行增量解密、-wal 帧解密合并、PBKDF2/HMAC 校验、原子落盘
+├── core-key      # KeySet（单主/Per-DB/离线 V2 兜底）、只读扫描、手填、providers/ JSON 协议、vault.dpapi
+├── core-db       # contact/session/message_*/media_*/head_image/hardlink 读取、Zstd/XML/卡片解码、独立 fts.db 检索
+├── core-media    # V1/动态 V2 校验解密、WxAM(wxgf) 拆包交 ffmpeg 与缩略图降级、内嵌 SILK v3 双入口转 WAV
+├── core-export   # file:// 分片 HTML（哈希去重 assets/ 与媒体开关）/ Markdown / 游标 JSON 导出
 └── cli           # 轻量 CLI 探针与自检入口（memotrace-cli）
 src-tauri/        # （init-tauri-shell 引入）Tauri v2 宿主、updater 与 ffmpeg sidecar
 src/              # （init-tauri-shell 引入）React + TypeScript + Vite + Tailwind + shadcn/ui
 ```
+
+## 统一工作目录布局
+
+- `workspace/config.json`：全局配置；`workspace/providers/`：外部 `KeyProvider` 扩展（`providers/*/provider.json`，`stdin`/`stdout` JSON，禁命令行传密钥）。
+- `workspace/accounts/<account_id>/`：按账号隔离存放 `db/`、`media-cache/`、`fts.db`、`vault.dpapi` 与 `manifest.json`。
+- V1 同时支持“本机多账号切换”与“手动指定离线 `xwechat_files` 目录 + 手填密钥导入”。
 
 ## 五条不可妥协红线
 

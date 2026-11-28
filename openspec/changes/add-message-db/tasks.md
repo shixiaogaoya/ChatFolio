@@ -1,16 +1,18 @@
 # 任务清单：add-message-db
 
-## 1. 账号探测与只读数据库连接
+## 1. 多账号探测与账号隔离只读连接
 
-- [ ] 1.1 实现 Windows 默认及注册表/配置路径下的 `xwechat_files` 账号目录自动探测
-- [ ] 1.2 在 `core-db` 接入 `rusqlite`（bundled）只读打开解密后的 `contact.db`、`session.db` 与多片 `message_*.db`
+- [ ] 1.1 实现 Windows 默认、注册表及配置路径下的多账号 `xwechat_files` 自动探测，并支持手动指定离线 `xwechat_files` 备份目录只读引用
+- [ ] 1.2 在 `core-db` 接入 `rusqlite`（bundled）以 `SQLITE_OPEN_READ_ONLY` 只读打开 `accounts/<account_id>/db/` 下的明文库并探测表结构兼容性
 
-## 2. 分片读取与发送者解析
+## 2. 分片聊天库与附属库完整读取
 
-- [ ] 2.1 实现联系人与会话列表查询，支持跨 `message_*.db` 分片按时间游标分页读取消息
-- [ ] 2.2 实现分片级 `Name2Id` 与联系人表联合解析，准确还原群聊消息发送者与 `is_self` 方向
+- [ ] 2.1 实现 `contact.db`、`session.db` 与多片 `message_*.db` 聚合查询，支持按 `(timestamp, local_id)` 分页及分片级 `Name2Id` 发送者解析（补齐 `sender_id`、`sender_name` 与 `is_self`）
+- [ ] 2.2 实现附属库读取：`media_*.db`（提取内嵌语音 SILK BLOB 字节供 `core-media` 内存直转 WAV）、`head_image.db`（读取联系人本地头像缓存）与 `hardlink.db`（解析图片/视频/文件附件本地磁盘映射），严禁联网请求微信 CDN
+- [ ] 2.3 为独立检索切片 `add-fts-search` 暴露稳定的 `(shard, local_id)` 顺序遍历与增量游标接口（本切片不构建 FTS5 索引）
 
-## 3. 消息解压、合成测试与 CLI 探针
+## 3. 扩展消息解析、合成测试与 CLI 探针
 
-- [ ] 3.1 接入 `zstd` 与 `quick-xml`，解压压缩消息体并提取文本、图片、语音、视频、文件、引用与链接元数据
-- [ ] 3.2 编写纯代码合成明文库回归测试，并在 `memotrace-cli` 提供 `inspect-db` 探针验证真实解密库读取
+- [ ] 3.1 接入 `zstd` 与 XML/Protobuf 解析，解压消息体并覆盖文本、图片、语音、视频、文件、引用、链接、`Emoji`（仅本地缓存）、`MergedForward` 嵌套递归展开及红包/转账/通话/位置/小程序只读信息卡片摘要；未知扩展类型保留原始类型码并退化为可读摘要
+- [ ] 3.2 扩充纯代码合成明文测试库生成基线（包含 `media_*.db`、`head_image.db`、`hardlink.db` 及合并转发/只读卡片用例）与回归单元测试
+- [ ] 3.3 完善 `memotrace-cli inspect-db` 探针，支持按账号工作目录读取并展示附属库状态与富消息摘要
