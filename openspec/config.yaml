@@ -1,0 +1,24 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  项目：MemoTrace 社区开源重写版（Windows 10/11 + 微信 4.x，Tauri v2 + Rust Workspace + React/TS/Tailwind/shadcn/ui）。
+  命名规范：OpenSpec 变更目录名严格采用 <init|add|fix|refactor>-<1~2词> 小切片英文 kebab-case 命名（例如 add-db-decrypt、add-key-provider、init-tauri-shell、fix-wxam-header）；禁止把整个大阶段堆进单个变更。
+  语言规范：所有 OpenSpec 文档标题与正文一律使用精简中文；为兼容 OpenSpec 严格校验，spec.md 中的结构关键字（## Purpose、## ADDED Requirements、### Requirement:、#### Scenario:、**WHEN**、**THEN**、MUST/SHALL）保持规范写法，并在 openspec/README.md 维护对照表。
+  红线：
+  1. crates/core-* 严格零 HTTP/网络依赖；仅 src-tauri 允许通过 tauri-plugin-updater 检查更新。
+  2. 对微信 xwechat_files 源目录保持严格只读，不修改原文件、不注入用户正在运行的微信进程。
+  3. 进程扫描仅申请 PROCESS_VM_READ | PROCESS_QUERY_INFORMATION 最小权限，禁止 PROCESS_ALL_ACCESS。
+  4. 严禁真实 wxid、真实密钥、kvcomm 统计文件、真实 .db/.dat 或大体积二进制（如 ffmpeg.exe）进入 Git 仓库。
+  5. 裁剪版 LGPL ffmpeg 仅在 CI 构建阶段下载并校验 SHA256 后作为 sidecar 注入安装包。
+
+rules:
+  proposal:
+    - 每个变更必须聚焦单一可独立验证和归档的小切片，严格使用 <init|add|fix|refactor>-<1~2词> 命名。
+    - 使用精简中文说明动机、范围与影响，明确列出不做的边界。
+  specs:
+    - 每个 Requirement 正文必须包含 MUST 或 SHALL 关键字，并至少附带一个包含 **WHEN** 与 **THEN** 的 Scenario。
+  design:
+    - 聚焦当前小切片的模块边界、数据流、错误恢复与合规隔离，不贴大段伪代码。
+  tasks:
+    - 按可独立验证的原子任务拆分，每项尽量对应单一 crate 或单一验证目标。

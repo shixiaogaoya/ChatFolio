@@ -1,0 +1,11 @@
+[package]
+name = "memotrace-core-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "微信 4.x V1/动态V2 图片解密、WxAM 拆包与 SILK 语音解码模型"
+
+[lints]
+workspace = true

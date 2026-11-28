@@ -1,0 +1,18 @@
+[package]
+name = "memotrace-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "MemoTrace M0 底层探针与环境自检命令行工具"
+
+[dependencies]
+memotrace-core-crypto = { path = "../core-crypto" }
+memotrace-core-db = { path = "../core-db" }
+memotrace-core-export = { path = "../core-export" }
+memotrace-core-key = { path = "../core-key" }
+memotrace-core-media = { path = "../core-media" }
+
+[lints]
+workspace = true

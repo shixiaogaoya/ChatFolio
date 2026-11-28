@@ -1,0 +1,46 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Node / 前端 / Tauri
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*.exe
+
+# 裁剪版外部工具与打包产物（严禁入库）
+*.exe
+*.dll
+*.msi
+*.nsis
+*.zip
+*.7z
+
+# 微信个人隐私数据与密钥（严禁入库）
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.dat
+*.silk
+*.amr
+*.key
+*.pem
+*key*.txt
+recovered_key*
+wechat_db_key*
+kvcomm/
+xwechat_files/
+db_storage/
+local-data/
+test-data/
+providers/*/
+
+# 环境与编辑器临时文件
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,11 @@
+[package]
+name = "memotrace-core-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "微信 4.x 解密数据库读取、分片拼接、消息解析与检索模型"
+
+[lints]
+workspace = true
