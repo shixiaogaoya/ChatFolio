@@ -1,0 +1,15 @@
+[package]
+name = "memotrace-core-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "离线 HTML 目录、Markdown 与增量游标 JSON 导出模型"
+
+[dependencies]
+memotrace-core-db = { path = "../core-db" }
+memotrace-core-media = { path = "../core-media" }
+
+[lints]
+workspace = true

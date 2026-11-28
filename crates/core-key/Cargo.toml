@@ -1,0 +1,14 @@
+[package]
+name = "memotrace-core-key"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "微信 4.x 只读密钥扫描、DPAPI 保险库与外部 KeyProvider CLI 协议"
+
+[dependencies]
+memotrace-core-crypto = { path = "../core-crypto" }
+
+[lints]
+workspace = true
