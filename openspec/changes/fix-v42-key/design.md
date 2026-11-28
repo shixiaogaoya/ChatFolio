@@ -34,4 +34,4 @@
 
 - **微信后续小版本偏移或掩码漂移**：所有结构偏移与掩码均收敛在 `ScanRuleSet::config_cipher_rules` 列表中，可按版本追加多条规则依次尝试；全未命中时自动回退旧版扫描或返回 `SCAN_NOT_FOUND` 并引导手动导入 / 外部 `KeyProvider`。
 - **微信运行期 `-wal` 并发写入竞争**：保持既有的源库解密前后元数据快照校验与临时文件原子重命名机制，遇到源库并发变更安全中止刷新并保留已有可用明文副本。
-- **微信私有 FTS5 分词器虚表（`MMFtsTokenizer`）**：`*_fts.db` 包含依赖微信私有分词器的 FTS5 虚表，标准 SQLite 全库 `PRAGMA quick_check;` 会报错 `no such tokenizer: MMFtsTokenizer`；此时自动回退对全部实体 B-tree 表（含 FTS5 影子表）逐表执行 `PRAGMA quick_check("<table>")` 并校验 `sqlite_master` 可读性，在不放松页完整性检查的前提下保证全库可正常解密落盘。
+- **微信私有 FTS5 分词器虚表（`MMFtsTokenizer`）**：`*_fts.db` 包含依赖微信私有分词器的 FTS5 虚表，标准 SQLite 全库 `PRAGMA quick_check;` 会报错 `no such tokenizer: MMFtsTokenizer`；此时在工作目录内创建独占临时副本（绝不触碰源目录），将副本页头调整为回滚模式并仅剥离 `sqlite_master` 中 `rootpage = 0` 的虚表定义行后，对副本执行全库 `PRAGMA quick_check;` 并在退出或出错时立即删除副本，从而在不实例缺失扩展的前提下完整保留孤立页、共享页与 freelist 等整库结构检查。

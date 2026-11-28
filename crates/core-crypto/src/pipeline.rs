@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -599,8 +599,9 @@ fn is_target_sqlite_header_valid(target_db: &Path) -> bool {
 /// 校验明文临时文件头 16 字节与只读 `PRAGMA quick_check` / `sqlite_master` 冒烟查询。
 ///
 /// 若数据库包含依赖第三方私有分词器/扩展的虚表（如微信 `MMFtsTokenizer` 触发
-/// `no such tokenizer`），则降级对全部实体 B-tree 表（含 FTS5 影子表）逐表执行 `PRAGMA quick_check`，
-/// 确保在不放松页完整性校验的前提下兼容私有虚表库。
+/// `no such tokenizer`），则在工作目录内创建一个独占临时副本（占用约等于源明文库大小的临时磁盘空间，
+/// 验证结束或出错时由 RAII 守卫立即删除），仅剥离 `sqlite_master` 中 `rootpage = 0` 的虚表定义行后
+/// 对副本执行全库 `PRAGMA quick_check;`，保留孤立页、共享页与 freelist 等整库结构完整性检查，绝不触碰源目录。
 pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<(), CryptoError> {
     if !is_target_sqlite_header_valid(db_path) {
         return Err(CryptoError::QuickCheckFailed {
@@ -609,23 +610,28 @@ pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<
         });
     }
 
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
-
-    match run_pragma_quick_check(&conn, "PRAGMA quick_check;", rel_label) {
-        Ok(()) => {}
-        Err(err) if is_missing_vtable_extension_error(&err) => {
-            verify_real_tables_quick_check(&conn, rel_label)?;
-        }
-        Err(err) => return Err(err),
-    }
-
-    let _table_count: i64 = conn
-        .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+    let need_vtable_fallback = {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
         .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+
+        match run_pragma_quick_check(&conn, "PRAGMA quick_check;", rel_label) {
+            Ok(()) => {
+                let _table_count: i64 = conn
+                    .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+                    .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+                false
+            }
+            Err(err) if is_missing_vtable_extension_error(&err) => true,
+            Err(err) => return Err(err),
+        }
+    };
+
+    if need_vtable_fallback {
+        verify_global_quick_check_without_vtables(db_path, rel_label)?;
+    }
 
     Ok(())
 }
@@ -672,34 +678,98 @@ fn is_missing_vtable_extension_error(err: &CryptoError) -> bool {
         || lower.contains("vtable constructor failed:")
 }
 
-fn verify_real_tables_quick_check(conn: &Connection, rel_label: &str) -> Result<(), CryptoError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT name FROM sqlite_master
-             WHERE type = 'table'
-               AND (sql IS NULL OR lower(ltrim(sql)) NOT LIKE 'create virtual table%');",
+struct ScratchDbGuard {
+    path: PathBuf,
+}
+
+impl Drop for ScratchDbGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut sidecar = OsString::from(self.path.as_os_str());
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+}
+
+fn copy_db_to_scratch_with_rollback_header(
+    db_path: &Path,
+    scratch_path: &Path,
+    mut scratch_file: File,
+) -> Result<(), CryptoError> {
+    let mut src_file = OpenOptions::new().read(true).open(db_path).map_err(|err| {
+        CryptoError::io(format!("打开明文临时库失败: {}", db_path.display()), &err)
+    })?;
+    std::io::copy(&mut src_file, &mut scratch_file).map_err(|err| {
+        CryptoError::io(
+            format!("复制冒烟检测副本失败: {}", scratch_path.display()),
+            &err,
+        )
+    })?;
+
+    scratch_file
+        .seek(SeekFrom::Start(18))
+        .map_err(|err| CryptoError::io("定位副本页头 WAL 标志位失败", &err))?;
+    let mut mode_bytes = [0_u8; 2];
+    scratch_file
+        .read_exact(&mut mode_bytes)
+        .map_err(|err| CryptoError::io("读取副本页头 WAL 标志位失败", &err))?;
+    if mode_bytes[0] == 2 || mode_bytes[1] == 2 {
+        scratch_file
+            .seek(SeekFrom::Start(18))
+            .map_err(|err| CryptoError::io("回退定位副本页头 WAL 标志位失败", &err))?;
+        scratch_file
+            .write_all(&[1_u8, 1_u8])
+            .map_err(|err| CryptoError::io("改写副本页头为回滚日志模式失败", &err))?;
+    }
+    scratch_file
+        .flush()
+        .map_err(|err| CryptoError::io("刷新冒烟检测副本失败", &err))?;
+    Ok(())
+}
+
+fn verify_global_quick_check_without_vtables(
+    db_path: &Path,
+    rel_label: &str,
+) -> Result<(), CryptoError> {
+    let (scratch_path, scratch_file) = create_exclusive_temp_file(db_path, "smoke")?;
+    let guard = ScratchDbGuard { path: scratch_path };
+    copy_db_to_scratch_with_rollback_header(db_path, &guard.path, scratch_file)?;
+
+    {
+        let rw_conn = Connection::open_with_flags(
+            &guard.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
-
-    let mut table_names = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|err| CryptoError::Sqlite(err.to_string()))?
-    {
-        let name: String = row
-            .get(0)
+        let _journal_mode: String = rw_conn
+            .query_row("PRAGMA journal_mode = OFF;", [], |row| row.get(0))
             .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
-        table_names.push(name);
+        rw_conn
+            .execute_batch(
+                "PRAGMA writable_schema = ON;
+                 DELETE FROM sqlite_master
+                  WHERE type = 'table'
+                    AND rootpage = 0
+                    AND lower(ltrim(sql)) LIKE 'create virtual table%';
+                 PRAGMA writable_schema = OFF;",
+            )
+            .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
     }
 
-    for table in table_names {
-        let escaped = table.replace('"', "\"\"");
-        let pragma_sql = format!("PRAGMA quick_check(\"{escaped}\");");
-        run_pragma_quick_check(conn, &pragma_sql, rel_label)?;
+    {
+        let ro_conn = Connection::open_with_flags(
+            &guard.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+        run_pragma_quick_check(&ro_conn, "PRAGMA quick_check;", rel_label)?;
+        let _table_count: i64 = ro_conn
+            .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+            .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
     }
+
     Ok(())
 }
 
