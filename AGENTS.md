@@ -48,3 +48,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p memotrace-cli -- doctor
 ```
+
+## Review guidelines（Code Review 规则）
+
+执行代码审查（包括本地 CLI、跨模型独立审查会话/Verifier 与 GitHub PR 审查）时遵守以下准则：
+
+- **审查阶段默认只读**：仅输出缺陷与最小修复建议，不直接修改源码，由开发侧结合源码与 OpenSpec 核实后修复。
+- **仅报告实质缺陷（P0 / P1）**：聚焦正确性 Bug、数据损坏风险、安全与隐私越界、OpenSpec `MUST` 要求缺失与跨模块契约回归；忽略纯风格、注释措辞或已由 `cargo clippy -- -D warnings` 覆盖的细节。
+- **跳过第三方静态源码**：`crates/core-media/vendor/silk/` 为上游 BSD-3-Clause C 源码，仅检查 `build.rs` 与 `silk_ffi.rs` 绑定边界，不审查第三方 C 代码风格。
+- **必查清单**：
+  1. **五条红线**：`crates/core-*` 不得引入任何 HTTP/TLS/网络依赖或 `std::net`；源 `xwechat_files` 目录全程只读；Win32 扫描严格限定 `0x0410`（无 `PROCESS_ALL_ACCESS`/注入/调试器 API）；无真实 `wxid`、密钥、`.db`/`.dat`/`.silk`/大二进制入库。
+  2. **安全与 FFI 边界**：根 `Cargo.toml` 的 `unsafe_code`/`unwrap_used`/`expect_used = "deny"` 未被弱化；`#[allow(unsafe_code)]` 仅限隔离的私有 FFI 模块，且每处 `unsafe` 句柄/指针生命周期、空指针、缓冲区边界与异常释放路径正确。
+  3. **密钥与数据完整性**：密钥明文仅限内存且具备 `zeroize` 擦除，日志/错误/CLI 仅输出 8 位 SHA-256 指纹；SQLCipher 4 页校验、`-wal` 提交边界与 `.tmp` 原子替换在异常中断时不得覆盖既有可用明文库；V2 图片必须过样本魔数头校验；`WxAM` 不可解时诚实返回 `FallbackThumbnail`。
+  4. **规范与范围一致**：对照对应 `openspec/changes/<slice>/{spec.md,design.md,tasks.md}` 核验是否漏实现 `MUST` 条款、误勾需真机验证的 `[ ]` 任务，或越界改动无关切片。
+- **输出格式**：按 `[P0|P1] 路径:行号 — 根因与影响 + 最小修复建议` 逐条列出；若无实质问题，直接回复 `LGTM`。
