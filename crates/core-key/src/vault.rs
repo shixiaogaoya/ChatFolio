@@ -284,7 +284,8 @@ fn create_and_write_exclusive_vault_tmp(
 }
 
 /// 加载 `accounts/<account_id>/vault.dpapi`，解密后强制对真实数据库首页执行 `HMAC-SHA512` 复验；
-/// 若密钥已失效或目标库错配，自动淘汰删除该缓存文件并返回 `VAULT_INVALIDATED`。
+/// 仅在账号错配或首页 `HMAC-SHA512` 校验失败时自动淘汰删除该缓存文件并返回 `VAULT_INVALIDATED`；
+/// 目录暂不可达或目标库缺失等非密码学失效错误保留缓存以便恢复后重试。
 pub fn load_and_verify_vault(
     workspace_dir: &Path,
     account_id: &str,
@@ -338,12 +339,7 @@ pub fn load_and_verify_vault(
             key_set,
             verification,
         }),
-        Err(
-            err @ (KeyError::HmacVerifyFailed { .. }
-            | KeyError::TargetDbNotFound { .. }
-            | KeyError::MissingKey { .. }
-            | KeyError::NoDatabaseFound { .. }),
-        ) => {
+        Err(err @ KeyError::HmacVerifyFailed { .. }) => {
             let _ = fs::remove_file(&vault_path);
             Err(KeyError::VaultInvalidated {
                 account_id: account_id.to_owned(),

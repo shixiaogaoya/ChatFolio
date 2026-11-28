@@ -321,6 +321,68 @@ fn dpapi_vault_roundtrip_multi_account_isolation_and_invalidation() {
 }
 
 #[test]
+fn dpapi_vault_preserved_when_db_unavailable_or_target_missing() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    let scratch = dir.path().join("scratch");
+    let offline_root = dir.path().join("offline_backup").join("xwechat_files");
+    let db_offline = offline_root.join("wxid_offline").join("db_storage");
+    let db_detached = offline_root.join("wxid_offline").join("db_storage_detached");
+
+    let key_b = parse_key(PER_DB_HEX_B);
+    create_synthetic_db(
+        &scratch,
+        &db_offline.join("message").join("message_0.db"),
+        &key_b,
+        0x35,
+    );
+
+    let offline_meta = VaultMetadata::new(
+        "offline_keep",
+        "wxid_offline",
+        AccountSourceKind::OfflineDirectory,
+        db_offline.to_string_lossy().as_ref(),
+    )
+    .with_xwechat_files_dir(offline_root.to_string_lossy().as_ref());
+    let mut offline_set = KeySet::new();
+    offline_set.insert_db_key("message/message_0.db", key_b.clone());
+
+    let vault_path = save_verified_vault(&workspace, &offline_meta, &offline_set, &[])
+        .unwrap_or_else(|e| panic!("save offline vault must succeed: {e}"));
+    assert!(vault_path.is_file());
+
+    // 模拟离线盘断开或目录临时改名：应阻止返回密钥并返回 NO_DATABASE_FOUND，但保留 vault.dpapi。
+    fs::rename(&db_offline, &db_detached).unwrap_or_else(|e| panic!("rename db_storage: {e}"));
+    let unavailable_err = load_and_verify_vault(&workspace, "offline_keep", None, &[])
+        .err()
+        .unwrap_or_else(|| panic!("missing db_storage must fail verification"));
+    assert_eq!(unavailable_err.code(), "NO_DATABASE_FOUND");
+    assert!(vault_path.exists());
+
+    // 恢复目录后，若指定未命中的 target_dbs，应返回 TARGET_DB_NOT_FOUND 且继续保留 vault.dpapi。
+    fs::rename(&db_detached, &db_offline).unwrap_or_else(|e| panic!("restore db_storage: {e}"));
+    let missing_target_err = load_and_verify_vault(
+        &workspace,
+        "offline_keep",
+        None,
+        &["message/missing_shard.db".to_owned()],
+    )
+    .err()
+    .unwrap_or_else(|| panic!("missing target db must fail verification"));
+    assert_eq!(missing_target_err.code(), "TARGET_DB_NOT_FOUND");
+    assert!(vault_path.exists());
+
+    // 目录与分片正常时，原有 vault.dpapi 可完整恢复加载并通过校验。
+    let loaded = load_and_verify_vault(&workspace, "offline_keep", None, &[])
+        .unwrap_or_else(|e| panic!("restored vault must load successfully: {e}"));
+    assert_eq!(loaded.metadata.account_id, "offline_keep");
+    assert_eq!(
+        loaded.key_set.resolve_for_db("message/message_0.db"),
+        Some(&key_b)
+    );
+}
+
+#[test]
 fn pe_rule_scan_and_memory_injection_handle_decoy_and_real_keys() {
     let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
     let scratch = dir.path().join("scratch");
