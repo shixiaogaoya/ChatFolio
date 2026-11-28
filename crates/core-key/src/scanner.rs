@@ -783,11 +783,9 @@ fn run_legacy_fallback_scan(
         .any(|t| t.rel_path == anchor_rel && t.matched.is_some());
 
     if !anchor_already_matched {
+        // 传统扫描与阶段 1 Config.Cipher 保持独立预算，避免噪声候选提前耗尽回退配额。
         let mut master_found = None;
-        for candidate_item in fallback.as_slice() {
-            if *tested >= rules.max_pbkdf2_candidates {
-                break;
-            }
+        for candidate_item in fallback.as_slice().iter().take(rules.max_pbkdf2_candidates) {
             *tested += 1;
             let candidate = candidate_item.to_key_hex();
             if verify_first_page(&candidate, anchor_page0)? == KeyVerifyStatus::Verified {

@@ -1062,3 +1062,67 @@ fn incomplete_config_cipher_scan_is_rejected_while_explicit_target_succeeds() {
     assert_eq!(legacy_err.code(), "SCAN_NOT_FOUND");
     assert!(legacy_err.to_string().contains("message/message_0.db"));
 }
+
+#[test]
+fn legacy_fallback_keeps_independent_budget_after_noisy_config_cipher() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+
+    let master_key = parse_key(MASTER_HEX_A);
+    create_synthetic_db(
+        &scratch,
+        &db_storage.join("contact/contact.db"),
+        &master_key,
+        0x71,
+    );
+    create_synthetic_db(
+        &scratch,
+        &db_storage.join("message/message_0.db"),
+        &master_key,
+        0x72,
+    );
+
+    let anchor = b"com.Tencent.WCDB.Config.Cipher\0";
+    let pe_bytes = build_minimal_pe64_with_rdata(anchor);
+    let mod_base: usize = 0x1_8000_0000;
+    let heap_base: usize = 0x2_0000_0000;
+    let xor_mask = &ConfigCipherRule::default_wechat42().xor_masks[0];
+    let lit_decoy = format!("x'{PSEUDO_HEX_C}{}'", format_salt_hex(&[0x99_u8; 16]));
+    let blob_decoy_xor: Vec<u8> = lit_decoy
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ xor_mask[i % xor_mask.len()])
+        .collect();
+
+    let mut noisy_heap = vec![0_u8; 0x1000];
+    let cfg_va = u64::try_from(heap_base + 0x100).unwrap_or(0);
+    let blob_va = u64::try_from(heap_base + 0x200).unwrap_or(0);
+    let blob_len_u64 = u64::try_from(blob_decoy_xor.len()).unwrap_or(0);
+    let anchor_va_u64 = u64::try_from(mod_base + 0x1000).unwrap_or(0);
+    noisy_heap[0x10..0x18].copy_from_slice(&anchor_va_u64.to_le_bytes());
+    noisy_heap[0x18..0x20].copy_from_slice(&30_u64.to_le_bytes());
+    noisy_heap[0x28..0x30].copy_from_slice(&cfg_va.to_le_bytes());
+    noisy_heap[0x100 + 0x88 + 0x08..0x100 + 0x88 + 0x10].copy_from_slice(&blob_va.to_le_bytes());
+    noisy_heap[0x100 + 0x88 + 0x10..0x100 + 0x88 + 0x18]
+        .copy_from_slice(&blob_len_u64.to_le_bytes());
+    noisy_heap[0x200..0x200 + blob_decoy_xor.len()].copy_from_slice(&blob_decoy_xor);
+
+    let source = InMemoryScanSource::new()
+        .with_pe_bytes(pe_bytes)
+        .with_module_base_addr(mod_base)
+        .with_region(mod_base + 0x1000, anchor.to_vec())
+        .with_region(heap_base, noisy_heap)
+        .with_region(0x3000_0000, format!("x'{MASTER_HEX_A}'").into_bytes());
+
+    let rules = ScanRuleSet {
+        max_pbkdf2_candidates: 2,
+        ..ScanRuleSet::default_wechat4()
+    };
+    let outcome = scan_with_source(&source, &rules, &db_storage, None, &[])
+        .unwrap_or_else(|e| panic!("legacy fallback must keep independent budget: {e}"));
+
+    assert_eq!(outcome.key_set.master_key, Some(master_key));
+    assert!(outcome.candidates_tested >= 3);
+}
