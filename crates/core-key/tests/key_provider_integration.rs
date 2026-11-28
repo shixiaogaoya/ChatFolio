@@ -1,0 +1,792 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use memotrace_core_crypto::test_support::write_synthetic_encrypted_db;
+use memotrace_core_key::{
+    AccountSourceKind, CandidateKeyEncoding, ExternalKeyProvider, InMemoryScanSource, KeyError,
+    KeyHex, KeyProvider, KeyRequest, KeyResponse, KeySet, MIN_PROCESS_READ_ACCESS,
+    ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey, PeFeatureRule, ProviderSource,
+    ScanRuleSet, VaultMetadata, discover_providers, inspect_pe_bytes, list_vault_accounts,
+    load_and_verify_vault, remove_vault, save_verified_vault, scan_with_source, vault_file_path,
+};
+use tempfile::tempdir;
+
+const MASTER_HEX_A: &str = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+const PER_DB_HEX_B: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+const PSEUDO_HEX_C: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+const V2_AES_HEX: &str = "0102030405060708090a0b0c0d0e0f10";
+
+fn parse_key(hex: &str) -> KeyHex {
+    match KeyHex::from_hex(hex) {
+        Ok(k) => k,
+        Err(err) => panic!("synthetic key hex must parse: {err}"),
+    }
+}
+
+fn parse_v2() -> OfflineV2MediaKey {
+    match OfflineV2MediaKey::from_aes_hex_and_xor(V2_AES_HEX, 0x5a) {
+        Ok(v2) => v2,
+        Err(err) => panic!("synthetic v2 key must parse: {err}"),
+    }
+}
+
+fn create_synthetic_db(scratch: &Path, dest: &Path, key: &KeyHex, salt_seed: u8) {
+    let unique_scratch = scratch.join(format!("s_{salt_seed:02x}"));
+    if let Err(err) = fs::create_dir_all(&unique_scratch) {
+        panic!(
+            "create_dir_all failed for {}: {err}",
+            unique_scratch.display()
+        );
+    }
+    let salt = [salt_seed; 16];
+    let stmts = ["CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES ('ok');"];
+    if let Err(err) = write_synthetic_encrypted_db(&unique_scratch, dest, key, salt, &stmts) {
+        panic!("write_synthetic_encrypted_db failed for {}: {err}", dest.display());
+    }
+}
+
+/// 构造最小合法 `PE32+`（64-bit）字节镜像，在 `.rdata` 节区中嵌入指定特征字节。
+fn build_minimal_pe64_with_rdata(rdata_payload: &[u8]) -> Vec<u8> {
+    const PE_OFFSET: u32 = 0x80;
+    const FILE_HDR_OFFSET: usize = PE_OFFSET as usize + 4;
+    const OPT_HDR_OFFSET: usize = FILE_HDR_OFFSET + 20;
+    const OPT_HDR_SIZE: u16 = 0xf0;
+    const SEC_HDR_OFFSET: usize = OPT_HDR_OFFSET + OPT_HDR_SIZE as usize;
+    const RAW_DATA_OFFSET: u32 = 0x200;
+
+    let total_len = RAW_DATA_OFFSET as usize + rdata_payload.len().max(0x40);
+    let mut img = vec![0_u8; total_len];
+
+    // DOS header: 'MZ' + e_lfanew
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3c..0x40].copy_from_slice(&PE_OFFSET.to_le_bytes());
+
+    // PE signature
+    img[PE_OFFSET as usize..PE_OFFSET as usize + 4].copy_from_slice(b"PE\0\0");
+
+    // COFF FileHeader: Machine = AMD64 (0x8664), NumberOfSections = 1, SizeOfOptionalHeader = 0xf0
+    img[FILE_HDR_OFFSET..FILE_HDR_OFFSET + 2].copy_from_slice(&0x8664_u16.to_le_bytes());
+    img[FILE_HDR_OFFSET + 2..FILE_HDR_OFFSET + 4].copy_from_slice(&1_u16.to_le_bytes());
+    img[FILE_HDR_OFFSET + 16..FILE_HDR_OFFSET + 18].copy_from_slice(&OPT_HDR_SIZE.to_le_bytes());
+    img[FILE_HDR_OFFSET + 18..FILE_HDR_OFFSET + 20].copy_from_slice(&0x2022_u16.to_le_bytes());
+
+    // OptionalHeader64: Magic = 0x020b (PE32+), SectionAlignment = 0x1000, FileAlignment = 0x200
+    img[OPT_HDR_OFFSET..OPT_HDR_OFFSET + 2].copy_from_slice(&0x020b_u16.to_le_bytes());
+    img[OPT_HDR_OFFSET + 32..OPT_HDR_OFFSET + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 36..OPT_HDR_OFFSET + 40].copy_from_slice(&0x200_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 56..OPT_HDR_OFFSET + 60].copy_from_slice(&0x2000_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 60..OPT_HDR_OFFSET + 64].copy_from_slice(&RAW_DATA_OFFSET.to_le_bytes());
+    img[OPT_HDR_OFFSET + 92..OPT_HDR_OFFSET + 96].copy_from_slice(&16_u32.to_le_bytes());
+
+    // SectionHeader[0]: ".rdata"
+    img[SEC_HDR_OFFSET..SEC_HDR_OFFSET + 6].copy_from_slice(b".rdata");
+    let vsize = u32::try_from(rdata_payload.len().max(0x40)).unwrap_or(0x40);
+    img[SEC_HDR_OFFSET + 8..SEC_HDR_OFFSET + 12].copy_from_slice(&vsize.to_le_bytes());
+    img[SEC_HDR_OFFSET + 12..SEC_HDR_OFFSET + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+    img[SEC_HDR_OFFSET + 16..SEC_HDR_OFFSET + 20].copy_from_slice(&vsize.to_le_bytes());
+    img[SEC_HDR_OFFSET + 20..SEC_HDR_OFFSET + 24].copy_from_slice(&RAW_DATA_OFFSET.to_le_bytes());
+    img[SEC_HDR_OFFSET + 36..SEC_HDR_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+    let raw_start = RAW_DATA_OFFSET as usize;
+    img[raw_start..raw_start + rdata_payload.len()].copy_from_slice(rdata_payload);
+    img
+}
+
+#[test]
+fn redacted_outputs_never_leak_any_plaintext_key() {
+    let key_a = parse_key(MASTER_HEX_A);
+    let key_b = parse_key(PER_DB_HEX_B);
+    let v2 = parse_v2();
+
+    let mut set = KeySet::with_master_key(key_a.clone());
+    set.insert_db_key("message/message_0.db", key_b.clone());
+    set.v2_media_key = Some(v2.clone());
+
+    let resp = KeyResponse {
+        ok: true,
+        key: Some(key_a.clone()),
+        key_set: Some(set.clone()),
+        error_code: None,
+        message: "ok".to_owned(),
+    };
+    let err = KeyError::HmacVerifyFailed {
+        rel_path: "contact/contact.db".to_owned(),
+        key_tag: key_a.redacted_tag(),
+    };
+
+    for rendered in [
+        format!("{key_a:?}"),
+        format!("{key_a}"),
+        format!("{v2:?}"),
+        format!("{v2}"),
+        format!("{set:?}"),
+        format!("{set}"),
+        format!("{resp:?}"),
+        err.to_string(),
+    ] {
+        assert!(!rendered.contains("10111213"));
+        assert!(!rendered.contains("28292a2b"));
+        assert!(!rendered.contains("a0a1a2a3"));
+        assert!(!rendered.contains("01020304"));
+        assert!(rendered.contains("fp:"));
+    }
+    assert_eq!(MIN_PROCESS_READ_ACCESS, 0x0410);
+}
+
+#[test]
+fn verification_gate_and_manual_provider_block_pseudo_and_bad_per_db_keys() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    let key_a = parse_key(MASTER_HEX_A);
+    let key_b = parse_key(PER_DB_HEX_B);
+
+    create_synthetic_db(&scratch, &db_storage.join("contact").join("contact.db"), &key_a, 0x11);
+    create_synthetic_db(&scratch, &db_storage.join("message").join("message_0.db"), &key_b, 0x22);
+
+    let req = KeyRequest::new("acc_manual", "wxid_test", db_storage.to_string_lossy().as_ref())
+        .with_target_dbs(vec![
+            "contact/contact.db".to_owned(),
+            "message/message_0.db".to_owned(),
+        ]);
+
+    // 1. 伪主密钥被闸门拦截，且错误消息不含明文。
+    let Ok(pseudo_manual) = ManualKeyProvider::from_master_hex(PSEUDO_HEX_C) else {
+        panic!("valid hex length should construct ManualKeyProvider");
+    };
+    let err = pseudo_manual
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("pseudo key must fail verification"));
+    assert_eq!(err.code(), "HMAC_VERIFY_FAILED");
+    assert!(!err.to_string().contains("ffeeddcc"));
+
+    // 2. 主密钥正确但 Per-DB 映射错误被闸门拦截。
+    let mut bad_map = BTreeMap::new();
+    bad_map.insert("message/message_0.db".to_owned(), MASTER_HEX_A.to_owned());
+    let Ok(bad_per_db) = ManualKeyProvider::from_parts(Some(MASTER_HEX_A), &bad_map, None) else {
+        panic!("from_parts must parse");
+    };
+    let err = bad_per_db
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("mismatched per-db key must fail"));
+    assert_eq!(err.code(), "HMAC_VERIFY_FAILED");
+
+    // 3. 映射到不存在的库名必须拦截，禁止未校验密钥放行。
+    let mut missing_target_map = BTreeMap::new();
+    missing_target_map.insert("message/not_exists.db".to_owned(), PER_DB_HEX_B.to_owned());
+    let Ok(missing_target) =
+        ManualKeyProvider::from_parts(Some(MASTER_HEX_A), &missing_target_map, None)
+    else {
+        panic!("from_parts must parse");
+    };
+    let err = missing_target
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("nonexistent target db must fail"));
+    assert_eq!(err.code(), "TARGET_DB_NOT_FOUND");
+
+    // 4. 正确主密钥 + 正确 Per-DB 映射 + 离线 V2 密钥全部通过。
+    let mut good_map = BTreeMap::new();
+    good_map.insert("message/message_0.db".to_owned(), PER_DB_HEX_B.to_owned());
+    let Ok(good_provider) =
+        ManualKeyProvider::from_parts(Some(MASTER_HEX_A), &good_map, Some((V2_AES_HEX, 0x5a)))
+    else {
+        panic!("from_parts must succeed");
+    };
+    let verified = good_provider
+        .acquire_verified_keyset(&req)
+        .unwrap_or_else(|e| panic!("verified manual keyset must pass: {e}"));
+    assert_eq!(verified.master_key.as_ref(), Some(&key_a));
+    assert_eq!(
+        verified.resolve_for_db("message/message_0.db"),
+        Some(&key_b)
+    );
+    assert!(verified.v2_media_key.is_some());
+
+    // 5. 兼容 JSON 导入与 acquire_verified_key 入口。
+    let json_payload = format!(
+        r#"{{"master_key":"{MASTER_HEX_A}","db_keys":{{"message/message_0.db":"{PER_DB_HEX_B}"}},"v2_media_key":{{"aes_key_hex":"{V2_AES_HEX}","xor_key":90}}}}"#
+    );
+    let Ok(json_provider) = ManualKeyProvider::from_json_str(&json_payload) else {
+        panic!("from_json_str must succeed");
+    };
+    let single = json_provider
+        .acquire_verified_key(&req)
+        .unwrap_or_else(|e| panic!("acquire_verified_key must succeed: {e}"));
+    assert_eq!(single, key_a);
+}
+
+#[test]
+fn dpapi_vault_roundtrip_multi_account_isolation_and_invalidation() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    let scratch = dir.path().join("scratch");
+    let db_alpha = dir.path().join("xwechat_local").join("db_storage");
+    let offline_root = dir.path().join("offline_backup").join("xwechat_files");
+    let db_offline = offline_root.join("wxid_offline").join("db_storage");
+
+    let key_a = parse_key(MASTER_HEX_A);
+    let key_b = parse_key(PER_DB_HEX_B);
+    create_synthetic_db(&scratch, &db_alpha.join("contact").join("contact.db"), &key_a, 0x31);
+    create_synthetic_db(
+        &scratch,
+        &db_offline.join("message").join("message_0.db"),
+        &key_b,
+        0x32,
+    );
+
+    // 未通过验真的密钥绝对不允许写入 vault.dpapi。
+    let bad_meta = VaultMetadata::new(
+        "wxid_alpha",
+        "wxid_alpha",
+        AccountSourceKind::LocalProcess,
+        db_alpha.to_string_lossy().as_ref(),
+    );
+    let pseudo_set = KeySet::with_master_key(parse_key(PSEUDO_HEX_C));
+    let err = save_verified_vault(&workspace, &bad_meta, &pseudo_set, &[])
+        .err()
+        .unwrap_or_else(|| panic!("pseudo key must not be saved to vault"));
+    assert_eq!(err.code(), "HMAC_VERIFY_FAILED");
+    let Ok(alpha_vault_path) = vault_file_path(&workspace, "wxid_alpha") else {
+        panic!("vault_file_path must accept valid account_id");
+    };
+    assert!(!alpha_vault_path.exists());
+
+    // 保存本机账号与离线导入账号，验证多账号隔离落盘与密文无明文残留。
+    let alpha_set = KeySet::with_master_key(key_a.clone());
+    save_verified_vault(&workspace, &bad_meta, &alpha_set, &[])
+        .unwrap_or_else(|e| panic!("save alpha vault must pass: {e}"));
+
+    let offline_meta = VaultMetadata::new(
+        "offline_01",
+        "wxid_offline",
+        AccountSourceKind::OfflineDirectory,
+        db_offline.to_string_lossy().as_ref(),
+    )
+    .with_xwechat_files_dir(offline_root.to_string_lossy().as_ref());
+    let mut offline_set = KeySet::new();
+    offline_set.insert_db_key("message/message_0.db", key_b.clone());
+    offline_set.v2_media_key = Some(parse_v2());
+    let offline_vault_path = save_verified_vault(&workspace, &offline_meta, &offline_set, &[])
+        .unwrap_or_else(|e| panic!("save offline vault must pass: {e}"));
+
+    let raw_cipher = fs::read(&offline_vault_path).unwrap_or_else(|e| panic!("read vault: {e}"));
+    let cipher_lossy = String::from_utf8_lossy(&raw_cipher);
+    assert!(!cipher_lossy.contains(PER_DB_HEX_B));
+    assert!(!cipher_lossy.contains(V2_AES_HEX));
+
+    let accounts = list_vault_accounts(&workspace).unwrap_or_else(|e| panic!("list accounts: {e}"));
+    assert_eq!(accounts, vec!["offline_01".to_owned(), "wxid_alpha".to_owned()]);
+
+    // 加载复用前重新过一遍首页校验，元数据完整还原。
+    let loaded_offline = load_and_verify_vault(&workspace, "offline_01", None, &[])
+        .unwrap_or_else(|e| panic!("load offline vault must succeed: {e}"));
+    assert_eq!(
+        loaded_offline.metadata.source_kind,
+        AccountSourceKind::OfflineDirectory
+    );
+    assert_eq!(
+        loaded_offline.metadata.xwechat_files_dir.as_deref(),
+        Some(offline_root.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        loaded_offline.key_set.resolve_for_db("message/message_0.db"),
+        Some(&key_b)
+    );
+    assert!(loaded_offline.key_set.v2_media_key.is_some());
+
+    // 若将账号 A 的 vault.dpapi 拷贝冒充账号 B，账号绑定熵会阻止解密。
+    let spoofed_dir = workspace.join("accounts").join("spoofed_acc");
+    fs::create_dir_all(&spoofed_dir).unwrap_or_else(|e| panic!("mkdir spoofed: {e}"));
+    fs::copy(&alpha_vault_path, spoofed_dir.join("vault.dpapi"))
+        .unwrap_or_else(|e| panic!("copy vault: {e}"));
+    let cross_err = load_and_verify_vault(&workspace, "spoofed_acc", Some(&db_alpha), &[])
+        .err()
+        .unwrap_or_else(|| panic!("cross-account vault must fail"));
+    assert_eq!(cross_err.code(), "DPAPI_FAILED");
+
+    // 模拟数据库轮换/重装后缓存失效：load_and_verify_vault 自动淘汰删除 vault.dpapi。
+    create_synthetic_db(&scratch, &db_alpha.join("contact").join("contact.db"), &key_b, 0x44);
+    let invalid_err = load_and_verify_vault(&workspace, "wxid_alpha", None, &[])
+        .err()
+        .unwrap_or_else(|| panic!("rotated db must invalidate vault"));
+    assert_eq!(invalid_err.code(), "VAULT_INVALIDATED");
+    assert!(!alpha_vault_path.exists());
+
+    assert!(remove_vault(&workspace, "offline_01").unwrap_or_else(|e| panic!("remove vault: {e}")));
+}
+
+#[test]
+fn dpapi_vault_preserved_when_db_unavailable_or_target_missing() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    let scratch = dir.path().join("scratch");
+    let offline_root = dir.path().join("offline_backup").join("xwechat_files");
+    let db_offline = offline_root.join("wxid_offline").join("db_storage");
+    let db_detached = offline_root.join("wxid_offline").join("db_storage_detached");
+
+    let key_b = parse_key(PER_DB_HEX_B);
+    create_synthetic_db(
+        &scratch,
+        &db_offline.join("message").join("message_0.db"),
+        &key_b,
+        0x35,
+    );
+
+    let offline_meta = VaultMetadata::new(
+        "offline_keep",
+        "wxid_offline",
+        AccountSourceKind::OfflineDirectory,
+        db_offline.to_string_lossy().as_ref(),
+    )
+    .with_xwechat_files_dir(offline_root.to_string_lossy().as_ref());
+    let mut offline_set = KeySet::new();
+    offline_set.insert_db_key("message/message_0.db", key_b.clone());
+
+    let vault_path = save_verified_vault(&workspace, &offline_meta, &offline_set, &[])
+        .unwrap_or_else(|e| panic!("save offline vault must succeed: {e}"));
+    assert!(vault_path.is_file());
+
+    // 模拟离线盘断开或目录临时改名：应阻止返回密钥并返回 NO_DATABASE_FOUND，但保留 vault.dpapi。
+    fs::rename(&db_offline, &db_detached).unwrap_or_else(|e| panic!("rename db_storage: {e}"));
+    let unavailable_err = load_and_verify_vault(&workspace, "offline_keep", None, &[])
+        .err()
+        .unwrap_or_else(|| panic!("missing db_storage must fail verification"));
+    assert_eq!(unavailable_err.code(), "NO_DATABASE_FOUND");
+    assert!(vault_path.exists());
+
+    // 恢复目录后，若指定未命中的 target_dbs，应返回 TARGET_DB_NOT_FOUND 且继续保留 vault.dpapi。
+    fs::rename(&db_detached, &db_offline).unwrap_or_else(|e| panic!("restore db_storage: {e}"));
+    let missing_target_err = load_and_verify_vault(
+        &workspace,
+        "offline_keep",
+        None,
+        &["message/missing_shard.db".to_owned()],
+    )
+    .err()
+    .unwrap_or_else(|| panic!("missing target db must fail verification"));
+    assert_eq!(missing_target_err.code(), "TARGET_DB_NOT_FOUND");
+    assert!(vault_path.exists());
+
+    // 目录与分片正常时，原有 vault.dpapi 可完整恢复加载并通过校验。
+    let loaded = load_and_verify_vault(&workspace, "offline_keep", None, &[])
+        .unwrap_or_else(|e| panic!("restored vault must load successfully: {e}"));
+    assert_eq!(loaded.metadata.account_id, "offline_keep");
+    assert_eq!(
+        loaded.key_set.resolve_for_db("message/message_0.db"),
+        Some(&key_b)
+    );
+}
+
+#[test]
+fn pe_rule_scan_and_memory_injection_handle_decoy_and_real_keys() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    let key_a = parse_key(MASTER_HEX_A);
+    let key_b = parse_key(PER_DB_HEX_B);
+
+    create_synthetic_db(&scratch, &db_storage.join("contact").join("contact.db"), &key_a, 0x51);
+    create_synthetic_db(&scratch, &db_storage.join("message").join("message_0.db"), &key_b, 0x52);
+
+    let pe_bytes = build_minimal_pe64_with_rdata(b"\0\0PRAGMA key = \"x'...\";\0");
+    let rules = ScanRuleSet {
+        raw_window_step: 32,
+        scan_aligned_raw_windows: true,
+        ..ScanRuleSet::default_wechat4()
+    };
+    let pe_summary = inspect_pe_bytes(&pe_bytes, &rules)
+        .unwrap_or_else(|e| panic!("inspect_pe_bytes must parse minimal PE64: {e}"));
+    assert!(pe_summary.is_64bit);
+    assert_eq!(pe_summary.hits.len(), 1);
+    assert_eq!(pe_summary.hits[0].rule_name, "sqlcipher_pragma_key_literal");
+    assert_eq!(pe_summary.hits[0].section_name, ".rdata");
+
+    // 情况 A：仅含伪密钥与全零噪声，必须返回 SCAN_NOT_FOUND。
+    let decoy_bytes = parse_key(PSEUDO_HEX_C);
+    let mut decoy_buf = vec![0_u8; 64];
+    decoy_buf[0..32].copy_from_slice(decoy_bytes.as_bytes());
+    let decoy_source = InMemoryScanSource::new()
+        .with_pe_bytes(pe_bytes.clone())
+        .with_region(0x1000_0000, decoy_buf);
+    let err = scan_with_source(&decoy_source, &rules, &db_storage, None, &[])
+        .err()
+        .unwrap_or_else(|| panic!("decoy-only scan must return SCAN_NOT_FOUND"));
+    assert_eq!(err.code(), "SCAN_NOT_FOUND");
+
+    // 情况 B：混合伪密钥 + 真实 32B 原始密钥 + 标记前缀 64 位十六进制按库密钥。
+    let mut mem_buf = Vec::new();
+    mem_buf.extend_from_slice(decoy_bytes.as_bytes());
+    mem_buf.extend_from_slice(key_a.as_bytes());
+    mem_buf.extend_from_slice(b"  x'");
+    mem_buf.extend_from_slice(PER_DB_HEX_B.as_bytes());
+    mem_buf.extend_from_slice(b"'  ");
+
+    let custom_rules = ScanRuleSet {
+        pe_rules: vec![PeFeatureRule {
+            name: "sqlcipher_pragma_key_literal".to_owned(),
+            section_name: Some(".rdata".to_owned()),
+            pattern: b"PRAGMA key".iter().copied().map(Some).collect(),
+        }],
+        memory_markers: vec![MemoryMarkerRule {
+            name: "sqlite_hex_key_prefix".to_owned(),
+            marker: b"x'".to_vec(),
+            key_offset: 2,
+            encoding: CandidateKeyEncoding::AsciiHex64,
+        }],
+        raw_window_step: 32,
+        scan_aligned_raw_windows: true,
+        ..ScanRuleSet::default_wechat4()
+    };
+
+    let live_like_source = InMemoryScanSource::new()
+        .with_pe_bytes(pe_bytes)
+        .with_region(0x2000_0000, mem_buf);
+    let outcome = scan_with_source(
+        &live_like_source,
+        &custom_rules,
+        &db_storage,
+        None,
+        &["contact/contact.db".to_owned(), "message/message_0.db".to_owned()],
+    )
+    .unwrap_or_else(|e| panic!("scan with real synthetic keys must succeed: {e}"));
+
+    assert_eq!(outcome.key_set.master_key.as_ref(), Some(&key_a));
+    assert_eq!(
+        outcome.key_set.resolve_for_db("message/message_0.db"),
+        Some(&key_b)
+    );
+    assert!(outcome.candidates_tested >= 1);
+}
+
+fn write_mock_provider(
+    base_providers_dir: &Path,
+    id: &str,
+    name: &str,
+    exe_name: &str,
+    timeout_sec: u64,
+    script_body: &str,
+) -> std::path::PathBuf {
+    let dir = base_providers_dir.join(id);
+    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir {id}: {e}"));
+    let manifest = format!(
+        "{{\"schema_version\":1,\"id\":\"{id}\",\"name\":\"{name}\",\"executable\":\"{exe_name}\",\"requires_admin\":false,\"timeout_sec\":{timeout_sec}}}"
+    );
+    fs::write(dir.join("provider.json"), manifest)
+        .unwrap_or_else(|e| panic!("write {id} manifest: {e}"));
+    fs::write(dir.join(exe_name), script_body)
+        .unwrap_or_else(|e| panic!("write {id} script: {e}"));
+    dir
+}
+
+#[test]
+fn external_provider_protocol_covers_discovery_confirmation_stdin_stdout_and_hmac_gate() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    let install_dir = dir.path().join("install");
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+
+    let key_a = parse_key(MASTER_HEX_A);
+    let key_b = parse_key(PER_DB_HEX_B);
+    create_synthetic_db(&scratch, &db_storage.join("contact").join("contact.db"), &key_a, 0x61);
+    create_synthetic_db(&scratch, &db_storage.join("message").join("message_0.db"), &key_b, 0x62);
+
+    let ws_valid_dir = write_mock_provider(
+        &workspace.join("providers"),
+        "mock-valid",
+        "Mock Valid Provider",
+        "run.cmd",
+        10,
+        "@echo off\r\n<nul set /p =\"%*\" > \"%~dp0received_args.txt\"\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0run.ps1\"\r\n",
+    );
+    let ps_valid = format!(
+        "$in = [Console]::In.ReadToEnd()\r\n\
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'received_stdin.json'), $in, [System.Text.UTF8Encoding]::new($false))\r\n\
+Write-Output '{{\"ok\":true,\"key_hex\":\"{MASTER_HEX_A}\",\"db_keys\":{{\"message/message_0.db\":\"{PER_DB_HEX_B}\"}},\"v2_media_key\":{{\"aes_key_hex\":\"{V2_AES_HEX}\",\"xor_key\":90}}}}'\r\n"
+    );
+    fs::write(ws_valid_dir.join("run.ps1"), ps_valid)
+        .unwrap_or_else(|e| panic!("write run.ps1: {e}"));
+
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-valid",
+        "Install Override Should Lose",
+        "run.cmd",
+        5,
+        "@echo off\r\n",
+    );
+    write_mock_provider(
+        &workspace.join("providers"),
+        "mock-fake",
+        "Mock Fake",
+        "run.cmd",
+        10,
+        &format!("@echo off\r\necho {{\"ok\":true,\"key_hex\":\"{PSEUDO_HEX_C}\"}}\r\n"),
+    );
+
+    let discovered = discover_providers(Some(&workspace), Some(&install_dir))
+        .unwrap_or_else(|e| panic!("discover_providers must succeed: {e}"));
+    assert_eq!(discovered.len(), 2);
+
+    let valid_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-valid")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-valid must exist"));
+    assert_eq!(valid_disc.source, ProviderSource::Workspace);
+
+    let req = KeyRequest::new("acc_ext", "wxid_ext", db_storage.to_string_lossy().as_ref())
+        .with_target_dbs(vec![
+            "contact/contact.db".to_owned(),
+            "message/message_0.db".to_owned(),
+        ]);
+
+    // 未经用户确认时严禁拉起子进程。
+    let unconfirmed = ExternalKeyProvider::new(valid_disc);
+    let confirm_err = unconfirmed
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("unconfirmed external provider must fail"));
+    assert_eq!(confirm_err.code(), "CONFIRMATION_REQUIRED");
+    assert!(!ws_valid_dir.join("received_stdin.json").exists());
+
+    let confirmed = unconfirmed.with_user_confirmation(true);
+    let cmd = confirmed
+        .build_command()
+        .unwrap_or_else(|e| panic!("build_command must succeed: {e}"));
+    assert_eq!(cmd.get_args().count(), 0);
+
+    let ext_set = confirmed
+        .acquire_verified_keyset(&req)
+        .unwrap_or_else(|e| panic!("valid external provider must succeed: {e}"));
+    assert_eq!(ext_set.master_key.as_ref(), Some(&key_a));
+    assert_eq!(ext_set.resolve_for_db("message/message_0.db"), Some(&key_b));
+    assert!(ext_set.v2_media_key.is_some());
+
+    let received_args = fs::read_to_string(ws_valid_dir.join("received_args.txt"))
+        .unwrap_or_else(|e| panic!("read received_args.txt: {e}"));
+    assert_eq!(received_args.trim(), "");
+
+    let received_stdin = fs::read_to_string(ws_valid_dir.join("received_stdin.json"))
+        .unwrap_or_else(|e| panic!("read received_stdin.json: {e}"));
+    let parsed_req: KeyRequest = serde_json::from_str(&received_stdin)
+        .unwrap_or_else(|e| panic!("parse received_stdin.json: {e}"));
+    assert_eq!(parsed_req.account_id, "acc_ext");
+    assert_eq!(parsed_req.wxid, "wxid_ext");
+    assert_eq!(parsed_req.target_dbs.len(), 2);
+
+    let fake_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-fake")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-fake must exist"));
+    let fake_err = ExternalKeyProvider::new(fake_disc)
+        .with_user_confirmation(true)
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("fake external key must be rejected"));
+    assert_eq!(fake_err.code(), "HMAC_VERIFY_FAILED");
+}
+
+#[test]
+fn external_provider_enforces_timeout_exit_code_and_path_safety() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let install_dir = dir.path().join("install");
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    create_synthetic_db(
+        &scratch,
+        &db_storage.join("contact").join("contact.db"),
+        &parse_key(MASTER_HEX_A),
+        0x71,
+    );
+
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-timeout",
+        "Mock Timeout",
+        "sleep.cmd",
+        1,
+        "@echo off\r\nping -n 3 127.0.0.1 >nul\r\n",
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-nonzero",
+        "Mock NonZero",
+        "fail.cmd",
+        5,
+        &format!("@echo off\r\necho candidate_secret_{MASTER_HEX_A} 1>&2\r\nexit /b 7\r\n"),
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-rejected",
+        "Mock Rejected",
+        "reject.cmd",
+        5,
+        &format!(
+            "@echo off\r\necho {{\"ok\":false,\"error_code\":\"LEAK_{MASTER_HEX_A}\",\"message\":\"secret={PER_DB_HEX_B}\"}}\r\n"
+        ),
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-grandchild-pipe",
+        "Mock Grandchild Pipe",
+        "grandchild.cmd",
+        1,
+        "@echo off\r\nstart /b ping -n 6 127.0.0.1\r\nexit /b 0\r\n",
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-no-read-stdin",
+        "Mock No Read Stdin",
+        "noread.cmd",
+        1,
+        "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n",
+    );
+
+    let discovered = discover_providers(None, Some(&install_dir))
+        .unwrap_or_else(|e| panic!("discover_providers must succeed: {e}"));
+    let req = KeyRequest::new("acc_ext", "wxid_ext", db_storage.to_string_lossy().as_ref());
+
+    let timeout_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-timeout")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-timeout must exist"));
+    let timeout_err = ExternalKeyProvider::new(timeout_disc)
+        .with_user_confirmation(true)
+        .with_timeout_override(Duration::from_millis(150))
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("slow external provider must timeout"));
+    assert_eq!(timeout_err.code(), "PROVIDER_TIMEOUT");
+
+    let nonzero_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-nonzero")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-nonzero must exist"));
+    let exit_err = ExternalKeyProvider::new(nonzero_disc)
+        .with_user_confirmation(true)
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("non-zero exit must fail"));
+    assert_eq!(exit_err.code(), "PROVIDER_NON_ZERO_EXIT");
+    let exit_rendered = exit_err.to_string();
+    assert!(!exit_rendered.contains("candidate_secret"));
+    assert!(!exit_rendered.contains(MASTER_HEX_A));
+
+    // 校验越界路径拦截（'..'）。
+    let bad_dir = dir.path().join("bad_ws").join("providers").join("bad-path");
+    fs::create_dir_all(&bad_dir).unwrap_or_else(|e| panic!("mkdir bad_dir: {e}"));
+    fs::write(
+        bad_dir.join("provider.json"),
+        r#"{"schema_version":1,"id":"bad-path","name":"Bad","executable":"../evil.cmd","requires_admin":false,"timeout_sec":5}"#,
+    )
+    .unwrap_or_else(|e| panic!("write bad manifest: {e}"));
+    let proto_err = discover_providers(Some(&dir.path().join("bad_ws")), None)
+        .err()
+        .unwrap_or_else(|| panic!("parent traversal executable must be rejected"));
+    assert_eq!(proto_err.code(), "PROVIDER_PROTOCOL_VIOLATION");
+}
+
+#[test]
+fn external_provider_redacts_rejected_details_and_prevents_pipe_hangs() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let install_dir = dir.path().join("install");
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    create_synthetic_db(
+        &scratch,
+        &db_storage.join("contact").join("contact.db"),
+        &parse_key(MASTER_HEX_A),
+        0x72,
+    );
+
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-rejected",
+        "Mock Rejected",
+        "reject.cmd",
+        5,
+        &format!(
+            "@echo off\r\necho {{\"ok\":false,\"error_code\":\"LEAK_{MASTER_HEX_A}\",\"message\":\"secret={PER_DB_HEX_B}\"}}\r\n"
+        ),
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-grandchild-pipe",
+        "Mock Grandchild Pipe",
+        "grandchild.cmd",
+        1,
+        "@echo off\r\nstart /b ping -n 6 127.0.0.1\r\nexit /b 0\r\n",
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-no-read-stdin",
+        "Mock No Read Stdin",
+        "noread.cmd",
+        1,
+        "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n",
+    );
+
+    let discovered = discover_providers(None, Some(&install_dir))
+        .unwrap_or_else(|e| panic!("discover_providers must succeed: {e}"));
+    let req = KeyRequest::new("acc_ext", "wxid_ext", db_storage.to_string_lossy().as_ref());
+
+    let rejected_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-rejected")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-rejected must exist"));
+    let rejected_err = ExternalKeyProvider::new(rejected_disc)
+        .with_user_confirmation(true)
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("rejected external provider must fail"));
+    assert_eq!(rejected_err.code(), "PROVIDER_REJECTED");
+    let rejected_rendered = rejected_err.to_string();
+    assert!(rejected_rendered.contains("PROVIDER_REPORTED_FAILURE"));
+    assert!(!rejected_rendered.contains(MASTER_HEX_A));
+    assert!(!rejected_rendered.contains(PER_DB_HEX_B));
+
+    let grandchild_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-grandchild-pipe")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-grandchild-pipe must exist"));
+    let gc_start = std::time::Instant::now();
+    let gc_err = ExternalKeyProvider::new(grandchild_disc)
+        .with_user_confirmation(true)
+        .with_timeout_override(Duration::from_millis(200))
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("grandchild holding stdout must timeout"));
+    assert_eq!(gc_err.code(), "PROVIDER_TIMEOUT");
+    assert!(gc_start.elapsed() < Duration::from_secs(3));
+
+    let noread_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-no-read-stdin")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-no-read-stdin must exist"));
+    let big_targets: Vec<String> = (0..3500)
+        .map(|i| format!("message/shard_{i:04}_padding_path.db"))
+        .collect();
+    let big_req = KeyRequest::new("acc_ext", "wxid_ext", db_storage.to_string_lossy().as_ref())
+        .with_target_dbs(big_targets);
+    let stdin_start = std::time::Instant::now();
+    let stdin_err = ExternalKeyProvider::new(noread_disc)
+        .with_user_confirmation(true)
+        .with_timeout_override(Duration::from_millis(200))
+        .acquire_verified_keyset(&big_req)
+        .err()
+        .unwrap_or_else(|| panic!("blocked stdin write must timeout instead of hanging"));
+    assert_eq!(stdin_err.code(), "PROVIDER_TIMEOUT");
+    assert!(stdin_start.elapsed() < Duration::from_secs(3));
+}

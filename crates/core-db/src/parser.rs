@@ -1,0 +1,1450 @@
+//! `Zstd` 消息解压与 `XML` / `Protobuf` 扩展消息结构化解析。
+
+use std::collections::BTreeMap;
+use std::io::Read as _;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+use crate::error::DbError;
+use crate::model::{
+    CardCategory, ForwardedItem, InfoCard, MessageKind, ParsedContent,
+};
+
+/// `Zstd` 帧魔数 `0x28 0xB5 0x2F 0xFD`。
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// 单条消息 `Zstd` 解压安全上限（16 MiB，防畸形载荷耗尽内存）。
+pub const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// `MergedForward` 最大递归展开深度，防止恶意嵌套触发栈溢出。
+pub const MAX_FORWARD_DEPTH: usize = 8;
+
+/// 消息解析产物。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedMessagePayload {
+    pub kind: MessageKind,
+    pub text: String,
+    pub content: ParsedContent,
+    pub raw_type: i32,
+    pub sub_type: i32,
+    pub was_zstd_compressed: bool,
+    pub group_sender_prefix: Option<String>,
+}
+
+/// `packed_info_data`（`Protobuf`）中提取的媒体/文件名提示。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackedInfoHints {
+    pub strings: Vec<String>,
+    pub file_name: Option<String>,
+    pub md5: Option<String>,
+}
+
+/// 使用 `Zstd` 无损解压消息体字节流，限制最大输出字节数。
+pub fn decompress_zstd(bytes: &[u8]) -> Result<Vec<u8>, DbError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decoder = zstd::stream::Decoder::new(bytes)
+        .map_err(|err| DbError::Zstd(format!("初始化解码器失败: {err}")))?;
+    let limit = u64::try_from(MAX_DECOMPRESSED_BYTES)
+        .map_err(|_| DbError::Zstd("解压上限转换失败".to_owned()))?
+        .saturating_add(1);
+    let mut limited = decoder.take(limit);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|err| DbError::Zstd(format!("解压数据流失败: {err}")))?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(DbError::Zstd(format!(
+            "解压大小超过安全上限 ({MAX_DECOMPRESSED_BYTES} 字节)"
+        )));
+    }
+    Ok(out)
+}
+
+/// 检测并按需解压 `Zstd` 载荷；若 `compress_flag != 0` 但非合法 `Zstd` 流且原本已是文本/`XML`，则安全回退。
+#[must_use]
+pub fn maybe_decompress_payload(raw: &[u8], compress_flag: i32) -> (Vec<u8>, bool, Option<String>) {
+    if raw.is_empty() {
+        return (Vec::new(), false, None);
+    }
+    let has_magic = raw.starts_with(&ZSTD_MAGIC);
+    let looks_plain_text = raw.starts_with(b"<") || raw.starts_with(b"{");
+    if has_magic || (compress_flag != 0 && !looks_plain_text) {
+        match decompress_zstd(raw) {
+            Ok(decompressed) => return (decompressed, true, None),
+            Err(err) => {
+                if !has_magic && std::str::from_utf8(raw).is_ok() {
+                    return (raw.to_vec(), false, None);
+                }
+                return (raw.to_vec(), false, Some(err.to_string()));
+            }
+        }
+    }
+    (raw.to_vec(), false, None)
+}
+
+/// 解析微信 4.x 消息原始载荷（自动处理 `Zstd`、群消息发送者前缀、`XML` 与 `Protobuf`）。
+#[must_use]
+pub fn parse_message_payload(
+    full_local_type: i64,
+    raw_payload: &[u8],
+    compress_flag: i32,
+    packed_info_data: Option<&[u8]>,
+    is_group: bool,
+) -> DecodedMessagePayload {
+    let (raw_type, packed_sub_type) = split_local_type(full_local_type);
+    let (payload_bytes, was_zstd_compressed, decompress_err) =
+        maybe_decompress_payload(raw_payload, compress_flag);
+
+    if let Some(err_msg) = decompress_err {
+        let summary = format!("[未知消息类型: {raw_type}] Zstd 解压失败 ({err_msg})");
+        return DecodedMessagePayload {
+            kind: MessageKind::Unknown(raw_type),
+            text: summary.clone(),
+            content: ParsedContent::Unknown { raw_type, summary },
+            raw_type,
+            sub_type: packed_sub_type,
+            was_zstd_compressed: false,
+            group_sender_prefix: None,
+        };
+    }
+
+    let packed_hints = packed_info_data.map(extract_packed_info_hints);
+
+    let trimmed_bytes = strip_trailing_nuls(&payload_bytes);
+    let has_binary_ctrl = trimmed_bytes
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'));
+
+    let text_owned = if !has_binary_ctrl
+        && let Ok(s) = std::str::from_utf8(trimmed_bytes)
+    {
+        s.to_owned()
+    } else {
+        if let Some(proto) = try_decode_protobuf_payload(
+            raw_type,
+            packed_sub_type,
+            &payload_bytes,
+            packed_hints.as_ref(),
+            was_zstd_compressed,
+        ) {
+            return proto;
+        }
+        if let Ok(s) = std::str::from_utf8(trimmed_bytes) {
+            s.to_owned()
+        } else {
+            let summary = format!(
+                "[未知消息类型: {raw_type}] 二进制载荷 ({} 字节)",
+                payload_bytes.len()
+            );
+            return DecodedMessagePayload {
+                kind: MessageKind::Unknown(raw_type),
+                text: summary.clone(),
+                content: ParsedContent::Unknown { raw_type, summary },
+                raw_type,
+                sub_type: packed_sub_type,
+                was_zstd_compressed,
+                group_sender_prefix: None,
+            };
+        }
+    };
+
+    let (group_sender_prefix, body) = if is_group {
+        split_group_sender_prefix(&text_owned)
+    } else {
+        (None, text_owned.as_str())
+    };
+
+    decode_text_or_xml(
+        raw_type,
+        packed_sub_type,
+        body,
+        packed_hints.as_ref(),
+        was_zstd_compressed,
+        group_sender_prefix,
+    )
+}
+
+fn strip_trailing_nuls(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&0, rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+    bytes
+}
+
+#[must_use]
+fn split_local_type(full: i64) -> (i32, i32) {
+    let unsigned = u64::from_ne_bytes(full.to_ne_bytes());
+    let low = i32::try_from(unsigned & 0x7FFF_FFFF).unwrap_or(0);
+    let high = i32::try_from((unsigned >> 32) & 0x7FFF_FFFF).unwrap_or(0);
+    (low, high)
+}
+
+fn split_group_sender_prefix(text: &str) -> (Option<String>, &str) {
+    let Some((first_line, rest)) = text.split_once(":\n") else {
+        return (None, text);
+    };
+    let candidate = first_line.trim();
+    if !candidate.is_empty()
+        && candidate.len() <= 64
+        && !candidate.contains('<')
+        && !candidate.contains(' ')
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'@')
+    {
+        return (Some(candidate.to_owned()), rest);
+    }
+    (None, text)
+}
+
+fn decode_text_or_xml(
+    raw_type: i32,
+    packed_sub_type: i32,
+    body: &str,
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let trimmed = body.trim();
+    match raw_type {
+        1 => {
+            let text = body.to_owned();
+            DecodedMessagePayload {
+                kind: MessageKind::Text,
+                text: text.clone(),
+                content: ParsedContent::Text { text },
+                raw_type,
+                sub_type: packed_sub_type,
+                was_zstd_compressed,
+                group_sender_prefix,
+            }
+        }
+        10000 | 10002 => {
+            let text = if trimmed.starts_with('<') {
+                extract_xml_plain_text(trimmed)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| trimmed.to_owned())
+            } else {
+                trimmed.to_owned()
+            };
+            DecodedMessagePayload {
+                kind: MessageKind::System,
+                text: text.clone(),
+                content: ParsedContent::System { text },
+                raw_type,
+                sub_type: packed_sub_type,
+                was_zstd_compressed,
+                group_sender_prefix,
+            }
+        }
+        3 => parse_image_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
+        34 => parse_voice_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
+        43 => parse_video_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
+        47 => parse_emoji_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
+        48 => parse_location_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
+        50 => parse_call_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
+        49 => parse_appmsg_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
+        other => {
+            let fallback_text = if trimmed.starts_with('<') {
+                extract_xml_plain_text(trimmed)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| truncate_preview(trimmed, 120))
+            } else if !trimmed.is_empty() {
+                truncate_preview(trimmed, 120)
+            } else {
+                "无文本内容".to_owned()
+            };
+            let summary = format!("[未知消息类型: {other}] {fallback_text}");
+            DecodedMessagePayload {
+                kind: MessageKind::Unknown(other),
+                text: summary.clone(),
+                content: ParsedContent::Unknown {
+                    raw_type: other,
+                    summary,
+                },
+                raw_type: other,
+                sub_type: packed_sub_type,
+                was_zstd_compressed,
+                group_sender_prefix,
+            }
+        }
+    }
+}
+
+fn parse_image_xml(
+    raw_type: i32,
+    sub_type: i32,
+    xml: &str,
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let mut md5 = None;
+    let mut aes_key = None;
+    let mut length = None;
+    let mut thumb_length = None;
+
+    if let Ok(doc) = parse_xml_tree(xml)
+        && let Some(img) = doc.find_first("img")
+    {
+        md5 = img.attr("md5").map(str::to_owned);
+        aes_key = img.attr("aeskey").map(str::to_owned);
+        length = img.attr("length").and_then(|v| v.parse::<u64>().ok());
+        thumb_length = img.attr("hdlength").or_else(|| img.attr("thumblength")).and_then(|v| v.parse::<u64>().ok());
+    }
+    if md5.is_none() {
+        md5 = packed_hints.and_then(|h| h.md5.clone());
+    }
+
+    let text = match md5.as_deref() {
+        Some(m) => format!("[图片 md5:{m}]"),
+        None => "[图片]".to_owned(),
+    };
+    DecodedMessagePayload {
+        kind: MessageKind::Image,
+        text,
+        content: ParsedContent::Image {
+            md5,
+            aes_key,
+            length,
+            thumb_length,
+        },
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_voice_xml(
+    raw_type: i32,
+    sub_type: i32,
+    xml: &str,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let mut length_ms = None;
+    let mut voice_format = None;
+    let mut client_msg_id = None;
+
+    if let Ok(doc) = parse_xml_tree(xml)
+        && let Some(voice) = doc.find_first("voicemsg")
+    {
+        length_ms = voice.attr("voicelength").and_then(|v| v.parse::<u64>().ok());
+        voice_format = voice.attr("voiceformat").and_then(|v| v.parse::<i32>().ok());
+        client_msg_id = voice.attr("clientmsgid").map(str::to_owned);
+    }
+
+    let text = match length_ms {
+        Some(ms) => {
+            let secs = ms.div_ceil(1000);
+            format!("[语音 {secs}s]")
+        }
+        None => "[语音]".to_owned(),
+    };
+    DecodedMessagePayload {
+        kind: MessageKind::Voice,
+        text,
+        content: ParsedContent::Voice {
+            length_ms,
+            voice_format,
+            client_msg_id,
+        },
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_video_xml(
+    raw_type: i32,
+    sub_type: i32,
+    xml: &str,
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let mut md5 = None;
+    let mut length = None;
+    let mut play_length_sec = None;
+    let mut thumb_length = None;
+
+    if let Ok(doc) = parse_xml_tree(xml)
+        && let Some(video) = doc.find_first("videomsg")
+    {
+        md5 = video.attr("md5").or_else(|| video.attr("newmd5")).map(str::to_owned);
+        length = video.attr("length").and_then(|v| v.parse::<u64>().ok());
+        play_length_sec = video.attr("playlength").and_then(|v| v.parse::<u64>().ok());
+        thumb_length = video.attr("cdnthumblength").and_then(|v| v.parse::<u64>().ok());
+    }
+    if md5.is_none() {
+        md5 = packed_hints.and_then(|h| h.md5.clone());
+    }
+
+    let text = match play_length_sec {
+        Some(sec) => format!("[视频 {sec}s]"),
+        None => "[视频]".to_owned(),
+    };
+    DecodedMessagePayload {
+        kind: MessageKind::Video,
+        text,
+        content: ParsedContent::Video {
+            md5,
+            length,
+            play_length_sec,
+            thumb_length,
+        },
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_emoji_xml(
+    raw_type: i32,
+    sub_type: i32,
+    xml: &str,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let mut md5 = None;
+    let mut product_id = None;
+    let mut width = None;
+    let mut height = None;
+
+    if let Ok(doc) = parse_xml_tree(xml)
+        && let Some(emoji) = doc.find_first("emoji")
+    {
+        md5 = emoji.attr("md5").map(str::to_owned);
+        product_id = emoji
+            .attr("productid")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        width = emoji.attr("width").and_then(|v| v.parse::<u32>().ok());
+        height = emoji.attr("height").and_then(|v| v.parse::<u32>().ok());
+    }
+
+    // 严格只生成本地缓存索引键，绝不提取或请求微信 CDN URL。
+    let local_cache_key = match (&product_id, &md5) {
+        (Some(pid), Some(m)) => Some(format!("emoji/{pid}/{m}")),
+        (None, Some(m)) => Some(format!("emoji/custom/{m}")),
+        _ => None,
+    };
+
+    let mut details = Vec::new();
+    if let Some(m) = &md5 {
+        details.push(("md5".to_owned(), m.clone()));
+    }
+    if let Some(pid) = &product_id {
+        details.push(("product_id".to_owned(), pid.clone()));
+    }
+    if let Some(key) = &local_cache_key {
+        details.push(("local_cache_key".to_owned(), key.clone()));
+    }
+
+    let card = InfoCard {
+        category: CardCategory::Emoji,
+        title: "自定义表情".to_owned(),
+        subtitle: local_cache_key.clone(),
+        details,
+    };
+    let text = match md5.as_deref() {
+        Some(m) => format!("[表情 {m}]"),
+        None => "[表情]".to_owned(),
+    };
+
+    DecodedMessagePayload {
+        kind: MessageKind::Emoji,
+        text,
+        content: ParsedContent::Emoji {
+            md5,
+            product_id,
+            local_cache_key,
+            width,
+            height,
+            card,
+        },
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_location_xml(
+    raw_type: i32,
+    sub_type: i32,
+    xml: &str,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let mut label = String::new();
+    let mut poiname = String::new();
+    let mut lat = String::new();
+    let mut lon = String::new();
+    let mut scale = String::new();
+
+    if let Ok(doc) = parse_xml_tree(xml)
+        && let Some(loc) = doc.find_first("location")
+    {
+        loc.attr("label").unwrap_or_default().clone_into(&mut label);
+        loc.attr("poiname").unwrap_or_default().clone_into(&mut poiname);
+        loc.attr("x").unwrap_or_default().clone_into(&mut lat);
+        loc.attr("y").unwrap_or_default().clone_into(&mut lon);
+        loc.attr("scale").unwrap_or_default().clone_into(&mut scale);
+    }
+
+    let title = if !poiname.is_empty() {
+        poiname
+    } else if !label.is_empty() {
+        label.clone()
+    } else {
+        "位置信息".to_owned()
+    };
+    let subtitle = (!label.is_empty() && label != title).then_some(label);
+    let mut details = Vec::new();
+    if !lat.is_empty() && !lon.is_empty() {
+        details.push(("坐标".to_owned(), format!("{lat}, {lon}")));
+    }
+    if !scale.is_empty() {
+        details.push(("缩放".to_owned(), scale));
+    }
+
+    let text = format!("[位置] {title}");
+    let card = InfoCard {
+        category: CardCategory::Location,
+        title,
+        subtitle,
+        details,
+    };
+
+    DecodedMessagePayload {
+        kind: MessageKind::Location,
+        text,
+        content: ParsedContent::Card(card),
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_call_xml(
+    raw_type: i32,
+    sub_type: i32,
+    xml: &str,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let mut call_type = "语音/视频通话".to_owned();
+    let mut duration_or_msg = None;
+
+    if let Ok(doc) = parse_xml_tree(xml) {
+        if let Some(bubble) = doc.find_first("VoIPBubbleMsg") {
+            if let Some(msg) = bubble.child_text("msg").filter(|s| !s.is_empty()) {
+                duration_or_msg = Some(msg);
+            }
+            if let Some(rt) = bubble.child_text("room_type") {
+                if rt == "1" {
+                    "语音通话".clone_into(&mut call_type);
+                } else if rt == "0" {
+                    "视频通话".clone_into(&mut call_type);
+                }
+            }
+        } else if let Some(invite) = doc.find_first("voipinvitemsg") {
+            if invite.child_text("invite_type").as_deref() == Some("1") {
+                "语音通话".clone_into(&mut call_type);
+            } else {
+                "视频通话".clone_into(&mut call_type);
+            }
+        }
+    }
+
+    let mut details = Vec::new();
+    if let Some(desc) = &duration_or_msg {
+        details.push(("状态".to_owned(), desc.clone()));
+    }
+    let text = match &duration_or_msg {
+        Some(desc) => format!("[通话] {call_type} - {desc}"),
+        None => format!("[通话] {call_type}"),
+    };
+    let card = InfoCard {
+        category: CardCategory::Call,
+        title: call_type,
+        subtitle: duration_or_msg,
+        details,
+    };
+
+    DecodedMessagePayload {
+        kind: MessageKind::Call,
+        text,
+        content: ParsedContent::Card(card),
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_appmsg_xml(
+    raw_type: i32,
+    packed_sub_type: i32,
+    xml: &str,
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let Ok(doc) = parse_xml_tree(xml) else {
+        return build_unknown_payload(
+            raw_type,
+            packed_sub_type,
+            format!(
+                "[未知消息类型: {raw_type}] XML 解析降级: {}",
+                truncate_preview(xml, 120)
+            ),
+            was_zstd_compressed,
+            group_sender_prefix,
+        );
+    };
+
+    let Some(appmsg) = doc.find_first("appmsg") else {
+        let fallback = extract_xml_plain_text(xml)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| truncate_preview(xml, 120));
+        return build_unknown_payload(
+            raw_type,
+            packed_sub_type,
+            format!("[未知消息类型: {raw_type}] {fallback}"),
+            was_zstd_compressed,
+            group_sender_prefix,
+        );
+    };
+
+    let app_type = appmsg
+        .child_text("type")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(packed_sub_type);
+    let title = appmsg.child_text("title").unwrap_or_default();
+    let des = appmsg.child_text("des");
+    let url = appmsg.child_text("url");
+
+    match app_type {
+        3..=5 => parse_appmsg_link(raw_type, app_type, title, des, url, &doc, was_zstd_compressed, group_sender_prefix),
+        6 => parse_appmsg_file(raw_type, app_type, title, appmsg, packed_hints, was_zstd_compressed, group_sender_prefix),
+        19 => parse_merged_forward_appmsg(raw_type, app_type, &title, appmsg, was_zstd_compressed, group_sender_prefix),
+        33 | 36 => parse_appmsg_miniprogram(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
+        57 => parse_appmsg_quote(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
+        2000 => parse_appmsg_transfer(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
+        2001 => parse_appmsg_red_packet(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
+        other_sub => {
+            let clean = if title.is_empty() {
+                des.unwrap_or_else(|| "未知扩展卡片".to_owned())
+            } else {
+                title
+            };
+            build_unknown_payload(
+                other_sub,
+                other_sub,
+                format!("[未知扩展类型: {raw_type}/{other_sub}] {clean}"),
+                was_zstd_compressed,
+                group_sender_prefix,
+            )
+        }
+    }
+}
+
+fn build_unknown_payload(
+    raw_type: i32,
+    sub_type: i32,
+    summary: String,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    DecodedMessagePayload {
+        kind: MessageKind::Unknown(raw_type),
+        text: summary.clone(),
+        content: ParsedContent::Unknown { raw_type, summary },
+        raw_type,
+        sub_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_appmsg_link(
+    raw_type: i32,
+    app_type: i32,
+    title: String,
+    des: Option<String>,
+    url: Option<String>,
+    doc: &XmlNode,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let clean_title = if title.is_empty() {
+        "链接".to_owned()
+    } else {
+        title
+    };
+    let source_name = doc
+        .find_first("appinfo")
+        .and_then(|a| a.child_text("appname"))
+        .filter(|s| !s.is_empty());
+    let mut details = Vec::new();
+    if let Some(u) = &url {
+        details.push(("url".to_owned(), u.clone()));
+    }
+    if let Some(src) = &source_name {
+        details.push(("来源".to_owned(), src.clone()));
+    }
+    let card = InfoCard {
+        category: CardCategory::Link,
+        title: clean_title.clone(),
+        subtitle: des.clone(),
+        details,
+    };
+    let text = format!("[链接] {clean_title}");
+    DecodedMessagePayload {
+        kind: MessageKind::Link,
+        text,
+        content: ParsedContent::Link {
+            title: clean_title,
+            description: des,
+            url,
+            source_name,
+            card,
+        },
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_appmsg_file(
+    raw_type: i32,
+    app_type: i32,
+    title: String,
+    appmsg: &XmlNode,
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let file_name = if title.is_empty() {
+        packed_hints
+            .and_then(|h| h.file_name.clone())
+            .unwrap_or_else(|| "未命名文件".to_owned())
+    } else {
+        title
+    };
+    let appattach = appmsg.find_first("appattach");
+    let size_bytes = appattach
+        .and_then(|a| a.child_text("totallen"))
+        .and_then(|v| v.parse::<u64>().ok());
+    let ext = appattach
+        .and_then(|a| a.child_text("fileext"))
+        .filter(|s| !s.is_empty());
+    let md5 = appmsg
+        .find_first("md5")
+        .and_then(XmlNode::text_opt)
+        .or_else(|| packed_hints.and_then(|h| h.md5.clone()));
+    let text = format!("[文件] {file_name}");
+    DecodedMessagePayload {
+        kind: MessageKind::File,
+        text,
+        content: ParsedContent::File {
+            file_name,
+            size_bytes,
+            ext,
+            md5,
+        },
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_appmsg_miniprogram(
+    raw_type: i32,
+    app_type: i32,
+    title: String,
+    appmsg: &XmlNode,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let weapp = appmsg.find_first("weappinfo");
+    let source_name = appmsg
+        .child_text("sourcedisplayname")
+        .or_else(|| weapp.and_then(|w| w.child_text("sourcedisplayname")));
+    let appid = weapp.and_then(|w| w.child_text("appid"));
+    let pagepath = weapp.and_then(|w| w.child_text("pagepath"));
+    let clean_title = if title.is_empty() {
+        source_name.clone().unwrap_or_else(|| "小程序".to_owned())
+    } else {
+        title
+    };
+    let mut details = Vec::new();
+    if let Some(id) = appid {
+        details.push(("appid".to_owned(), id));
+    }
+    if let Some(path) = pagepath {
+        details.push(("pagepath".to_owned(), path));
+    }
+    let card = InfoCard {
+        category: CardCategory::MiniProgram,
+        title: clean_title.clone(),
+        subtitle: source_name,
+        details,
+    };
+    let text = format!("[小程序] {clean_title}");
+    DecodedMessagePayload {
+        kind: MessageKind::MiniProgram,
+        text,
+        content: ParsedContent::Card(card),
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_appmsg_quote(
+    raw_type: i32,
+    app_type: i32,
+    title: String,
+    appmsg: &XmlNode,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let refer = appmsg.find_first("refermsg");
+    let quoted_sender = refer
+        .and_then(|r| r.child_text("displayname"))
+        .filter(|s| !s.is_empty());
+    let quoted_content = refer
+        .and_then(|r| r.child_text("content"))
+        .unwrap_or_default();
+    let quoted_server_id = refer
+        .and_then(|r| r.child_text("svrid"))
+        .and_then(|v| v.parse::<i64>().ok());
+    let quoted_type = refer
+        .and_then(|r| r.child_text("type"))
+        .and_then(|v| v.parse::<i32>().ok());
+    let clean_text = if title.is_empty() {
+        "[引用消息]".to_owned()
+    } else {
+        title
+    };
+    let display = match &quoted_sender {
+        Some(sender) => format!("{clean_text} (引用 {sender}: {quoted_content})"),
+        None => clean_text.clone(),
+    };
+    DecodedMessagePayload {
+        kind: MessageKind::Quote,
+        text: display,
+        content: ParsedContent::Quote {
+            text: clean_text,
+            quoted_sender,
+            quoted_content,
+            quoted_server_id,
+            quoted_type,
+        },
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_appmsg_transfer(
+    raw_type: i32,
+    app_type: i32,
+    title: String,
+    appmsg: &XmlNode,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let pay = appmsg.find_first("wcpayinfo");
+    let fee = pay
+        .and_then(|p| p.child_text("feedesc"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if title.is_empty() {
+                "微信转账".to_owned()
+            } else {
+                title
+            }
+        });
+    let memo = pay
+        .and_then(|p| p.child_text("pay_memo"))
+        .filter(|s| !s.is_empty());
+    let mut details = Vec::new();
+    if let Some(sub) = pay.and_then(|p| p.child_text("paysubtype")) {
+        details.push(("paysubtype".to_owned(), sub));
+    }
+    if let Some(tid) = pay.and_then(|p| p.child_text("transferid")) {
+        details.push(("transfer_id".to_owned(), tid));
+    }
+    let card = InfoCard {
+        category: CardCategory::Transfer,
+        title: fee.clone(),
+        subtitle: memo.clone(),
+        details,
+    };
+    let text = match memo {
+        Some(m) => format!("[转账] {fee} ({m})"),
+        None => format!("[转账] {fee}"),
+    };
+    DecodedMessagePayload {
+        kind: MessageKind::Transfer,
+        text,
+        content: ParsedContent::Card(card),
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_appmsg_red_packet(
+    raw_type: i32,
+    app_type: i32,
+    title: String,
+    appmsg: &XmlNode,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let pay = appmsg.find_first("wcpayinfo");
+    let sender_title = pay
+        .and_then(|p| p.child_text("sendertitle"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if title.is_empty() {
+                "微信红包".to_owned()
+            } else {
+                title
+            }
+        });
+    let receiver_title = pay
+        .and_then(|p| p.child_text("receivertitle"))
+        .filter(|s| !s.is_empty());
+    let mut details = Vec::new();
+    if let Some(scene) = pay.and_then(|p| p.child_text("sceneid")) {
+        details.push(("scene_id".to_owned(), scene));
+    }
+    let card = InfoCard {
+        category: CardCategory::RedPacket,
+        title: sender_title.clone(),
+        subtitle: receiver_title,
+        details,
+    };
+    let text = format!("[红包] {sender_title}");
+    DecodedMessagePayload {
+        kind: MessageKind::RedPacket,
+        text,
+        content: ParsedContent::Card(card),
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn parse_merged_forward_appmsg(
+    raw_type: i32,
+    app_type: i32,
+    title: &str,
+    appmsg: &XmlNode,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+) -> DecodedMessagePayload {
+    let clean_title = if title.is_empty() {
+        "聊天记录".to_owned()
+    } else {
+        title.to_owned()
+    };
+    let mut items = Vec::new();
+    let mut truncated_by_depth = false;
+
+    if let Some(recorditem) = appmsg.find_first("recorditem") {
+        if let Some(recordinfo) = recorditem.find_first("recordinfo") {
+            extract_recordinfo_items(recordinfo, 0, &mut items, &mut truncated_by_depth);
+        } else {
+            let inner_xml = recorditem.all_text();
+            if inner_xml.contains('<')
+                && let Ok(inner_doc) = parse_xml_tree(&inner_xml)
+                && let Some(recordinfo) = inner_doc.find_first("recordinfo")
+            {
+                extract_recordinfo_items(recordinfo, 0, &mut items, &mut truncated_by_depth);
+            }
+        }
+    }
+
+    let text = format!("[合并转发] {clean_title} ({}条)", items.len());
+    DecodedMessagePayload {
+        kind: MessageKind::MergedForward,
+        text,
+        content: ParsedContent::MergedForward {
+            title: clean_title,
+            items,
+            truncated_by_depth,
+        },
+        raw_type,
+        sub_type: app_type,
+        was_zstd_compressed,
+        group_sender_prefix,
+    }
+}
+
+fn extract_recordinfo_items(
+    recordinfo: &XmlNode,
+    depth: usize,
+    out: &mut Vec<ForwardedItem>,
+    truncated_by_depth: &mut bool,
+) {
+    if depth >= MAX_FORWARD_DEPTH {
+        *truncated_by_depth = true;
+        return;
+    }
+
+    let Some(datalist) = recordinfo.find_first("datalist") else {
+        return;
+    };
+    for dataitem in datalist.children_named("dataitem") {
+        let sender_name = dataitem
+            .child_text("sourcename")
+            .unwrap_or_else(|| "未知发送者".to_owned());
+        let timestamp_label = dataitem.child_text("sourcetime").unwrap_or_default();
+        let data_type = dataitem
+            .attr("datatype")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(1);
+        let title = dataitem.child_text("datatitle").unwrap_or_default();
+        let desc = dataitem.child_text("datadesc").unwrap_or_default();
+
+        let (kind, summary) = match data_type {
+            1 => (MessageKind::Text, desc.clone()),
+            2 => (MessageKind::Image, "[图片]".to_owned()),
+            3 => (MessageKind::Voice, "[语音]".to_owned()),
+            4 => (MessageKind::Video, "[视频]".to_owned()),
+            5 => (
+                MessageKind::Link,
+                if title.is_empty() {
+                    "[链接]".to_owned()
+                } else {
+                    format!("[链接] {title}")
+                },
+            ),
+            8 => (
+                MessageKind::File,
+                if title.is_empty() {
+                    "[文件]".to_owned()
+                } else {
+                    format!("[文件] {title}")
+                },
+            ),
+            17 => (
+                MessageKind::MergedForward,
+                if title.is_empty() {
+                    "[合并转发]".to_owned()
+                } else {
+                    format!("[合并转发] {title}")
+                },
+            ),
+            other => (
+                MessageKind::Unknown(other),
+                if !desc.is_empty() {
+                    desc.clone()
+                } else if !title.is_empty() {
+                    title.clone()
+                } else {
+                    format!("[转发条目:{other}]")
+                },
+            ),
+        };
+
+        let mut children = Vec::new();
+        if let Some(nested_info) = dataitem.find_first("recordinfo") {
+            extract_recordinfo_items(nested_info, depth + 1, &mut children, truncated_by_depth);
+        } else if let Some(nested_xml) = dataitem
+            .child_text("recordxml")
+            .or_else(|| dataitem.child_text("recorditem"))
+            && nested_xml.contains('<')
+            && let Ok(nested_doc) = parse_xml_tree(&nested_xml)
+            && let Some(nested_info) = nested_doc.find_first("recordinfo")
+        {
+            extract_recordinfo_items(nested_info, depth + 1, &mut children, truncated_by_depth);
+        }
+
+        out.push(ForwardedItem {
+            sender_name,
+            timestamp_label,
+            data_type,
+            kind,
+            summary,
+            children,
+        });
+    }
+}
+
+/// 尝试将 `Protobuf` 线格式消息体（或内嵌 `XML`/文本）解包为结构化消息。
+fn try_decode_protobuf_payload(
+    raw_type: i32,
+    packed_sub_type: i32,
+    bytes: &[u8],
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+) -> Option<DecodedMessagePayload> {
+    let strings = collect_protobuf_utf8_strings(bytes, 0);
+    if strings.is_empty() {
+        return None;
+    }
+
+    if let Some(xml) = strings.iter().find(|s| s.trim_start().starts_with('<')) {
+        return Some(decode_text_or_xml(
+            raw_type,
+            packed_sub_type,
+            xml,
+            packed_hints,
+            was_zstd_compressed,
+            None,
+        ));
+    }
+
+    let joined = strings.join(" | ");
+    if raw_type == 1 {
+        return Some(DecodedMessagePayload {
+            kind: MessageKind::Text,
+            text: joined.clone(),
+            content: ParsedContent::Text { text: joined },
+            raw_type,
+            sub_type: packed_sub_type,
+            was_zstd_compressed,
+            group_sender_prefix: None,
+        });
+    }
+
+    let summary = format!("[未知消息类型: {raw_type}] Protobuf: {}", truncate_preview(&joined, 120));
+    Some(DecodedMessagePayload {
+        kind: MessageKind::Unknown(raw_type),
+        text: summary.clone(),
+        content: ParsedContent::Unknown { raw_type, summary },
+        raw_type,
+        sub_type: packed_sub_type,
+        was_zstd_compressed,
+        group_sender_prefix: None,
+    })
+}
+
+/// 从 `Protobuf` `packed_info_data` 中提取可读文件名与 `MD5` 提示。
+#[must_use]
+pub fn extract_packed_info_hints(bytes: &[u8]) -> PackedInfoHints {
+    let strings = collect_protobuf_utf8_strings(bytes, 0);
+    let mut hints = PackedInfoHints::default();
+    for s in strings {
+        if hints.md5.is_none()
+            && s.len() == 32
+            && s.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            hints.md5 = Some(s.to_ascii_lowercase());
+        } else if hints.file_name.is_none() && s.contains('.') && !s.contains('<') && s.len() <= 255 {
+            hints.file_name = Some(s.clone());
+        }
+        hints.strings.push(s);
+    }
+    hints
+}
+
+fn collect_protobuf_utf8_strings(bytes: &[u8], depth: usize) -> Vec<String> {
+    if depth >= 4 || bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut valid_fields = 0usize;
+
+    while pos < bytes.len() {
+        let Some((tag, next_pos)) = read_varint(bytes, pos) else {
+            return if valid_fields > 0 { out } else { Vec::new() };
+        };
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_num == 0 {
+            return Vec::new();
+        }
+        pos = next_pos;
+
+        match wire_type {
+            0 => {
+                let Some((_, np)) = read_varint(bytes, pos) else {
+                    return Vec::new();
+                };
+                pos = np;
+                valid_fields += 1;
+            }
+            1 => {
+                if pos.checked_add(8).is_none_or(|end| end > bytes.len()) {
+                    return Vec::new();
+                }
+                pos += 8;
+                valid_fields += 1;
+            }
+            2 => {
+                let Some((len_u64, np)) = read_varint(bytes, pos) else {
+                    return Vec::new();
+                };
+                let Ok(len) = usize::try_from(len_u64) else {
+                    return Vec::new();
+                };
+                let Some(end) = np.checked_add(len) else {
+                    return Vec::new();
+                };
+                if end > bytes.len() {
+                    return Vec::new();
+                }
+                let slice = &bytes[np..end];
+                if let Ok(text) = std::str::from_utf8(slice) {
+                    let clean = text.trim();
+                    if !clean.is_empty() && clean.chars().all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t') {
+                        out.push(clean.to_owned());
+                    } else {
+                        out.extend(collect_protobuf_utf8_strings(slice, depth + 1));
+                    }
+                } else {
+                    out.extend(collect_protobuf_utf8_strings(slice, depth + 1));
+                }
+                pos = end;
+                valid_fields += 1;
+            }
+            5 => {
+                if pos.checked_add(4).is_none_or(|end| end > bytes.len()) {
+                    return Vec::new();
+                }
+                pos += 4;
+                valid_fields += 1;
+            }
+            _ => return Vec::new(),
+        }
+    }
+
+    out
+}
+
+fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    let mut idx = start;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        idx += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, idx));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct XmlNode {
+    name: String,
+    attrs: BTreeMap<String, String>,
+    text: String,
+    children: Vec<XmlNode>,
+}
+
+impl XmlNode {
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.attrs.get(key).map(String::as_str)
+    }
+
+    fn text_opt(&self) -> Option<String> {
+        let trimmed = self.text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    fn child_text(&self, name: &str) -> Option<String> {
+        self.children
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(XmlNode::text_opt)
+    }
+
+    fn find_first(&self, target: &str) -> Option<&Self> {
+        if self.name == target {
+            return Some(self);
+        }
+        for child in &self.children {
+            if let Some(found) = child.find_first(target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn children_named(&self, target: &str) -> impl Iterator<Item = &Self> {
+        self.children.iter().filter(move |c| c.name == target)
+    }
+
+    fn all_text(&self) -> String {
+        let mut buf = self.text.clone();
+        for child in &self.children {
+            if !buf.is_empty() && !child.text.is_empty() {
+                buf.push(' ');
+            }
+            buf.push_str(&child.all_text());
+        }
+        buf
+    }
+}
+
+fn parse_xml_tree(xml: &str) -> Result<XmlNode, DbError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut stack: Vec<XmlNode> = vec![XmlNode {
+        name: "__root__".to_owned(),
+        attrs: BTreeMap::new(),
+        text: String::new(),
+        children: Vec::new(),
+    }];
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let v = attr
+                        .decode_and_unescape_value(reader.decoder())
+                        .map_or_else(
+                            |_| String::from_utf8_lossy(attr.value.as_ref()).into_owned(),
+                            std::borrow::Cow::into_owned,
+                        );
+                    attrs.insert(k, v);
+                }
+                stack.push(XmlNode {
+                    name,
+                    attrs,
+                    text: String::new(),
+                    children: Vec::new(),
+                });
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let v = attr
+                        .decode_and_unescape_value(reader.decoder())
+                        .map_or_else(
+                            |_| String::from_utf8_lossy(attr.value.as_ref()).into_owned(),
+                            std::borrow::Cow::into_owned,
+                        );
+                    attrs.insert(k, v);
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(XmlNode {
+                        name,
+                        attrs,
+                        text: String::new(),
+                        children: Vec::new(),
+                    });
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let decoded = e.unescape().map_or_else(
+                    |_| String::from_utf8_lossy(e.as_ref()).into_owned(),
+                    std::borrow::Cow::into_owned,
+                );
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&decoded);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref()).into_owned();
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&text);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if stack.len() > 1
+                    && let Some(node) = stack.pop()
+                    && let Some(parent) = stack.last_mut()
+                {
+                    parent.children.push(node);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => return Err(DbError::InvalidArgument(format!("XML 解析失败: {err}"))),
+        }
+    }
+
+    if stack.len() != 1 {
+        return Err(DbError::InvalidArgument("XML 标签未闭合".to_owned()));
+    }
+    stack
+        .pop()
+        .ok_or_else(|| DbError::InvalidArgument("空 XML 树".to_owned()))
+}
+
+fn extract_xml_plain_text(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut parts = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Text(e)) => {
+                let s = e.unescape().map_or_else(
+                    |_| String::from_utf8_lossy(e.as_ref()).into_owned(),
+                    std::borrow::Cow::into_owned,
+                );
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let s = String::from_utf8_lossy(e.as_ref()).into_owned();
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}

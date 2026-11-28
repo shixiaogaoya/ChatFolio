@@ -5,7 +5,21 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "微信 4.x V1/动态V2 图片解密、WxAM 拆包与 SILK 语音解码模型"
+description = "微信 4.x V1/动态V2 图片解密、WxAM 拆包与 SILK 语音解码引擎"
+
+[dependencies]
+memotrace-core-crypto = { path = "../core-crypto" }
+aes = "0.8"
+ecb = "0.1"
+md-5 = "0.10"
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
