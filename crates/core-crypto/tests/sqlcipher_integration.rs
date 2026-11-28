@@ -1,0 +1,556 @@
+//! `SQLCipher` 4 加密库解密、`-wal` 帧合并、`KeySet` 解析与 `rayon` 增量并行管线集成测试。
+
+use std::fs;
+use std::path::Path;
+
+use memotrace_core_crypto::test_support::{
+    SyntheticWalFrame, build_encrypted_wal, build_plaintext_sqlite_with_reserve,
+    encrypt_sqlite_bytes, write_synthetic_encrypted_db,
+};
+use memotrace_core_crypto::{
+    CryptoError, DecryptAccountOptions, KeyHex, KeySet, KeyVerifyStatus, OfflineV2MediaKey,
+    SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC, decrypt_account, decrypt_database,
+    verify_decrypted_sqlite_smoke, verify_first_page, verify_first_page_file, wal_path_for,
+};
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const MASTER_HEX: &str = "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";
+const ALT_HEX: &str = "ffeeddccbbaa99887766554433221100fedcba9876543210fedcba9876543210";
+const WRONG_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const V2_AES_HEX: &str = "0102030405060708090a0b0c0d0e0f10";
+
+#[test]
+fn key_hex_sha256_fingerprint_and_redaction() -> TestResult {
+    let key = KeyHex::from_hex(&format!("  {}  ", MASTER_HEX.to_ascii_uppercase()))?;
+    let expected_digest = Sha256::digest(key.as_bytes());
+    let expected_tag = format!(
+        "fp:{:02x}{:02x}{:02x}{:02x}",
+        expected_digest[0], expected_digest[1], expected_digest[2], expected_digest[3]
+    );
+    assert_eq!(key.redacted_tag(), expected_tag);
+    assert_eq!(&*key.to_hex_zeroizing(), MASTER_HEX);
+
+    let dbg = format!("{key:?}");
+    let disp = format!("{key}");
+    assert!(!dbg.contains("001122334455"));
+    assert!(!disp.contains("89abcdef"));
+    assert!(dbg.contains(&expected_tag));
+    assert!(disp.contains(&expected_tag));
+
+    assert!(matches!(
+        KeyHex::from_hex("abcd"),
+        Err(CryptoError::InvalidKeyLength {
+            expected: 32,
+            actual: 2
+        })
+    ));
+    assert!(matches!(
+        KeyHex::from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        Err(CryptoError::HexError(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn offline_v2_media_key_sha256_and_redaction() -> TestResult {
+    let v2 = OfflineV2MediaKey::from_aes_hex_and_xor(V2_AES_HEX, 0x37)?;
+    assert_eq!(v2.xor_key(), 0x37);
+
+    let mut hasher = Sha256::new();
+    hasher.update(v2.aes_key());
+    hasher.update([0x37_u8]);
+    let digest = hasher.finalize();
+    let expected_tag = format!(
+        "fp:{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    assert_eq!(v2.redacted_tag(), expected_tag);
+
+    let dbg = format!("{v2:?}");
+    let disp = format!("{v2}");
+    assert!(!dbg.contains("01020304"));
+    assert!(!disp.contains("0d0e0f10"));
+    assert!(!dbg.contains("55"));
+    assert!(dbg.contains(&expected_tag));
+    Ok(())
+}
+
+#[test]
+fn key_set_json_roundtrip_normalization_and_resolution_order() -> TestResult {
+    let json_with_alias = format!(
+        r#"{{
+            "key_hex": "{MASTER_HEX}",
+            "db_keys": {{
+                ".\\Message\\Message_0.db": "{ALT_HEX}",
+                "hardlink.db": "{WRONG_HEX}"
+            }},
+            "v2_media_key": {{
+                "aes_key_hex": "{V2_AES_HEX}",
+                "xor_key": 55
+            }}
+        }}"#
+    );
+
+    let parsed = KeySet::from_json_str(&json_with_alias)?;
+    let master = KeyHex::from_hex(MASTER_HEX)?;
+    let alt = KeyHex::from_hex(ALT_HEX)?;
+    let wrong = KeyHex::from_hex(WRONG_HEX)?;
+
+    // 1. 归一化精确相对路径匹配
+    assert_eq!(
+        parsed.resolve_for_db("/message\\message_0.db"),
+        Some(&alt)
+    );
+    // 2. 仅文件名匹配
+    assert_eq!(
+        parsed.resolve_for_db("hardlink/hardlink.db"),
+        Some(&wrong)
+    );
+    // 3. 未命中回退 master_key
+    assert_eq!(
+        parsed.resolve_for_db("contact/contact.db"),
+        Some(&master)
+    );
+
+    let dbg = format!("{parsed:?}");
+    assert!(!dbg.contains("00112233"));
+    assert!(!dbg.contains("ffeeddcc"));
+    assert!(!dbg.contains("01020304"));
+    assert!(dbg.contains("message/message_0.db"));
+
+    let exported = parsed.to_json_zeroizing()?;
+    let reparsed = KeySet::from_json_str(&exported)?;
+    assert_eq!(parsed, reparsed);
+    Ok(())
+}
+
+#[test]
+fn first_page_verification_and_multipage_roundtrip() -> TestResult {
+    let tmp = TempDir::new()?;
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    let wrong_key = KeyHex::from_hex(WRONG_HEX)?;
+    let salt = [0x12_u8; 16];
+
+    let mut stmts = vec!["CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT NOT NULL);"];
+    let mut inserts = Vec::new();
+    for i in 0..120 {
+        inserts.push(format!(
+            "INSERT INTO messages (id, body) VALUES ({i}, 'hello memotrace message payload #{i:04} padding_0123456789abcdef');"
+        ));
+    }
+    for sql in &inserts {
+        stmts.push(sql.as_str());
+    }
+
+    let src_db = tmp.path().join("src").join("message_0.db");
+    let plain_bytes = write_synthetic_encrypted_db(tmp.path(), &src_db, &key, salt, &stmts)?;
+    assert!(
+        plain_bytes.len() >= SQLCIPHER4_PAGE_SIZE * 3,
+        "预期多页测试样本至少包含 3 页，实际 {} 字节",
+        plain_bytes.len()
+    );
+
+    // 首页内存与文件校验
+    let enc_bytes = fs::read(&src_db)?;
+    assert_eq!(verify_first_page(&key, &enc_bytes)?, KeyVerifyStatus::Verified);
+    assert_eq!(
+        verify_first_page(&wrong_key, &enc_bytes)?,
+        KeyVerifyStatus::Rejected
+    );
+    assert_eq!(
+        verify_first_page_file(&key, &src_db)?,
+        KeyVerifyStatus::Verified
+    );
+    assert_eq!(
+        verify_first_page_file(&wrong_key, &src_db)?,
+        KeyVerifyStatus::Rejected
+    );
+    assert_eq!(
+        verify_first_page(&key, &enc_bytes[..100]),
+        Err(CryptoError::InvalidPageLayout { actual_bytes: 100 })
+    );
+
+    // 解密并校验明文库
+    let dst_db = tmp.path().join("out").join("message_0.db");
+    let decrypt_stats = decrypt_database(&src_db, &dst_db, &key)?;
+    assert!(decrypt_stats.page_count >= 3);
+    assert_eq!(decrypt_stats.wal_frames_applied, 0);
+
+    let conn = Connection::open_with_flags(&dst_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let count: i64 = conn.query_row("SELECT count(*) FROM messages;", [], |r| r.get(0))?;
+    assert_eq!(count, 120);
+
+    // 错误密钥不得产生残缺目标库
+    let bad_dst = tmp.path().join("out").join("bad.db");
+    let err = decrypt_database(&src_db, &bad_dst, &wrong_key);
+    assert_eq!(err, Err(CryptoError::HmacMismatch));
+    assert!(!bad_dst.exists());
+    Ok(())
+}
+
+#[test]
+fn wal_mode_header_bytes_18_19_with_readonly_smoke_check() -> TestResult {
+    // 实测真实微信 SQLite 头 byte 18/19 = 2 (WAL 模式) 且 byte 20 = 80 时，
+    // rusqlite SQLITE_OPEN_READ_ONLY 打开与 PRAGMA quick_check 是否通过。
+    let tmp = TempDir::new()?;
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    let salt = [0x44_u8; 16];
+
+    let mut plain = build_plaintext_sqlite_with_reserve(
+        tmp.path(),
+        "wal_hdr.sqlite",
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);",
+            "INSERT INTO t VALUES (1, 'wal-header-mode');",
+        ],
+    )?;
+    plain[18] = 2;
+    plain[19] = 2;
+
+    let encrypted = encrypt_sqlite_bytes(&plain, &key, salt)?;
+    let src_db = tmp.path().join("wal_hdr.db");
+    fs::write(&src_db, encrypted)?;
+
+    let dst_db = tmp.path().join("wal_hdr_dec.db");
+    decrypt_database(&src_db, &dst_db, &key)?;
+    verify_decrypted_sqlite_smoke(&dst_db, "wal_hdr.db")?;
+
+    let conn = Connection::open_with_flags(&dst_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let val: String = conn.query_row("SELECT v FROM t WHERE id = 1;", [], |r| r.get(0))?;
+    assert_eq!(val, "wal-header-mode");
+    Ok(())
+}
+
+#[test]
+fn wal_merge_committed_vs_uncommitted_half_frame_and_bad_hmac() -> TestResult {
+    for big_endian in [false, true] {
+        let tmp = TempDir::new()?;
+        let key = KeyHex::from_hex(MASTER_HEX)?;
+        let salt = [0x7a_u8; 16];
+
+        // 基线库：仅含 1 条记录
+        let base_plain = build_plaintext_sqlite_with_reserve(
+            tmp.path(),
+            "base.sqlite",
+            &[
+                "CREATE TABLE chat (id INTEGER PRIMARY KEY, msg TEXT);",
+                "INSERT INTO chat VALUES (1, 'old-msg');",
+            ],
+        )?;
+        let base_enc = encrypt_sqlite_bytes(&base_plain, &key, salt)?;
+        let src_db = tmp.path().join("chat.db");
+        fs::write(&src_db, base_enc)?;
+
+        // 更新后库：含第 2 条记录（用于生成合法 WAL 帧明文页）
+        let updated_plain = build_plaintext_sqlite_with_reserve(
+            tmp.path(),
+            "updated.sqlite",
+            &[
+                "CREATE TABLE chat (id INTEGER PRIMARY KEY, msg TEXT);",
+                "INSERT INTO chat VALUES (1, 'old-msg');",
+                "INSERT INTO chat VALUES (2, 'new-wal-msg');",
+            ],
+        )?;
+        let total_pages = u32::try_from(updated_plain.len() / SQLCIPHER4_PAGE_SIZE)?;
+        let mut frames = Vec::new();
+        for p in 1..=total_pages {
+            let start = usize::try_from(p - 1)? * SQLCIPHER4_PAGE_SIZE;
+            let end = start + SQLCIPHER4_PAGE_SIZE;
+            let db_size = if p == total_pages { total_pages } else { 0 };
+            frames.push(SyntheticWalFrame {
+                pgno: p,
+                db_size,
+                plain_page: updated_plain[start..end].to_vec(),
+            });
+        }
+
+        // 追加未提交帧（db_size = 0，哪怕修改页 1 也不应生效）+ 半帧尾巴
+        let mut bogus_page = vec![0xaa_u8; SQLCIPHER4_PAGE_SIZE];
+        bogus_page[..16].copy_from_slice(SQLITE_HEADER_MAGIC);
+        frames.push(SyntheticWalFrame {
+            pgno: 1,
+            db_size: 0,
+            plain_page: bogus_page,
+        });
+
+        let mut wal_bytes = build_encrypted_wal(&key, &salt, (11, 22), 1, big_endian, &frames)?;
+        // 截断最后 100 字节制造半帧
+        wal_bytes.truncate(wal_bytes.len() - 100);
+        fs::write(wal_path_for(&src_db), &wal_bytes)?;
+
+        let dst_db = tmp.path().join("out_chat.db");
+        let stats = decrypt_database(&src_db, &dst_db, &key)?;
+        assert_eq!(stats.wal_frames_applied, usize::try_from(total_pages)?);
+
+        {
+            let conn = Connection::open_with_flags(&dst_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let count: i64 = conn.query_row("SELECT count(*) FROM chat;", [], |r| r.get(0))?;
+            assert_eq!(count, 2);
+            let msg2: String =
+                conn.query_row("SELECT msg FROM chat WHERE id = 2;", [], |r| r.get(0))?;
+            assert_eq!(msg2, "new-wal-msg");
+        }
+
+        // 破坏尾部 WAL 校验和：该帧视作未提交/撕裂写截断（applied=0 -> 回退到基线 1 条）
+        let valid_only_frames = &frames[..usize::try_from(total_pages)?];
+        let mut corrupt_wal =
+            build_encrypted_wal(&key, &salt, (11, 22), 2, big_endian, valid_only_frames)?;
+        let last_idx = corrupt_wal.len() - 1;
+        corrupt_wal[last_idx] ^= 0xff;
+        fs::write(wal_path_for(&src_db), &corrupt_wal)?;
+        let stats_torn = decrypt_database(&src_db, &dst_db, &key)?;
+        assert_eq!(stats_torn.wal_frames_applied, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn wal_db_size_shrink_truncates_and_invalid_wal_header_errors() -> TestResult {
+    let tmp = TempDir::new()?;
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    let salt = [0x55_u8; 16];
+
+    // 构造至少 3 页的主库
+    let mut stmts = vec!["CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);"];
+    let mut rows = Vec::new();
+    for i in 0..80 {
+        rows.push(format!(
+            "INSERT INTO items VALUES ({i}, 'payload_{i:04}_0123456789abcdef0123456789abcdef');"
+        ));
+    }
+    for r in &rows {
+        stmts.push(r.as_str());
+    }
+    let src_db = tmp.path().join("shrink.db");
+    write_synthetic_encrypted_db(tmp.path(), &src_db, &key, salt, &stmts)?;
+    assert!(fs::metadata(&src_db)?.len() >= u64::try_from(SQLCIPHER4_PAGE_SIZE * 3)?);
+
+    // 构造 2 页的小库，并用 WAL 提交 db_size = 2，验证最终临时库被截断为 2 页
+    let small_plain = build_plaintext_sqlite_with_reserve(
+        tmp.path(),
+        "small.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);",
+            "INSERT INTO items VALUES (1, 'shrunk');",
+        ],
+    )?;
+    assert_eq!(small_plain.len(), SQLCIPHER4_PAGE_SIZE * 2);
+    let wal_frames = vec![
+        SyntheticWalFrame {
+            pgno: 1,
+            db_size: 0,
+            plain_page: small_plain[..SQLCIPHER4_PAGE_SIZE].to_vec(),
+        },
+        SyntheticWalFrame {
+            pgno: 2,
+            db_size: 2,
+            plain_page: small_plain[SQLCIPHER4_PAGE_SIZE..SQLCIPHER4_PAGE_SIZE * 2].to_vec(),
+        },
+    ];
+    let wal_bytes = build_encrypted_wal(&key, &salt, (1, 2), 1, false, &wal_frames)?;
+    fs::write(wal_path_for(&src_db), wal_bytes)?;
+
+    let dst_db = tmp.path().join("shrunk_out.db");
+    let decrypt_stats = decrypt_database(&src_db, &dst_db, &key)?;
+    assert_eq!(decrypt_stats.wal_frames_applied, 2);
+    assert_eq!(
+        fs::metadata(&dst_db)?.len(),
+        u64::try_from(SQLCIPHER4_PAGE_SIZE * 2)?
+    );
+    let conn = Connection::open_with_flags(&dst_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let body: String = conn.query_row("SELECT body FROM items WHERE id = 1;", [], |r| r.get(0))?;
+    assert_eq!(body, "shrunk");
+    drop(conn);
+
+    // 非法 WAL 魔数应显式返回 InvalidWal
+    fs::write(wal_path_for(&src_db), vec![0x00_u8; 32])?;
+    let err = decrypt_database(&src_db, &dst_db, &key);
+    assert!(matches!(err, Err(CryptoError::InvalidWal(_))));
+    Ok(())
+}
+
+#[test]
+fn missing_key_in_keyset_returns_explicit_error() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db_storage = tmp.path().join("db_storage");
+    let workspace = tmp.path().join("ws");
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    write_synthetic_encrypted_db(
+        tmp.path(),
+        &db_storage.join("contact/contact.db"),
+        &key,
+        [1_u8; 16],
+        &["CREATE TABLE c (id INTEGER PRIMARY KEY);"],
+    )?;
+
+    let empty_key_set = KeySet::new();
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_empty");
+    let err = decrypt_account(&opts, &empty_key_set);
+    assert_eq!(
+        err,
+        Err(CryptoError::MissingKey {
+            rel_path: "contact/contact.db".to_owned()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn wal_committed_frame_hmac_mismatch_preserves_previous_decrypted_db() -> TestResult {
+    let tmp = TempDir::new()?;
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    let wrong_key = KeyHex::from_hex(WRONG_HEX)?;
+    let salt = [0x33_u8; 16];
+
+    let src_db = tmp.path().join("msg.db");
+    let plain = write_synthetic_encrypted_db(
+        tmp.path(),
+        &src_db,
+        &key,
+        salt,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY);",
+            "INSERT INTO t VALUES (1);",
+        ],
+    )?;
+
+    let dst_db = tmp.path().join("out_msg.db");
+    decrypt_database(&src_db, &dst_db, &key)?;
+    let original_good_bytes = fs::read(&dst_db)?;
+
+    // 用错误密钥加密一个“WAL 校验和合法、已提交（db_size=2），但 SQLCipher HMAC 与主库密钥不匹配”的帧
+    let bad_wal = build_encrypted_wal(
+        &wrong_key,
+        &salt,
+        (9, 10),
+        1,
+        false,
+        &[SyntheticWalFrame {
+            pgno: 2,
+            db_size: 2,
+            plain_page: plain[SQLCIPHER4_PAGE_SIZE..SQLCIPHER4_PAGE_SIZE * 2].to_vec(),
+        }],
+    )?;
+    fs::write(wal_path_for(&src_db), bad_wal)?;
+
+    let err = decrypt_database(&src_db, &dst_db, &key);
+    assert_eq!(
+        err,
+        Err(CryptoError::WalFrameHmacMismatch {
+            frame_no: 1,
+            page_no: 2
+        })
+    );
+    // 原有可用明文库不得被覆盖破坏
+    assert_eq!(fs::read(&dst_db)?, original_good_bytes);
+    Ok(())
+}
+
+#[test]
+fn parallel_account_decrypt_incremental_skip_and_per_db_keys() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp.path().join("xwechat_files").join("wxid_test").join("db_storage");
+    let workspace = tmp.path().join("workspace");
+
+    let master_key = KeyHex::from_hex(MASTER_HEX)?;
+    let msg_key = KeyHex::from_hex(ALT_HEX)?;
+
+    let rel_dbs = [
+        ("contact/contact.db", &master_key, 1_u8, "contact"),
+        ("session/session.db", &master_key, 2_u8, "session"),
+        ("message/message_0.db", &msg_key, 3_u8, "message"),
+        ("media/media_0.db", &master_key, 4_u8, "media"),
+        ("head_image/head_image.db", &master_key, 5_u8, "head_image"),
+        ("hardlink/hardlink.db", &master_key, 6_u8, "hardlink"),
+    ];
+
+    for (rel, key, salt_byte, tag) in rel_dbs {
+        let dest = db_storage.join(rel);
+        let stmt1 = "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);";
+        let stmt2 = format!("INSERT INTO items VALUES (1, '{tag}_v1');");
+        write_synthetic_encrypted_db(&scratch, &dest, key, [salt_byte; 16], &[stmt1, &stmt2])?;
+    }
+
+    let mut key_set = KeySet::with_master_key(master_key.clone());
+    key_set.insert_db_key("message/message_0.db", msg_key.clone());
+
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_test");
+
+    // 首次全量并行解密
+    let first = decrypt_account(&opts, &key_set)?;
+    assert_eq!(first.total_found, 6);
+    assert_eq!(first.decrypted, 6);
+    assert_eq!(first.skipped, 0);
+    assert!(opts.manifest_path().exists());
+
+    // 校验所有目标明文库均可只读查询
+    for (rel, _, _, tag) in rel_dbs {
+        let out_path = opts.target_db_dir().join(rel);
+        assert!(out_path.exists());
+        let label = query_first_label(&out_path)?;
+        assert_eq!(label, format!("{tag}_v1"));
+    }
+
+    // 二次运行：无变更全部增量跳过
+    let second = decrypt_account(&opts, &key_set)?;
+    assert_eq!(second.total_found, 6);
+    assert_eq!(second.decrypted, 0);
+    assert_eq!(second.skipped, 6);
+
+    // 仅给 message/message_0.db 追加 -wal：应只重解 message/message_0.db
+    let updated_msg = build_plaintext_sqlite_with_reserve(
+        &scratch,
+        "msg_wal.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'message_v2_wal');",
+        ],
+    )?;
+    let total_pages = u32::try_from(updated_msg.len() / SQLCIPHER4_PAGE_SIZE)?;
+    let wal_frames: Vec<SyntheticWalFrame> = (1..=total_pages)
+        .map(|p| {
+            let start = usize::try_from(p - 1).unwrap_or(0) * SQLCIPHER4_PAGE_SIZE;
+            SyntheticWalFrame {
+                pgno: p,
+                db_size: if p == total_pages { total_pages } else { 0 },
+                plain_page: updated_msg[start..start + SQLCIPHER4_PAGE_SIZE].to_vec(),
+            }
+        })
+        .collect();
+    let wal_bytes = build_encrypted_wal(&msg_key, &[3_u8; 16], (77, 88), 1, false, &wal_frames)?;
+    fs::write(wal_path_for(&db_storage.join("message/message_0.db")), wal_bytes)?;
+
+    let third = decrypt_account(&opts, &key_set)?;
+    assert_eq!(third.total_found, 6);
+    assert_eq!(third.decrypted, 1);
+    assert_eq!(third.skipped, 5);
+    assert_eq!(
+        query_first_label(&opts.target_db_dir().join("message/message_0.db"))?,
+        "message_v2_wal"
+    );
+
+    // 删除一个已解密的目标库：应自动识别目标失效并仅重解缺失库
+    fs::remove_file(opts.target_db_dir().join("contact/contact.db"))?;
+    let fourth = decrypt_account(&opts, &key_set)?;
+    assert_eq!(fourth.total_found, 6);
+    assert_eq!(fourth.decrypted, 1);
+    assert_eq!(fourth.skipped, 5);
+    assert_eq!(
+        query_first_label(&opts.target_db_dir().join("contact/contact.db"))?,
+        "contact_v1"
+    );
+
+    Ok(())
+}
+
+fn query_first_label(db_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let label: String = conn.query_row("SELECT label FROM items WHERE id = 1;", [], |r| r.get(0))?;
+    Ok(label)
+}

@@ -1,20 +1,34 @@
-//! `MemoTrace` M0 命令行探针与骨架自检入口。
+//! `MemoTrace` M0 命令行探针与环境自检入口。
+
+mod cmd_decode_media;
+mod cmd_decrypt;
+mod cmd_inspect_db;
+mod cmd_scan_key;
 
 use std::env;
 use std::process::ExitCode;
 
 use memotrace_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
 use memotrace_core_export::ExportFormat;
-use memotrace_core_key::MIN_PROCESS_READ_ACCESS;
-use memotrace_core_media::{V2_HEADER_PREFIX, WXAM_HEADER_PREFIX};
+use memotrace_core_key::{
+    DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS,
+};
+use memotrace_core_media::{
+    SILK_WAV_BITS_PER_SAMPLE, SILK_WAV_CHANNELS, SILK_WAV_SAMPLE_RATE, V2_HEADER_PREFIX,
+    WXAM_HEADER_PREFIX,
+};
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("doctor") | None => {
             print_doctor();
             ExitCode::SUCCESS
         }
+        Some("decrypt") => cmd_decrypt::run(&args[1..]),
+        Some("scan-key") => cmd_scan_key::run(&args[1..]),
+        Some("inspect-db") => cmd_inspect_db::run(&args[1..]),
+        Some("decode-media") => cmd_decode_media::run(&args[1..]),
         Some("--help" | "-h" | "help") => {
             print_help();
             ExitCode::SUCCESS
@@ -27,14 +41,32 @@ fn main() -> ExitCode {
     }
 }
 
+pub(crate) fn parse_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<String, String> {
+    let next = idx.saturating_add(1);
+    let Some(val) = args.get(next) else {
+        return Err(format!("参数 {flag} 缺少取值"));
+    };
+    *idx = next;
+    Ok(val.clone())
+}
+
 fn print_doctor() {
-    println!("MemoTrace M0 骨架自检通过 (Windows 原生 MSVC 编译运行正常)");
+    println!("MemoTrace M0 底层探针与环境自检通过 (Windows 原生 MSVC 运行正常)");
     println!(
-        "core-crypto : page={SQLCIPHER4_PAGE_SIZE}B, salt={SALT_SIZE}B, pbkdf2={PBKDF2_ROUNDS}, reserve={RESERVE_SIZE}B"
+        "core-crypto : page={SQLCIPHER4_PAGE_SIZE}B, salt={SALT_SIZE}B, pbkdf2={PBKDF2_ROUNDS}, reserve={RESERVE_SIZE}B (SQLCipher 4 + WAL 合并 + 并行增量解密)"
     );
-    println!("core-key    : min_process_access=0x{MIN_PROCESS_READ_ACCESS:04x} (仅只读查询)");
     println!(
-        "core-media  : v2_prefix={V2_HEADER_PREFIX:02x?}, wxam_prefix={WXAM_HEADER_PREFIX:02x?}",
+        "core-key    : min_process_access=0x{MIN_PROCESS_READ_ACCESS:04x} (仅只读查询), provider_schema=v{KEY_REQUEST_SCHEMA_VERSION}, timeout={DEFAULT_PROVIDER_TIMEOUT_SEC}s, dpapi=CurrentUser"
+    );
+    println!(
+        "core-db     : read_only=SQLITE_OPEN_READ_ONLY+query_only, shards=contact/session/message_*/media_*/head_image/hardlink, parser=zstd+xml+merged_forward"
+    );
+    println!(
+        "core-media  : v2_prefix={V2_HEADER_PREFIX:02x?}, wxam_prefix={WXAM_HEADER_PREFIX:02x?}, silk_wav={SILK_WAV_SAMPLE_RATE}Hz/{SILK_WAV_BITS_PER_SAMPLE}bit/ch{SILK_WAV_CHANNELS}"
     );
     println!(
         "core-export : V1 支持格式 = {:?}, {:?}, {:?}",
@@ -42,11 +74,20 @@ fn print_doctor() {
         ExportFormat::Markdown,
         ExportFormat::Json
     );
-    println!("core-db     : 已就绪（M0 阶段待接入 wx 4.x 分片读取与 Zstd 解压）");
+    println!(
+        "红线状态    : unsafe_code=deny(核心零联网), unwrap_used=deny, expect_used=deny, 源数据严格只读, 密钥输出仅限 8 位 SHA-256 指纹"
+    );
+    println!(
+        "M0 能力基线 : add-db-decrypt=READY, add-key-provider=READY, add-message-db=READY, add-media-decode=READY"
+    );
 }
 
 fn print_help() {
-    println!("用法: memotrace-cli <子命令>");
-    println!("  doctor    输出各核心 crate 协议基线与红线参数自检");
-    println!("  help      显示帮助信息");
+    println!("用法: memotrace-cli <子命令> [选项]");
+    println!("  doctor        输出 5 个核心 crate 协议基线、红线状态与 M0 能力就绪汇总");
+    println!("  decrypt       SQLCipher 4 并行增量解密与 -wal 帧合并（add-db-decrypt）");
+    println!("  scan-key      只读内存扫描 / 手动导入 / 外部 KeyProvider / DPAPI 保险库（add-key-provider）");
+    println!("  inspect-db    多账号只读探测、数据库巡检与合成账号演示（add-message-db）");
+    println!("  decode-media  V1/V2 图片解密、WxAM 拆包降级与 SILK v3 转 WAV（add-media-decode）");
+    println!("  help          显示帮助信息");
 }

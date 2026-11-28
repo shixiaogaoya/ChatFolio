@@ -1,0 +1,427 @@
+//! 脱敏密钥类型（`KeyHex`、`OfflineV2MediaKey`）与统一 `KeySet` 解析契约。
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::error::CryptoError;
+
+/// 32 字节数据库主密钥长度。
+pub const MASTER_KEY_BYTES: usize = 32;
+
+/// 16 字节离线 V2 媒体 AES 密钥长度。
+pub const V2_AES_KEY_BYTES: usize = 16;
+
+/// 严格脱敏的 32 字节数据库密钥包装类型。
+///
+/// 底层字节实现 `Zeroize` 与 `ZeroizeOnDrop`，`Debug` 与 `Display` 仅输出真实 `SHA-256` 前 4 字节指纹。
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct KeyHex {
+    raw: [u8; MASTER_KEY_BYTES],
+    fingerprint_prefix: [u8; 4],
+}
+
+impl KeyHex {
+    /// 从 64 位十六进制字符串解析 32 字节密钥，并计算 `SHA-256` 脱敏指纹。
+    pub fn from_hex(hex: &str) -> Result<Self, CryptoError> {
+        let raw = decode_hex_array::<MASTER_KEY_BYTES>(hex)?;
+        Ok(Self::from_bytes(raw))
+    }
+
+    /// 从 32 字节原始数组构造密钥并计算 `SHA-256` 脱敏指纹。
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; MASTER_KEY_BYTES]) -> Self {
+        let digest = Sha256::digest(bytes);
+        let fingerprint_prefix = [digest[0], digest[1], digest[2], digest[3]];
+        Self {
+            raw: bytes,
+            fingerprint_prefix,
+        }
+    }
+
+    /// 借用原始 32 字节密钥切片（仅限内存加解密调用）。
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MASTER_KEY_BYTES] {
+        &self.raw
+    }
+
+    /// 返回不可逆的 8 位十六进制脱敏指纹（`fp:xxxxxxxx`）。
+    #[must_use]
+    pub fn redacted_tag(&self) -> String {
+        format_fingerprint(self.fingerprint_prefix)
+    }
+
+    /// 导出装在 `Zeroizing<String>` 中的 64 位小写十六进制密钥。
+    #[must_use]
+    pub fn to_hex_zeroizing(&self) -> Zeroizing<String> {
+        encode_hex_zeroizing(&self.raw)
+    }
+}
+
+impl fmt::Debug for KeyHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeyHex([REDACTED; {}])", self.redacted_tag())
+    }
+}
+
+impl fmt::Display for KeyHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED; {}]", self.redacted_tag())
+    }
+}
+
+/// 离线 V2 媒体密钥（16 字节 `AES` 密钥 + 1 字节 `XOR` 密钥）。
+///
+/// 实现 `Zeroize` 与 `ZeroizeOnDrop`，`Debug` 与 `Display` 严格脱敏。
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct OfflineV2MediaKey {
+    aes_key: [u8; V2_AES_KEY_BYTES],
+    xor_key: u8,
+    fingerprint_prefix: [u8; 4],
+}
+
+impl OfflineV2MediaKey {
+    /// 从原始 16 字节 `AES` 密钥与 1 字节 `XOR` 密钥构造，并计算 `SHA-256` 脱敏指纹。
+    #[must_use]
+    pub fn from_raw(aes_key: [u8; V2_AES_KEY_BYTES], xor_key: u8) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(aes_key);
+        hasher.update([xor_key]);
+        let digest = hasher.finalize();
+        let fingerprint_prefix = [digest[0], digest[1], digest[2], digest[3]];
+        Self {
+            aes_key,
+            xor_key,
+            fingerprint_prefix,
+        }
+    }
+
+    /// 从 32 位十六进制 `AES` 密钥字符串与 `XOR` 字节构造。
+    pub fn from_aes_hex_and_xor(aes_hex: &str, xor_key: u8) -> Result<Self, CryptoError> {
+        let aes_key = decode_hex_array::<V2_AES_KEY_BYTES>(aes_hex)?;
+        Ok(Self::from_raw(aes_key, xor_key))
+    }
+
+    /// 返回 16 字节 `AES` 密钥引用。
+    #[must_use]
+    pub const fn aes_key(&self) -> &[u8; V2_AES_KEY_BYTES] {
+        &self.aes_key
+    }
+
+    /// 返回 1 字节 `XOR` 密钥。
+    #[must_use]
+    pub const fn xor_key(&self) -> u8 {
+        self.xor_key
+    }
+
+    /// 返回不可逆的 8 位十六进制脱敏指纹（`fp:xxxxxxxx`）。
+    #[must_use]
+    pub fn redacted_tag(&self) -> String {
+        format_fingerprint(self.fingerprint_prefix)
+    }
+}
+
+impl fmt::Debug for OfflineV2MediaKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OfflineV2MediaKey([REDACTED; {}])", self.redacted_tag())
+    }
+}
+
+impl fmt::Display for OfflineV2MediaKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED; {}]", self.redacted_tag())
+    }
+}
+
+/// 统一密钥集合，兼容单主密钥、`Per-DB` 相对路径映射与离线 V2 媒体密钥。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct KeySet {
+    /// 可选全局主密钥（当 `db_keys` 未精确命中时作为兜底）。
+    pub master_key: Option<KeyHex>,
+    /// 按数据库相对路径（或文件名）索引的 `Per-DB` 密钥映射。
+    pub db_keys: BTreeMap<String, KeyHex>,
+    /// 可选离线 V2 媒体解密密钥。
+    pub v2_media_key: Option<OfflineV2MediaKey>,
+}
+
+impl KeySet {
+    /// 创建空 `KeySet`。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 构造仅含单主密钥的 `KeySet`。
+    #[must_use]
+    pub fn with_master_key(master_key: KeyHex) -> Self {
+        Self {
+            master_key: Some(master_key),
+            db_keys: BTreeMap::new(),
+            v2_media_key: None,
+        }
+    }
+
+    /// 归一化相对路径后插入一条 `Per-DB` 密钥。
+    pub fn insert_db_key(&mut self, rel_path: &str, key: KeyHex) {
+        self.db_keys.insert(normalize_rel_path(rel_path), key);
+    }
+
+    /// 解析目标数据库相对路径对应的解密密钥。
+    ///
+    /// 匹配优先级：归一化精确相对路径 -> 仅文件名匹配 -> 回退 `master_key`。
+    #[must_use]
+    pub fn resolve_for_db(&self, rel_path: &str) -> Option<&KeyHex> {
+        let normalized = normalize_rel_path(rel_path);
+        if let Some(exact) = self.db_keys.get(&normalized) {
+            return Some(exact);
+        }
+        if let Some((_, matched)) = self
+            .db_keys
+            .iter()
+            .find(|(k, _)| normalize_rel_path(k) == normalized)
+        {
+            return Some(matched);
+        }
+
+        if let Some(file_name) = normalized.rsplit('/').next().filter(|s| !s.is_empty()) {
+            if let Some(by_name) = self.db_keys.get(file_name) {
+                return Some(by_name);
+            }
+            if let Some((_, matched)) = self.db_keys.iter().find(|(k, _)| {
+                normalize_rel_path(k)
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name == file_name)
+            }) {
+                return Some(matched);
+            }
+        }
+
+        self.master_key.as_ref()
+    }
+
+    /// 从 JSON 字符串解析 `KeySet`。
+    ///
+    /// 兼容 `master_key` / `key_hex`、`db_keys` 与 `v2_media_key` 字段，
+    /// 解析后临时字符串均在作用域结束时自动清零。
+    pub fn from_json_str(json: &str) -> Result<Self, CryptoError> {
+        let raw: KeySetJsonRaw =
+            serde_json::from_str(json).map_err(|err| CryptoError::JsonError(err.to_string()))?;
+
+        let master_hex = raw.master_key.as_deref().or(raw.key_hex.as_deref());
+        let master_key = match master_hex {
+            Some(hex) if !hex.trim().is_empty() => Some(KeyHex::from_hex(hex)?),
+            _ => None,
+        };
+
+        let mut db_keys = BTreeMap::new();
+        for (rel_path, hex) in &raw.db_keys {
+            let norm = normalize_rel_path(rel_path);
+            if norm.is_empty() {
+                return Err(CryptoError::JsonError(
+                    "db_keys 中存在空的数据库相对路径".to_owned(),
+                ));
+            }
+            db_keys.insert(norm, KeyHex::from_hex(hex)?);
+        }
+
+        let v2_media_key = match raw.v2_media_key.as_ref() {
+            Some(v2) => Some(OfflineV2MediaKey::from_aes_hex_and_xor(
+                &v2.aes_key_hex,
+                v2.xor_key,
+            )?),
+            None => None,
+        };
+
+        Ok(Self {
+            master_key,
+            db_keys,
+            v2_media_key,
+        })
+    }
+
+    /// 将 `KeySet` 序列化为装在 `Zeroizing<String>` 中的 JSON 字符串。
+    pub fn to_json_zeroizing(&self) -> Result<Zeroizing<String>, CryptoError> {
+        let mut raw = KeySetJsonSer {
+            master_key: self
+                .master_key
+                .as_ref()
+                .map(|k| k.to_hex_zeroizing().to_string()),
+            db_keys: BTreeMap::new(),
+            v2_media_key: self.v2_media_key.as_ref().map(|v2| V2MediaKeyJsonRaw {
+                aes_key_hex: encode_hex_zeroizing(v2.aes_key()).to_string(),
+                xor_key: v2.xor_key(),
+            }),
+        };
+
+        for (rel_path, key) in &self.db_keys {
+            raw.db_keys.insert(
+                normalize_rel_path(rel_path),
+                key.to_hex_zeroizing().to_string(),
+            );
+        }
+
+        let serialized = serde_json::to_string_pretty(&raw)
+            .map_err(|err| CryptoError::JsonError(err.to_string()))?;
+        Ok(Zeroizing::new(serialized))
+    }
+}
+
+impl fmt::Debug for KeySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("KeySet");
+        let master_tag = self
+            .master_key
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), KeyHex::redacted_tag);
+        s.field("master_key", &master_tag);
+
+        let db_tags: BTreeMap<String, String> = self
+            .db_keys
+            .iter()
+            .map(|(path, key)| (normalize_rel_path(path), key.redacted_tag()))
+            .collect();
+        s.field("db_keys", &db_tags);
+
+        let v2_tag = self
+            .v2_media_key
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), OfflineV2MediaKey::redacted_tag);
+        s.field("v2_media_key", &v2_tag);
+        s.finish()
+    }
+}
+
+impl fmt::Display for KeySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[derive(Deserialize)]
+struct KeySetJsonRaw {
+    #[serde(default)]
+    master_key: Option<String>,
+    #[serde(default)]
+    key_hex: Option<String>,
+    #[serde(default)]
+    db_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    v2_media_key: Option<V2MediaKeyJsonRaw>,
+}
+
+impl Drop for KeySetJsonRaw {
+    fn drop(&mut self) {
+        if let Some(ref mut mk) = self.master_key {
+            mk.zeroize();
+        }
+        if let Some(ref mut kh) = self.key_hex {
+            kh.zeroize();
+        }
+        for val in self.db_keys.values_mut() {
+            val.zeroize();
+        }
+        if let Some(ref mut v2) = self.v2_media_key {
+            v2.zeroize();
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct KeySetJsonSer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    master_key: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    db_keys: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v2_media_key: Option<V2MediaKeyJsonRaw>,
+}
+
+impl Drop for KeySetJsonSer {
+    fn drop(&mut self) {
+        if let Some(ref mut mk) = self.master_key {
+            mk.zeroize();
+        }
+        for val in self.db_keys.values_mut() {
+            val.zeroize();
+        }
+        if let Some(ref mut v2) = self.v2_media_key {
+            v2.zeroize();
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct V2MediaKeyJsonRaw {
+    aes_key_hex: String,
+    xor_key: u8,
+}
+
+/// 归一化数据库相对路径：反斜杠转正斜杠、去除前缀 `./` 与 `/`、转小写。
+#[must_use]
+pub fn normalize_rel_path(rel_path: &str) -> String {
+    let replaced = rel_path.trim().replace('\\', "/");
+    let mut current = replaced.as_str();
+    loop {
+        if let Some(rest) = current.strip_prefix("./") {
+            current = rest;
+        } else if let Some(rest) = current.strip_prefix('/') {
+            current = rest;
+        } else {
+            break;
+        }
+    }
+    current.to_ascii_lowercase()
+}
+
+fn format_fingerprint(prefix: [u8; 4]) -> String {
+    format!(
+        "fp:{:02x}{:02x}{:02x}{:02x}",
+        prefix[0], prefix[1], prefix[2], prefix[3]
+    )
+}
+
+fn encode_hex_zeroizing(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for &b in bytes {
+        out.push(char::from(HEX_LUT[usize::from(b >> 4)]));
+        out.push(char::from(HEX_LUT[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], CryptoError> {
+    let trimmed = hex.trim();
+    let expected_hex_len = N * 2;
+    if trimmed.len() != expected_hex_len {
+        return Err(CryptoError::InvalidKeyLength {
+            expected: N,
+            actual: trimmed.len() / 2,
+        });
+    }
+
+    let mut raw = [0_u8; N];
+    let bytes = trimmed.as_bytes();
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (idx, pair) in chunks.iter().enumerate() {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        raw[idx] = (hi << 4) | lo;
+    }
+    Ok(raw)
+}
+
+fn decode_hex_nibble(byte: u8) -> Result<u8, CryptoError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(CryptoError::HexError(format!(
+            "包含非法十六进制字符: 0x{byte:02x}"
+        ))),
+    }
+}

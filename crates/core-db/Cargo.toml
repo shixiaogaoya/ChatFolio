@@ -7,5 +7,19 @@ repository.workspace = true
 rust-version.workspace = true
 description = "微信 4.x 解密数据库读取、分片拼接、消息解析与检索模型"
 
+[dependencies]
+quick-xml = "0.37"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

@@ -4,6 +4,7 @@
 
 1. **LC044/WeChatMsg（原留痕项目）**：感谢原作者 SiYuan 及早期贡献者提出的「我的数据我做主」理念与微信数据库结构探索。本仓库为社区独立基于 Tauri v2 + Rust 重新设计的工程化实现，不包含原项目闭源商业版代码。
 2. **微信 4.x 存储与媒体格式研究**：SQLCipher 4 分页参数、Zstandard 消息压缩格式、`kvcomm` V2 图片密钥派生关系与 SILK v3 封装格式均参考社区公开文档并通过独立合成测试向量验证。
+3. **Skype SILK v3 SDK（BSD-3-Clause）**：`crates/core-media/vendor/silk/` 静态编入的 SILK v3 纯 C 编解码器源码源自 Skype Limited 发布的开源 SILK SDK（`Copyright (c) 2006-2012, Skype Limited. All rights reserved.`），遵循 BSD-3-Clause 许可证分发，完整许可文本见 `crates/core-media/vendor/silk/LICENSE`。
 
 ## 随包分发组件声明（M4 起生效）
 

@@ -1,0 +1,636 @@
+//! 单库原子解密、`rayon` 多库并行调度与 `manifest.json` 双元数据增量跳过引擎。
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use rayon::prelude::*;
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::cipher::{DerivedDbKeys, decrypt_page_into};
+use crate::error::CryptoError;
+use crate::key::{KeyHex, KeySet, normalize_rel_path};
+use crate::wal::merge_wal_into_decrypted_file;
+use crate::{SALT_SIZE, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC, validate_first_page_len};
+
+/// 单库解密执行统计。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptDbStats {
+    /// 主库已解密页数。
+    pub page_count: u64,
+    /// 已解密合并的 `-wal` 提交帧数。
+    pub wal_frames_applied: usize,
+}
+
+/// 账号级并行解密配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptAccountOptions {
+    /// 源微信 `db_storage` 目录（严格只读，绝不修改或加锁）。
+    pub source_db_storage: PathBuf,
+    /// 目标账号隔离目录（`accounts/<account_id>`），其下写入 `db/` 与 `manifest.json`。
+    pub account_dir: PathBuf,
+    /// 是否强制全量重解（忽略增量跳过）。
+    pub force_full: bool,
+}
+
+impl DecryptAccountOptions {
+    /// 基于统一工作目录与 `account_id` 构建账号隔离目录布局 `accounts/<account_id>`。
+    #[must_use]
+    pub fn for_workspace(
+        source_db_storage: impl Into<PathBuf>,
+        workspace_dir: impl AsRef<Path>,
+        account_id: &str,
+    ) -> Self {
+        Self {
+            source_db_storage: source_db_storage.into(),
+            account_dir: workspace_dir.as_ref().join("accounts").join(account_id),
+            force_full: false,
+        }
+    }
+
+    /// 返回解密明文库落盘根目录 `accounts/<account_id>/db`。
+    #[must_use]
+    pub fn target_db_dir(&self) -> PathBuf {
+        self.account_dir.join("db")
+    }
+
+    /// 返回增量清单路径 `accounts/<account_id>/manifest.json`。
+    #[must_use]
+    pub fn manifest_path(&self) -> PathBuf {
+        self.account_dir.join("manifest.json")
+    }
+}
+
+/// 单个数据库的增量清单记录，同时追踪源 `.db` 与同名 `-wal` 大小及修改时间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEntry {
+    /// 相对于 `db_storage` 的归一化路径（使用 `/`）。
+    pub relative_path: String,
+    /// 源 `.db` 文件字节数。
+    pub db_byte_len: u64,
+    /// 源 `.db` 最后修改时间戳（秒）。
+    pub db_modified_secs: u64,
+    /// 源 `.db` 最后修改时间纳秒偏移（辅助同秒内高精度增量比对）。
+    #[serde(default)]
+    pub db_modified_nanos: u32,
+    /// 源 `-wal` 文件字节数（不存在时为 `0`）。
+    pub wal_byte_len: u64,
+    /// 源 `-wal` 最后修改时间戳（秒，不存在时为 `0`）。
+    pub wal_modified_secs: u64,
+    /// 源 `-wal` 最后修改时间纳秒偏移。
+    #[serde(default)]
+    pub wal_modified_nanos: u32,
+    /// 最近一次解密后的主库页数。
+    pub page_count: u64,
+    /// 最近一次合并的 `-wal` 已提交帧数。
+    pub wal_frames_applied: usize,
+}
+
+impl ManifestEntry {
+    fn matches_metadata(&self, current: &SourceMetadataSnapshot) -> bool {
+        self.db_byte_len == current.db_byte_len
+            && self.db_modified_secs == current.db_modified_secs
+            && self.db_modified_nanos == current.db_modified_nanos
+            && self.wal_byte_len == current.wal_byte_len
+            && self.wal_modified_secs == current.wal_modified_secs
+            && self.wal_modified_nanos == current.wal_modified_nanos
+    }
+}
+
+/// `accounts/<account_id>/manifest.json` 持久化结构。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecryptManifest {
+    /// 清单格式版本。
+    pub schema_version: u32,
+    /// 按归一化相对路径索引的源库元数据条目。
+    pub entries: BTreeMap<String, ManifestEntry>,
+}
+
+impl DecryptManifest {
+    /// 创建空清单。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            schema_version: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// 从磁盘读取 `manifest.json`；不存在时返回空清单。
+    pub fn load_or_default(path: &Path) -> Result<Self, CryptoError> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|err| CryptoError::io(format!("读取 manifest 失败: {}", path.display()), &err))?;
+        serde_json::from_str(&text).map_err(|err| CryptoError::JsonError(err.to_string()))
+    }
+
+    /// 以 `.tmp` + 原子重命名方式保存 `manifest.json`。
+    pub fn save_atomic(&self, path: &Path) -> Result<(), CryptoError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| CryptoError::io(format!("创建目录失败: {}", parent.display()), &err))?;
+        }
+        let tmp_path = temp_sibling_path(path, "tmp");
+        let serialized = serde_json::to_string_pretty(self)
+            .map_err(|err| CryptoError::JsonError(err.to_string()))?;
+        fs::write(&tmp_path, serialized)
+            .map_err(|err| CryptoError::io(format!("写入临时 manifest 失败: {}", tmp_path.display()), &err))?;
+        fs::rename(&tmp_path, path)
+            .map_err(|err| CryptoError::io(format!("原子替换 manifest 失败: {}", path.display()), &err))?;
+        Ok(())
+    }
+}
+
+/// 单个数据库在一次调度中的处理状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbDecryptOutcome {
+    /// 相对于 `db_storage` 的归一化路径。
+    pub relative_path: String,
+    /// 目标明文数据库路径。
+    pub target_path: PathBuf,
+    /// 是否命中双元数据增量跳过。
+    pub skipped: bool,
+    /// 若未跳过，则为本次解密页数。
+    pub page_count: u64,
+    /// 若未跳过，则为本次合并的 `-wal` 帧数。
+    pub wal_frames_applied: usize,
+}
+
+/// 账号级并行增量解密汇总结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptSummary {
+    /// 扫描发现的 `.db` 文件总数。
+    pub total_found: usize,
+    /// 本次实际解密（或含 `-wal` 重合）的数据库数量。
+    pub decrypted: usize,
+    /// 命中双元数据增量跳过且目标库校验有效的数量。
+    pub skipped: usize,
+    /// 各数据库处理详情（按相对路径有序）。
+    pub entries: Vec<DbDecryptOutcome>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceMetadataSnapshot {
+    db_byte_len: u64,
+    db_modified_secs: u64,
+    db_modified_nanos: u32,
+    wal_byte_len: u64,
+    wal_modified_secs: u64,
+    wal_modified_nanos: u32,
+}
+
+struct DiscoveredDbTask {
+    rel_path: String,
+    source_db: PathBuf,
+    target_db: PathBuf,
+    snapshot: SourceMetadataSnapshot,
+}
+
+/// 推导源数据库同名 `-wal` 路径（`<db_path>-wal`）。
+#[must_use]
+pub fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+/// 解密单个 `SQLCipher` 4 数据库（并自动合并同名非空 `-wal` 已提交帧），
+/// 经 `SQLite` 文件头与只读 `PRAGMA quick_check` 验证后原子写入 `target_db`。
+pub fn decrypt_database(
+    source_db: &Path,
+    target_db: &Path,
+    key: &KeyHex,
+) -> Result<DecryptDbStats, CryptoError> {
+    let rel_display = source_db
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown.db");
+    decrypt_database_with_label(source_db, target_db, key, rel_display)
+}
+
+fn decrypt_database_with_label(
+    source_db: &Path,
+    target_db: &Path,
+    key: &KeyHex,
+    rel_label: &str,
+) -> Result<DecryptDbStats, CryptoError> {
+    let src_file = File::open(source_db)
+        .map_err(|err| CryptoError::io(format!("只读打开源库失败: {}", source_db.display()), &err))?;
+    let src_len_u64 = src_file
+        .metadata()
+        .map_err(|err| CryptoError::io(format!("读取源库元数据失败: {}", source_db.display()), &err))?
+        .len();
+    let src_len = usize::try_from(src_len_u64).unwrap_or(usize::MAX);
+    validate_first_page_len(src_len)?;
+    if !src_len_u64.is_multiple_of(u64::try_from(SQLCIPHER4_PAGE_SIZE).unwrap_or(4096)) {
+        return Err(CryptoError::InvalidPageLayout {
+            actual_bytes: src_len,
+        });
+    }
+
+    if let Some(parent) = target_db.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| CryptoError::io(format!("创建目标目录失败: {}", parent.display()), &err))?;
+    }
+
+    let tmp_path = temp_sibling_path(target_db, "tmp");
+    let result = decrypt_to_temp_and_verify(src_file, source_db, &tmp_path, key, rel_label);
+    let stats = match result {
+        Ok(stats) => stats,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = fs::rename(&tmp_path, target_db) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CryptoError::io(
+            format!("原子重命名替换目标库失败: {}", target_db.display()),
+            &err,
+        ));
+    }
+
+    Ok(stats)
+}
+
+fn decrypt_to_temp_and_verify(
+    src_file: File,
+    source_db: &Path,
+    tmp_path: &Path,
+    key: &KeyHex,
+    rel_label: &str,
+) -> Result<DecryptDbStats, CryptoError> {
+    let mut reader = BufReader::new(src_file);
+    let mut page_buf = [0_u8; SQLCIPHER4_PAGE_SIZE];
+    read_exact_page(&mut reader, &mut page_buf, source_db)?;
+
+    let salt: [u8; SALT_SIZE] = page_buf[..SALT_SIZE]
+        .try_into()
+        .map_err(|_| CryptoError::InvalidPageLayout {
+            actual_bytes: SQLCIPHER4_PAGE_SIZE,
+        })?;
+    let derived = DerivedDbKeys::derive(key, &salt);
+
+    let tmp_file = File::create(tmp_path)
+        .map_err(|err| CryptoError::io(format!("创建临时明文库失败: {}", tmp_path.display()), &err))?;
+    let mut writer = BufWriter::new(tmp_file);
+    let mut plain_buf = [0_u8; SQLCIPHER4_PAGE_SIZE];
+
+    decrypt_page_into(&derived, &page_buf, 1, &mut plain_buf)?;
+    writer
+        .write_all(&plain_buf)
+        .map_err(|err| CryptoError::io("写入第 1 明文页失败", &err))?;
+
+    let mut page_count: u64 = 1;
+    loop {
+        let n = read_up_to(&mut reader, &mut page_buf, source_db)?;
+        if n == 0 {
+            break;
+        }
+        if n < SQLCIPHER4_PAGE_SIZE {
+            return Err(CryptoError::InvalidPageLayout { actual_bytes: n });
+        }
+        page_count += 1;
+        let pgno = u32::try_from(page_count).map_err(|_| CryptoError::InvalidPageLayout {
+            actual_bytes: usize::MAX,
+        })?;
+        decrypt_page_into(&derived, &page_buf, pgno, &mut plain_buf)?;
+        writer
+            .write_all(&plain_buf)
+            .map_err(|err| CryptoError::io("写入明文页失败", &err))?;
+    }
+
+    let mut tmp_file = writer
+        .into_inner()
+        .map_err(|err| CryptoError::io("刷新临时明文库缓冲失败", err.error()))?;
+
+    let wal_path = wal_path_for(source_db);
+    let wal_frames_applied = if wal_path.exists() {
+        merge_wal_into_decrypted_file(&wal_path, &derived, &mut tmp_file)?
+    } else {
+        0
+    };
+
+    tmp_file
+        .sync_all()
+        .map_err(|err| CryptoError::io("落盘同步临时明文库失败", &err))?;
+    drop(tmp_file);
+
+    verify_decrypted_sqlite_smoke(tmp_path, rel_label)?;
+    Ok(DecryptDbStats {
+        page_count,
+        wal_frames_applied,
+    })
+}
+
+/// 递归扫描 `db_storage` 下全部 `.db` 文件，使用 `rayon` 并行执行增量解密并原子更新 `manifest.json`。
+pub fn decrypt_account(
+    options: &DecryptAccountOptions,
+    key_set: &KeySet,
+) -> Result<DecryptSummary, CryptoError> {
+    if !options.source_db_storage.is_dir() {
+        return Err(CryptoError::Io {
+            context: format!("源 db_storage 目录不存在: {}", options.source_db_storage.display()),
+            message: "not a directory".to_owned(),
+        });
+    }
+
+    let target_db_dir = options.target_db_dir();
+    let manifest_path = options.manifest_path();
+    fs::create_dir_all(&target_db_dir)
+        .map_err(|err| CryptoError::io(format!("创建目标 db 目录失败: {}", target_db_dir.display()), &err))?;
+
+    let mut manifest = if options.force_full {
+        DecryptManifest::new()
+    } else {
+        DecryptManifest::load_or_default(&manifest_path)?
+    };
+
+    let tasks = scan_db_storage(&options.source_db_storage, &target_db_dir)?;
+    let total_found = tasks.len();
+
+    let mut to_decrypt = Vec::new();
+    let mut outcomes = Vec::with_capacity(total_found);
+
+    for task in tasks {
+        let can_skip = !options.force_full
+            && manifest
+                .entries
+                .get(&task.rel_path)
+                .is_some_and(|entry| entry.matches_metadata(&task.snapshot))
+            && is_target_sqlite_header_valid(&task.target_db);
+
+        if can_skip {
+            let existing = manifest.entries.get(&task.rel_path);
+            outcomes.push(DbDecryptOutcome {
+                relative_path: task.rel_path,
+                target_path: task.target_db,
+                skipped: true,
+                page_count: existing.map_or(0, |e| e.page_count),
+                wal_frames_applied: existing.map_or(0, |e| e.wal_frames_applied),
+            });
+        } else {
+            let Some(key) = key_set.resolve_for_db(&task.rel_path) else {
+                return Err(CryptoError::MissingKey {
+                    rel_path: task.rel_path,
+                });
+            };
+            to_decrypt.push((task, key));
+        }
+    }
+
+    let parallel_results = execute_parallel_decrypt_tasks(to_decrypt);
+    let mut decrypted_count = 0_usize;
+    let mut first_err: Option<CryptoError> = None;
+
+    for res in parallel_results {
+        match res {
+            Ok((entry, outcome)) => {
+                manifest.entries.insert(entry.relative_path.clone(), entry);
+                outcomes.push(outcome);
+                decrypted_count += 1;
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    // 即使某库失败，也持久化已成功解密的库清单，避免重复劳动；同时保留原有损坏库的旧副本。
+    manifest.save_atomic(&manifest_path)?;
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    outcomes.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    let skipped_count = total_found.saturating_sub(decrypted_count);
+
+    Ok(DecryptSummary {
+        total_found,
+        decrypted: decrypted_count,
+        skipped: skipped_count,
+        entries: outcomes,
+    })
+}
+
+fn execute_parallel_decrypt_tasks(
+    tasks: Vec<(DiscoveredDbTask, &KeyHex)>,
+) -> Vec<Result<(ManifestEntry, DbDecryptOutcome), CryptoError>> {
+    tasks
+        .into_par_iter()
+        .map(|(task, key)| {
+            let stats = decrypt_database_with_label(
+                &task.source_db,
+                &task.target_db,
+                key,
+                &task.rel_path,
+            )?;
+            let entry = ManifestEntry {
+                relative_path: task.rel_path.clone(),
+                db_byte_len: task.snapshot.db_byte_len,
+                db_modified_secs: task.snapshot.db_modified_secs,
+                db_modified_nanos: task.snapshot.db_modified_nanos,
+                wal_byte_len: task.snapshot.wal_byte_len,
+                wal_modified_secs: task.snapshot.wal_modified_secs,
+                wal_modified_nanos: task.snapshot.wal_modified_nanos,
+                page_count: stats.page_count,
+                wal_frames_applied: stats.wal_frames_applied,
+            };
+            let outcome = DbDecryptOutcome {
+                relative_path: task.rel_path,
+                target_path: task.target_db,
+                skipped: false,
+                page_count: stats.page_count,
+                wal_frames_applied: stats.wal_frames_applied,
+            };
+            Ok((entry, outcome))
+        })
+        .collect()
+}
+
+fn scan_db_storage(
+    source_db_storage: &Path,
+    target_db_dir: &Path,
+) -> Result<Vec<DiscoveredDbTask>, CryptoError> {
+    let mut tasks = Vec::new();
+    for entry in WalkDir::new(source_db_storage).follow_links(false) {
+        let entry = entry.map_err(|err| CryptoError::Io {
+            context: format!("扫描目录失败: {}", source_db_storage.display()),
+            message: err.to_string(),
+        })?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let is_db = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
+        if !is_db {
+            continue;
+        }
+
+        let rel = path.strip_prefix(source_db_storage).map_err(|err| CryptoError::Io {
+            context: format!("计算相对路径失败: {}", path.display()),
+            message: err.to_string(),
+        })?;
+        let rel_str = rel.to_string_lossy();
+        let rel_norm = normalize_rel_path(&rel_str);
+        let target_db = target_db_dir.join(rel);
+        let snapshot = capture_source_snapshot(path)?;
+
+        tasks.push(DiscoveredDbTask {
+            rel_path: rel_norm,
+            source_db: path.to_path_buf(),
+            target_db,
+            snapshot,
+        });
+    }
+    tasks.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(tasks)
+}
+
+fn capture_source_snapshot(source_db: &Path) -> Result<SourceMetadataSnapshot, CryptoError> {
+    let db_meta = fs::metadata(source_db)
+        .map_err(|err| CryptoError::io(format!("读取源库元数据失败: {}", source_db.display()), &err))?;
+    let (db_secs, db_nanos) = modified_timestamp(&db_meta);
+
+    let wal_path = wal_path_for(source_db);
+    let (wal_byte_len, wal_secs, wal_nanos) = if let Ok(wal_meta) = fs::metadata(&wal_path) {
+        let (secs, nanos) = modified_timestamp(&wal_meta);
+        (wal_meta.len(), secs, nanos)
+    } else {
+        (0, 0, 0)
+    };
+
+    Ok(SourceMetadataSnapshot {
+        db_byte_len: db_meta.len(),
+        db_modified_secs: db_secs,
+        db_modified_nanos: db_nanos,
+        wal_byte_len,
+        wal_modified_secs: wal_secs,
+        wal_modified_nanos: wal_nanos,
+    })
+}
+
+fn modified_timestamp(meta: &Metadata) -> (u64, u32) {
+    let Ok(modified) = meta.modified() else {
+        return (0, 0);
+    };
+    let Ok(duration) = modified.duration_since(UNIX_EPOCH) else {
+        return (0, 0);
+    };
+    (duration.as_secs(), duration.subsec_nanos())
+}
+
+fn is_target_sqlite_header_valid(target_db: &Path) -> bool {
+    let Ok(mut file) = File::open(target_db) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < u64::try_from(SQLCIPHER4_PAGE_SIZE).unwrap_or(4096) {
+        return false;
+    }
+    let mut header = [0_u8; 16];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    &header == SQLITE_HEADER_MAGIC
+}
+
+/// 校验明文临时文件头 16 字节与只读 `PRAGMA quick_check` / `sqlite_master` 冒烟查询。
+pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<(), CryptoError> {
+    if !is_target_sqlite_header_valid(db_path) {
+        return Err(CryptoError::QuickCheckFailed {
+            rel_path: rel_label.to_owned(),
+            detail: "文件头缺失 SQLite format 3\\0 魔数或文件长度不足单页".to_owned(),
+        });
+    }
+
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check;")
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+
+    let mut check_results = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?
+    {
+        let val: String = row
+            .get(0)
+            .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+        check_results.push(val);
+    }
+
+    if check_results.len() != 1 || !check_results[0].eq_ignore_ascii_case("ok") {
+        return Err(CryptoError::QuickCheckFailed {
+            rel_path: rel_label.to_owned(),
+            detail: check_results.join("; "),
+        });
+    }
+
+    let _table_count: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+
+    Ok(())
+}
+
+fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(".");
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn read_exact_page(
+    reader: &mut BufReader<File>,
+    buf: &mut [u8; SQLCIPHER4_PAGE_SIZE],
+    path: &Path,
+) -> Result<(), CryptoError> {
+    let n = read_up_to(reader, buf, path)?;
+    if n < SQLCIPHER4_PAGE_SIZE {
+        return Err(CryptoError::InvalidPageLayout { actual_bytes: n });
+    }
+    Ok(())
+}
+
+fn read_up_to(
+    reader: &mut BufReader<File>,
+    buf: &mut [u8],
+    path: &Path,
+) -> Result<usize, CryptoError> {
+    let mut total = 0_usize;
+    while total < buf.len() {
+        let n = reader
+            .read(&mut buf[total..])
+            .map_err(|err| CryptoError::io(format!("读取源库失败: {}", path.display()), &err))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}

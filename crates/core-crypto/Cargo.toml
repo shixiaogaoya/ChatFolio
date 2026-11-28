@@ -7,5 +7,21 @@ repository.workspace = true
 rust-version.workspace = true
 description = "SQLCipher 4 并行增量解密与分页 HMAC 校验核心库"
 
+[dependencies]
+aes = "0.8"
+cbc = "0.1"
+hmac = "0.12"
+pbkdf2 = "0.12"
+rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+walkdir = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

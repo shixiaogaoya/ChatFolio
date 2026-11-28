@@ -1,0 +1,655 @@
+//! `memotrace-cli` 端到端合成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
+
+use std::fmt::Display;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use aes::Aes128;
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::{BlockEncryptMut as _, KeyInit};
+use ecb::Encryptor;
+use memotrace_core_crypto::test_support::{
+    SyntheticWalFrame, build_encrypted_wal, build_plaintext_sqlite_with_reserve,
+    write_synthetic_encrypted_db,
+};
+use memotrace_core_crypto::{KeyHex, SQLCIPHER4_PAGE_SIZE, wal_path_for};
+use memotrace_core_media::{V2_HEADER_PREFIX, WXAM_HEADER_PREFIX};
+use rusqlite::{Connection, OpenFlags};
+use tempfile::TempDir;
+
+const SYNTH_MASTER_HEX: &str = "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";
+const SYNTH_PER_DB_HEX: &str = "ffeeddccbbaa99887766554433221100fedcba9876543210fedcba9876543210";
+const SYNTH_WRONG_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SYNTH_V2_AES_HEX: &str = "10223446586a7c8e91a3b5c7d9eb0d1f";
+const SYNTH_V2_AES_RAW: [u8; 16] = [
+    0x10, 0x22, 0x34, 0x46, 0x58, 0x6A, 0x7C, 0x8E, 0x91, 0xA3, 0xB5, 0xC7, 0xD9, 0xEB, 0x0D,
+    0x1F,
+];
+const SYNTH_V2_XOR: u8 = 0x6D;
+
+fn must_ok<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(err) => panic!("{ctx}: {err}"),
+    }
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    let bin = env!("CARGO_BIN_EXE_memotrace-cli");
+    must_ok(Command::new(bin).args(args).output(), "执行 memotrace-cli")
+}
+
+fn combined_output(out: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    format!("{stdout}\n{stderr}")
+}
+
+fn assert_no_plaintext_secret_leak(output_text: &str, secrets: &[&str]) {
+    let lower = output_text.to_ascii_lowercase();
+    for secret in secrets {
+        let s_lower = secret.to_ascii_lowercase();
+        assert!(
+            !lower.contains(&s_lower),
+            "CLI 输出意外包含完整明文密钥片段: {secret}"
+        );
+        if s_lower.len() >= 16 {
+            let prefix = &s_lower[..16];
+            let suffix = &s_lower[s_lower.len() - 16..];
+            assert!(
+                !lower.contains(prefix) && !lower.contains(suffix),
+                "CLI 输出意外包含密钥前后缀片段"
+            );
+        }
+    }
+}
+
+fn synthetic_jpeg_bytes(payload_len: usize) -> Vec<u8> {
+    let mut img = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
+    for idx in img.len()..payload_len {
+        let b = u8::try_from((idx * 37 + 13) % 251).unwrap_or(0);
+        img.push(b);
+    }
+    img.extend_from_slice(&[0xFF, 0xD9]);
+    img
+}
+
+fn build_synthetic_v2_container(
+    plaintext: &[u8],
+    aes_plain_len: usize,
+    xor_len: usize,
+    aes_key: &[u8; 16],
+    xor_key: u8,
+) -> Vec<u8> {
+    let aes_end = aes_plain_len.min(plaintext.len());
+    let xor_start = plaintext.len().saturating_sub(xor_len).max(aes_end);
+    let aes_part = &plaintext[..aes_end];
+    let mid_part = &plaintext[aes_end..xor_start];
+    let xor_part = &plaintext[xor_start..];
+
+    let encryptor = must_ok(
+        Encryptor::<Aes128>::new_from_slice(aes_key),
+        "构造 AES-128-ECB 加密器",
+    );
+    let mut aes_buf = vec![0_u8; aes_part.len() + 16];
+    aes_buf[..aes_part.len()].copy_from_slice(aes_part);
+    let aes_cipher_len = must_ok(
+        encryptor.encrypt_padded_mut::<Pkcs7>(&mut aes_buf, aes_part.len()),
+        "加密合成 V2 头",
+    )
+    .len();
+    let aes_cipher = &aes_buf[..aes_cipher_len];
+    let aes_size = u32::try_from(aes_cipher.len()).unwrap_or(u32::MAX);
+    let xor_size = u32::try_from(xor_part.len()).unwrap_or(u32::MAX);
+
+    let mut out = Vec::with_capacity(15 + aes_cipher.len() + mid_part.len() + xor_part.len());
+    out.extend_from_slice(V2_HEADER_PREFIX);
+    out.extend_from_slice(&aes_size.to_le_bytes());
+    out.extend_from_slice(&xor_size.to_le_bytes());
+    out.push(0x01);
+    out.extend_from_slice(aes_cipher);
+    out.extend_from_slice(mid_part);
+    out.extend(xor_part.iter().map(|&b| b ^ xor_key));
+    out
+}
+
+fn synthetic_wxam_bytes() -> Vec<u8> {
+    let hevc = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x00,
+        0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01,
+        0xC1, 0x73, 0xD1, 0x89, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x12, 0x34, 0x56, 0x78,
+    ];
+    let offset = 16_u32;
+    let len = u32::try_from(hevc.len()).unwrap_or(0);
+    let mut wxgf = Vec::with_capacity(16 + hevc.len());
+    wxgf.extend_from_slice(WXAM_HEADER_PREFIX);
+    wxgf.extend_from_slice(&1_u32.to_le_bytes());
+    wxgf.extend_from_slice(&offset.to_le_bytes());
+    wxgf.extend_from_slice(&len.to_le_bytes());
+    wxgf.extend_from_slice(&hevc);
+    wxgf
+}
+
+fn synthetic_valid_tencent_silk() -> Vec<u8> {
+    // 0x02 + #!SILK_V3 + 2 个 PLC 空包 (0x0000 -> 每帧 20ms 24kHz = 480 samples) + -1 结束标记
+    let mut silk = Vec::new();
+    silk.push(0x02);
+    silk.extend_from_slice(b"#!SILK_V3");
+    silk.extend_from_slice(&0_i16.to_le_bytes());
+    silk.extend_from_slice(&0_i16.to_le_bytes());
+    silk.extend_from_slice(&(-1_i16).to_le_bytes());
+    silk
+}
+
+#[test]
+fn cli_doctor_and_help_report_all_crates_and_redlines() {
+    let out = run_cli(&["doctor"]);
+    assert!(out.status.success());
+    let text = combined_output(&out);
+    assert!(text.contains("core-crypto"));
+    assert!(text.contains("core-key"));
+    assert!(text.contains("core-db"));
+    assert!(text.contains("core-media"));
+    assert!(text.contains("core-export"));
+    assert!(text.contains("0x0410"));
+    assert!(text.contains("add-db-decrypt=READY"));
+    assert!(text.contains("add-key-provider=READY"));
+    assert!(text.contains("add-message-db=READY"));
+    assert!(text.contains("add-media-decode=READY"));
+
+    let help = run_cli(&["--help"]);
+    assert!(help.status.success());
+    let help_text = combined_output(&help);
+    for sub in ["doctor", "decrypt", "scan-key", "inspect-db", "decode-media"] {
+        assert!(help_text.contains(sub), "help 缺少子命令 {sub}");
+    }
+}
+
+fn setup_synthetic_encrypted_db_storage(
+    root: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, KeyHex, KeyHex) {
+    let scratch = root.join("scratch");
+    must_ok(fs::create_dir_all(&scratch), "创建 scratch 目录");
+
+    let db_storage = root.join("xwechat_files").join("wxid_cli_01").join("db_storage");
+    let workspace = root.join("workspace");
+    let master_key = must_ok(KeyHex::from_hex(SYNTH_MASTER_HEX), "解析 SYNTH_MASTER_HEX");
+    let per_db_key = must_ok(KeyHex::from_hex(SYNTH_PER_DB_HEX), "解析 SYNTH_PER_DB_HEX");
+
+    let salt = [0x31_u8; 16];
+    let contact_db = db_storage.join("contact").join("contact.db");
+    must_ok(
+        write_synthetic_encrypted_db(
+            &scratch,
+            &contact_db,
+            &master_key,
+            salt,
+            &[
+                "CREATE TABLE chat (id INTEGER PRIMARY KEY, msg TEXT);",
+                "INSERT INTO chat VALUES (1, 'baseline-row');",
+            ],
+        ),
+        "写入加密 contact.db",
+    );
+
+    let updated_plain = must_ok(
+        build_plaintext_sqlite_with_reserve(
+            &scratch,
+            "contact_updated.sqlite",
+            &[
+                "CREATE TABLE chat (id INTEGER PRIMARY KEY, msg TEXT);",
+                "INSERT INTO chat VALUES (1, 'baseline-row');",
+                "INSERT INTO chat VALUES (2, 'wal-merged-row');",
+            ],
+        ),
+        "构建更新后明文库",
+    );
+    let total_pages = u32::try_from(updated_plain.len() / SQLCIPHER4_PAGE_SIZE).unwrap_or(1);
+    let mut frames = Vec::new();
+    for p in 1..=total_pages {
+        let start = usize::try_from(p - 1).unwrap_or(0) * SQLCIPHER4_PAGE_SIZE;
+        let end = start + SQLCIPHER4_PAGE_SIZE;
+        let db_size = if p == total_pages { total_pages } else { 0 };
+        frames.push(SyntheticWalFrame {
+            pgno: p,
+            db_size,
+            plain_page: updated_plain[start..end].to_vec(),
+        });
+    }
+    let wal_bytes = must_ok(
+        build_encrypted_wal(&master_key, &salt, (7, 9), 1, false, &frames),
+        "构造加密 WAL",
+    );
+    must_ok(fs::write(wal_path_for(&contact_db), &wal_bytes), "写入加密 WAL");
+
+    let msg_db = db_storage.join("message").join("message_0.db");
+    must_ok(
+        write_synthetic_encrypted_db(
+            &scratch,
+            &msg_db,
+            &per_db_key,
+            [0x42_u8; 16],
+            &["CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (99);"],
+        ),
+        "写入加密 message_0.db",
+    );
+
+    let keyset_path = root.join("keyset.json");
+    let keyset_json = format!(
+        r#"{{
+            "master_key": "{SYNTH_MASTER_HEX}",
+            "db_keys": {{
+                "message/message_0.db": "{SYNTH_PER_DB_HEX}"
+            }}
+        }}"#
+    );
+    must_ok(fs::write(&keyset_path, keyset_json), "写入 keyset.json");
+
+    (db_storage, workspace, keyset_path, master_key, per_db_key)
+}
+
+#[test]
+fn cli_scan_key_vault_diagnostics_and_provider_gate() {
+    let tmp = must_ok(TempDir::new(), "创建 scan-key 临时目录");
+    let (db_storage, workspace, keyset_path, master_key, per_db_key) =
+        setup_synthetic_encrypted_db_storage(tmp.path());
+
+    let db_storage_s = db_storage.to_string_lossy().into_owned();
+    let workspace_s = workspace.to_string_lossy().into_owned();
+    let keyset_s = keyset_path.to_string_lossy().into_owned();
+
+    let scan_ok = run_cli(&[
+        "scan-key",
+        "--db-storage",
+        &db_storage_s,
+        "--keyset",
+        &keyset_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        "wxid_cli_01",
+        "--save-vault",
+    ]);
+    assert!(scan_ok.status.success(), "{}", combined_output(&scan_ok));
+    let scan_text = combined_output(&scan_ok);
+    assert!(scan_text.contains(&master_key.redacted_tag()));
+    assert!(scan_text.contains(&per_db_key.redacted_tag()));
+    assert!(scan_text.contains("contact/contact.db"));
+    assert!(scan_text.contains("message/message_0.db"));
+    assert_no_plaintext_secret_leak(&scan_text, &[SYNTH_MASTER_HEX, SYNTH_PER_DB_HEX]);
+    assert!(workspace.join("accounts").join("wxid_cli_01").join("vault.dpapi").is_file());
+
+    let load_vault = run_cli(&[
+        "scan-key",
+        "--workspace",
+        &workspace_s,
+        "--account",
+        "wxid_cli_01",
+        "--load-vault",
+    ]);
+    assert!(load_vault.status.success(), "{}", combined_output(&load_vault));
+    let load_text = combined_output(&load_vault);
+    assert!(load_text.contains("dpapi-vault"));
+    assert_no_plaintext_secret_leak(&load_text, &[SYNTH_MASTER_HEX, SYNTH_PER_DB_HEX]);
+
+    let wrong_scan = run_cli(&[
+        "scan-key",
+        "--db-storage",
+        &db_storage_s,
+        "--manual-key-hex",
+        SYNTH_WRONG_HEX,
+    ]);
+    assert!(!wrong_scan.status.success());
+    let wrong_text = combined_output(&wrong_scan);
+    assert!(wrong_text.contains("HMAC_VERIFY_FAILED"));
+    assert_no_plaintext_secret_leak(&wrong_text, &[SYNTH_WRONG_HEX]);
+
+    let prov_dir = workspace.join("providers").join("demo_ext");
+    must_ok(fs::create_dir_all(&prov_dir), "创建 providers 目录");
+    must_ok(fs::write(prov_dir.join("ext.exe"), b"MZ"), "写入占位 exe");
+    must_ok(
+        fs::write(
+            prov_dir.join("provider.json"),
+            r#"{"schema_version":1,"id":"demo_ext","name":"Demo","executable":"ext.exe","requires_admin":false,"timeout_sec":5}"#,
+        ),
+        "写入 provider.json",
+    );
+    let prov_blocked = run_cli(&[
+        "scan-key",
+        "--db-storage",
+        &db_storage_s,
+        "--workspace",
+        &workspace_s,
+        "--provider",
+        "demo_ext",
+    ]);
+    assert!(!prov_blocked.status.success());
+    assert!(combined_output(&prov_blocked).contains("CONFIRMATION_REQUIRED"));
+}
+
+#[test]
+fn cli_decrypt_synthetic_sqlcipher4_with_wal_and_incremental_skip() {
+    let tmp = must_ok(TempDir::new(), "创建 decrypt 临时目录");
+    let (db_storage, workspace, keyset_path, master_key, _) =
+        setup_synthetic_encrypted_db_storage(tmp.path());
+
+    let db_storage_s = db_storage.to_string_lossy().into_owned();
+    let workspace_s = workspace.to_string_lossy().into_owned();
+    let keyset_s = keyset_path.to_string_lossy().into_owned();
+
+    let dec1 = run_cli(&[
+        "decrypt",
+        "--source",
+        &db_storage_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        "wxid_cli_01",
+        "--keyset",
+        &keyset_s,
+    ]);
+    assert!(dec1.status.success(), "{}", combined_output(&dec1));
+    let dec1_text = combined_output(&dec1);
+    assert!(dec1_text.contains("total=2, decrypted=2, skipped=0, failed=0"));
+    assert!(dec1_text.contains("wal_dbs_merged=1"));
+    assert!(dec1_text.contains(&master_key.redacted_tag()));
+    assert_no_plaintext_secret_leak(&dec1_text, &[SYNTH_MASTER_HEX, SYNTH_PER_DB_HEX]);
+
+    let out_contact = workspace
+        .join("accounts")
+        .join("wxid_cli_01")
+        .join("db")
+        .join("contact")
+        .join("contact.db");
+    let conn = must_ok(
+        Connection::open_with_flags(&out_contact, OpenFlags::SQLITE_OPEN_READ_ONLY),
+        "只读打开解密后的 contact.db",
+    );
+    let wal_msg: String = must_ok(
+        conn.query_row("SELECT msg FROM chat WHERE id = 2;", [], |r| r.get(0)),
+        "查询 WAL 合并记录",
+    );
+    assert_eq!(wal_msg, "wal-merged-row");
+
+    let dec2 = run_cli(&[
+        "decrypt",
+        "--source",
+        &db_storage_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        "wxid_cli_01",
+        "--keyset",
+        &keyset_s,
+    ]);
+    assert!(dec2.status.success(), "{}", combined_output(&dec2));
+    assert!(combined_output(&dec2).contains("total=2, decrypted=0, skipped=2, failed=0"));
+
+    // 再测试 scan-key --save-vault -> decrypt --use-vault 无明文衔接闭环
+    let save_res = run_cli(&[
+        "scan-key",
+        "--db-storage",
+        &db_storage_s,
+        "--keyset",
+        &keyset_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        "wxid_cli_vault",
+        "--save-vault",
+    ]);
+    assert!(save_res.status.success(), "{}", combined_output(&save_res));
+
+    let vault_dec = run_cli(&[
+        "decrypt",
+        "--source",
+        &db_storage_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        "wxid_cli_vault",
+        "--use-vault",
+    ]);
+    assert!(vault_dec.status.success(), "{}", combined_output(&vault_dec));
+    let vault_text = combined_output(&vault_dec);
+    assert!(vault_text.contains("total=2, decrypted=2, skipped=0, failed=0"));
+    assert_no_plaintext_secret_leak(&vault_text, &[SYNTH_MASTER_HEX, SYNTH_PER_DB_HEX]);
+}
+
+#[test]
+fn cli_inspect_db_synthesize_demo_and_account_mode() {
+    let tmp = must_ok(TempDir::new(), "创建 inspect-db 临时目录");
+    let demo_s = tmp.path().to_string_lossy().into_owned();
+
+    let out = run_cli(&["inspect-db", "--synthesize-demo", &demo_s, "--limit", "30"]);
+    assert!(out.status.success(), "{}", combined_output(&out));
+    let text = combined_output(&out);
+
+    assert!(text.contains("wxid_synthetic_self_0001"));
+    assert!(text.contains("contact.db=present"));
+    assert!(text.contains("session.db=present"));
+    assert!(text.contains("head_image.db=present"));
+    assert!(text.contains("hardlink.db=present"));
+    assert!(text.contains("message_0.db"));
+    assert!(text.contains("message_1.db"));
+    assert!(text.contains("media_0.db"));
+    assert!(text.contains("MergedForward"));
+    assert!(text.contains("RedPacket"));
+    assert!(text.contains("Transfer"));
+    assert!(text.contains("Call"));
+    assert!(text.contains("Location"));
+    assert!(text.contains("MiniProgram"));
+
+    // 账号目录模式复查群聊分片聚合
+    let ws_s = tmp.path().join("workspace").to_string_lossy().into_owned();
+    let src_s = tmp
+        .path()
+        .join("xwechat_files")
+        .join("wxid_synthetic_self_0001")
+        .to_string_lossy()
+        .into_owned();
+    let acct_out = run_cli(&[
+        "inspect-db",
+        "--workspace",
+        &ws_s,
+        "--account",
+        "wxid_synthetic_self_0001",
+        "--source",
+        &src_s,
+        "--session",
+        "synthetic_group_01@chatroom",
+        "--limit",
+        "20",
+    ]);
+    assert!(acct_out.status.success(), "{}", combined_output(&acct_out));
+    let acct_text = combined_output(&acct_out);
+    assert!(acct_text.contains("synthetic_group_01@chatroom"));
+    assert!(acct_text.contains("Zstd压缩群消息"));
+
+    // --discover 模式对合成 xwechat_files 根目录探测
+    let xw_root = tmp.path().join("xwechat_files").to_string_lossy().into_owned();
+    let disc_out = run_cli(&["inspect-db", "--discover", "--source", &xw_root, "--workspace", &ws_s]);
+    assert!(disc_out.status.success(), "{}", combined_output(&disc_out));
+    assert!(combined_output(&disc_out).contains("wxid_synthetic_self_0001"));
+}
+
+#[test]
+fn cli_decode_media_v1_v2_and_wxam_fallback() {
+    let tmp = must_ok(TempDir::new(), "创建图片解码临时目录");
+    let ws = tmp.path().join("workspace");
+    let ws_s = ws.to_string_lossy().into_owned();
+    let account_id = "wxid_media_test_01";
+
+    let jpeg = synthetic_jpeg_bytes(720);
+    let v1_bytes: Vec<u8> = jpeg.iter().map(|&b| b ^ 0x5A).collect();
+    let v1_path = tmp.path().join("v1.dat");
+    must_ok(fs::write(&v1_path, &v1_bytes), "写入合成 V1 图片");
+
+    let v1_out = run_cli(&[
+        "decode-media",
+        "--image",
+        v1_path.to_string_lossy().as_ref(),
+        "--workspace",
+        &ws_s,
+        "--account",
+        account_id,
+    ]);
+    assert!(v1_out.status.success(), "{}", combined_output(&v1_out));
+    assert!(combined_output(&v1_out).contains("Decoded kind=LegacyXorImage"));
+
+    let cache_dir = ws.join("accounts").join(account_id).join("media-cache");
+    let cached_jpgs: Vec<_> = must_ok(fs::read_dir(&cache_dir), "列举 media-cache")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg"))
+        .collect();
+    assert_eq!(cached_jpgs.len(), 1);
+    assert_eq!(must_ok(fs::read(&cached_jpgs[0]), "读取解码 V1 JPEG"), jpeg);
+
+    let v2_bytes = build_synthetic_v2_container(&jpeg, 256, 64, &SYNTH_V2_AES_RAW, SYNTH_V2_XOR);
+    let v2_path = tmp.path().join("v2.dat");
+    let v2_out_file = tmp.path().join("v2_decoded.jpg");
+    must_ok(fs::write(&v2_path, &v2_bytes), "写入合成 V2 图片");
+
+    let ks_path = tmp.path().join("v2_keyset.json");
+    let ks_json = format!(
+        r#"{{
+            "v2_media_key": {{
+                "aes_key_hex": "{SYNTH_V2_AES_HEX}",
+                "xor_key": {SYNTH_V2_XOR}
+            }}
+        }}"#
+    );
+    must_ok(fs::write(&ks_path, ks_json), "写入 V2 KeySet JSON");
+
+    let v2_res = run_cli(&[
+        "decode-media",
+        "--image",
+        v2_path.to_string_lossy().as_ref(),
+        "--keyset",
+        ks_path.to_string_lossy().as_ref(),
+        "--out",
+        v2_out_file.to_string_lossy().as_ref(),
+    ]);
+    assert!(v2_res.status.success(), "{}", combined_output(&v2_res));
+    let v2_text = combined_output(&v2_res);
+    assert!(v2_text.contains("Decoded kind=V2AesImage"));
+    assert!(v2_text.contains("fp:"));
+    assert_no_plaintext_secret_leak(&v2_text, &[SYNTH_V2_AES_HEX]);
+    assert_eq!(must_ok(fs::read(&v2_out_file), "读取解码 V2 JPEG"), jpeg);
+
+    let wxam_path = tmp.path().join("sample.wxam");
+    let thumb_path = tmp.path().join("thumb.jpg");
+    let wxam_out = tmp.path().join("wxam_never.jpg");
+    must_ok(fs::write(&wxam_path, synthetic_wxam_bytes()), "写入合成 WxAM");
+    must_ok(fs::write(&thumb_path, &jpeg), "写入缩略图");
+
+    let wxam_res = run_cli(&[
+        "decode-media",
+        "--image",
+        wxam_path.to_string_lossy().as_ref(),
+        "--thumb",
+        thumb_path.to_string_lossy().as_ref(),
+        "--out",
+        wxam_out.to_string_lossy().as_ref(),
+    ]);
+    assert!(wxam_res.status.success(), "{}", combined_output(&wxam_res));
+    let wxam_text = combined_output(&wxam_res);
+    assert!(wxam_text.contains("FallbackThumbnail"));
+    assert!(wxam_text.contains("ffmpeg"));
+    assert!(!wxam_out.exists());
+}
+
+#[test]
+fn cli_decode_media_silk_file_and_voice_db_blobs() {
+    let tmp = must_ok(TempDir::new(), "创建语音转码临时目录");
+    let ws = tmp.path().join("workspace");
+    let ws_s = ws.to_string_lossy().into_owned();
+    let account_id = "wxid_voice_test_01";
+
+    let valid_silk = synthetic_valid_tencent_silk();
+    let silk_file = tmp.path().join("voice_clip.silk");
+    let wav_file = tmp.path().join("voice_clip.wav");
+    must_ok(fs::write(&silk_file, &valid_silk), "写入合成 SILK 文件");
+    let silk_res = run_cli(&[
+        "decode-media",
+        "--silk-file",
+        silk_file.to_string_lossy().as_ref(),
+        "--out",
+        wav_file.to_string_lossy().as_ref(),
+    ]);
+    assert!(silk_res.status.success(), "{}", combined_output(&silk_res));
+    let wav_bytes = must_ok(fs::read(&wav_file), "读取输出 WAV");
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    assert!(wav_bytes.len() > 44);
+
+    let acct_db_dir = ws.join("accounts").join(account_id).join("db");
+    must_ok(fs::create_dir_all(&acct_db_dir), "创建账号 db 目录");
+    let media_db = acct_db_dir.join("media_0.db");
+    create_synthetic_voice_media_db(&media_db, &valid_silk);
+
+    let blobs_res = run_cli(&[
+        "decode-media",
+        "--workspace",
+        &ws_s,
+        "--account",
+        account_id,
+        "--voice-blobs",
+    ]);
+    assert!(blobs_res.status.success(), "{}", combined_output(&blobs_res));
+    let blobs_text = combined_output(&blobs_res);
+    assert!(blobs_text.contains("Decoded kind=SilkVoice"));
+    assert!(blobs_text.contains("decoded=1, failed=0"));
+
+    let wav_out_dir = tmp.path().join("voice_wavs");
+    let db_res = run_cli(&[
+        "decode-media",
+        "--voice-db",
+        media_db.to_string_lossy().as_ref(),
+        "--out",
+        wav_out_dir.to_string_lossy().as_ref(),
+    ]);
+    assert!(db_res.status.success(), "{}", combined_output(&db_res));
+    let wavs: Vec<_> = must_ok(fs::read_dir(&wav_out_dir), "列举 WAV 输出目录")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
+        .collect();
+    assert_eq!(wavs.len(), 1);
+    let exported_wav = must_ok(fs::read(&wavs[0]), "读取导出的 WAV");
+    assert_eq!(&exported_wav[0..4], b"RIFF");
+    assert!(exported_wav.len() > 44);
+}
+
+fn create_synthetic_voice_media_db(path: &Path, silk_blob: &[u8]) {
+    let conn = must_ok(Connection::open(path), "创建合成 media_0.db");
+    must_ok(
+        conn.execute_batch(
+            "CREATE TABLE Name2Id (
+                id INTEGER PRIMARY KEY,
+                user_name TEXT NOT NULL
+            );
+            CREATE TABLE VoiceInfo (
+                chat_name_id INTEGER,
+                local_id INTEGER,
+                server_id INTEGER,
+                create_time INTEGER,
+                voice_data BLOB
+            );",
+        ),
+        "初始化 media_0.db 表结构",
+    );
+    must_ok(
+        conn.execute("INSERT INTO Name2Id (id, user_name) VALUES (1, 'wxid_alice')", []),
+        "插入 Name2Id",
+    );
+    must_ok(
+        conn.execute(
+            "INSERT INTO VoiceInfo VALUES (1, 10, 900010, 1764316900, ?1)",
+            [silk_blob],
+        ),
+        "插入 VoiceInfo SILK BLOB",
+    );
+}
