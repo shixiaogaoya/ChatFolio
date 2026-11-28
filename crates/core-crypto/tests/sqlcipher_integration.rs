@@ -899,3 +899,60 @@ fn smoke_check_handles_proprietary_fts5_tokenizer_while_checking_real_tables() -
     assert_eq!(query_first_label(&dst_db)?, "fts_neighbor_ok");
     Ok(())
 }
+
+#[test]
+fn smoke_fallback_rejects_orphan_pages_in_proprietary_fts_db() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+
+    let plain_path = scratch.join("fts_orphan.sqlite");
+    let _initial = build_plaintext_sqlite_with_reserve(
+        &scratch,
+        "fts_orphan.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'fts_neighbor_ok');",
+            "CREATE TABLE junk (payload BLOB);",
+            "INSERT INTO junk VALUES (randomblob(3000)), (randomblob(3000)), (randomblob(3000)), (randomblob(3000));",
+        ],
+    )?;
+
+    {
+        let conn = Connection::open(&plain_path)?;
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_master WHERE name = 'junk';
+             INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql)
+             VALUES ('table', 'fts_v', 'fts_v', 0, 'CREATE VIRTUAL TABLE fts_v USING fts5(body, tokenize=MMFtsTokenizer)');
+             PRAGMA writable_schema = OFF;",
+        )?;
+    }
+
+    let updated_plain = fs::read(&plain_path)?;
+    let raw_key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let enc_bytes = encrypt_sqlite_bytes_with_raw_enc_key(&updated_plain, &raw_key, [0x78_u8; 16])?;
+    let src_db = tmp.path().join("orphan_fts.db");
+    fs::write(&src_db, enc_bytes)?;
+
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir)?;
+    let dst_db = out_dir.join("out_orphan_fts.db");
+    let err = decrypt_database(&src_db, &dst_db, &raw_key)
+        .err()
+        .ok_or("orphan pages in FTS db must be rejected by quick_check fallback")?;
+    assert!(
+        matches!(err, CryptoError::QuickCheckFailed { .. }),
+        "unexpected error variant: {err:?}"
+    );
+    assert!(!dst_db.exists());
+
+    let leftover_smoke = fs::read_dir(&out_dir)?.any(|entry| {
+        entry
+            .ok()
+            .and_then(|e| e.file_name().to_str().map(|s| s.contains(".smoke.")))
+            .unwrap_or(false)
+    });
+    assert!(!leftover_smoke);
+    Ok(())
+}
