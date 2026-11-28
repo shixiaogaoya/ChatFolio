@@ -17,7 +17,7 @@ use crate::cipher::{DerivedDbKeys, decrypt_page_into};
 use crate::error::CryptoError;
 use crate::key::{KeyHex, KeySet, normalize_rel_path};
 use crate::wal::merge_wal_into_decrypted_file;
-use crate::{SALT_SIZE, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC, validate_first_page_len};
+use crate::{SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC, validate_first_page_len};
 
 /// 单库解密执行统计。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,12 +322,7 @@ fn decrypt_to_temp_and_verify(
     let mut page_buf = [0_u8; SQLCIPHER4_PAGE_SIZE];
     read_exact_page(&mut reader, &mut page_buf, source_db)?;
 
-    let salt: [u8; SALT_SIZE] = page_buf[..SALT_SIZE]
-        .try_into()
-        .map_err(|_| CryptoError::InvalidPageLayout {
-            actual_bytes: SQLCIPHER4_PAGE_SIZE,
-        })?;
-    let derived = DerivedDbKeys::derive(key, &salt);
+    let (derived, _) = DerivedDbKeys::resolve_for_first_page(key, &page_buf)?;
 
     let mut writer = BufWriter::new(tmp_file);
     let mut plain_buf = [0_u8; SQLCIPHER4_PAGE_SIZE];
@@ -602,6 +597,10 @@ fn is_target_sqlite_header_valid(target_db: &Path) -> bool {
 }
 
 /// 校验明文临时文件头 16 字节与只读 `PRAGMA quick_check` / `sqlite_master` 冒烟查询。
+///
+/// 若数据库包含依赖第三方私有分词器/扩展的虚表（如微信 `MMFtsTokenizer` 触发
+/// `no such tokenizer`），则降级对全部实体 B-tree 表（含 FTS5 影子表）逐表执行 `PRAGMA quick_check`，
+/// 确保在不放松页完整性校验的前提下兼容私有虚表库。
 pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<(), CryptoError> {
     if !is_target_sqlite_header_valid(db_path) {
         return Err(CryptoError::QuickCheckFailed {
@@ -616,8 +615,28 @@ pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<
     )
     .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
 
+    match run_pragma_quick_check(&conn, "PRAGMA quick_check;", rel_label) {
+        Ok(()) => {}
+        Err(err) if is_missing_vtable_extension_error(&err) => {
+            verify_real_tables_quick_check(&conn, rel_label)?;
+        }
+        Err(err) => return Err(err),
+    }
+
+    let _table_count: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+
+    Ok(())
+}
+
+fn run_pragma_quick_check(
+    conn: &Connection,
+    pragma_sql: &str,
+    rel_label: &str,
+) -> Result<(), CryptoError> {
     let mut stmt = conn
-        .prepare("PRAGMA quick_check;")
+        .prepare(pragma_sql)
         .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
     let mut rows = stmt
         .query([])
@@ -640,11 +659,47 @@ pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<
             detail: check_results.join("; "),
         });
     }
+    Ok(())
+}
 
-    let _table_count: i64 = conn
-        .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+fn is_missing_vtable_extension_error(err: &CryptoError) -> bool {
+    let CryptoError::Sqlite(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no such tokenizer:")
+        || lower.contains("no such module:")
+        || lower.contains("vtable constructor failed:")
+}
+
+fn verify_real_tables_quick_check(conn: &Connection, rel_label: &str) -> Result<(), CryptoError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table'
+               AND (sql IS NULL OR lower(ltrim(sql)) NOT LIKE 'create virtual table%');",
+        )
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+    let mut rows = stmt
+        .query([])
         .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
 
+    let mut table_names = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?
+    {
+        let name: String = row
+            .get(0)
+            .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+        table_names.push(name);
+    }
+
+    for table in table_names {
+        let escaped = table.replace('"', "\"\"");
+        let pragma_sql = format!("PRAGMA quick_check(\"{escaped}\");");
+        run_pragma_quick_check(conn, &pragma_sql, rel_label)?;
+    }
     Ok(())
 }
 

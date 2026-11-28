@@ -3,13 +3,16 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use memotrace_core_crypto::test_support::write_synthetic_encrypted_db;
+use memotrace_core_crypto::test_support::{
+    write_synthetic_encrypted_db, write_synthetic_raw_key_encrypted_db,
+};
 use memotrace_core_key::{
-    AccountSourceKind, CandidateKeyEncoding, ExternalKeyProvider, InMemoryScanSource, KeyError,
-    KeyHex, KeyProvider, KeyRequest, KeyResponse, KeySet, MIN_PROCESS_READ_ACCESS,
-    ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey, PeFeatureRule, ProviderSource,
-    ScanRuleSet, VaultMetadata, discover_providers, inspect_pe_bytes, list_vault_accounts,
-    load_and_verify_vault, remove_vault, save_verified_vault, scan_with_source, vault_file_path,
+    AccountSourceKind, CandidateKeyEncoding, ConfigCipherRule, ExternalKeyProvider,
+    InMemoryScanSource, KeyError, KeyHex, KeyMode, KeyProvider, KeyRequest, KeyResponse, KeySet,
+    MIN_PROCESS_READ_ACCESS, ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey,
+    PeFeatureRule, ProviderSource, ScanRuleSet, VaultMetadata, discover_providers,
+    inspect_pe_bytes, list_vault_accounts, load_and_verify_vault, remove_vault,
+    save_verified_vault, scan_with_source, vault_file_path,
 };
 use tempfile::tempdir;
 
@@ -789,4 +792,156 @@ fn external_provider_redacts_rejected_details_and_prevents_pipe_hangs() {
         .unwrap_or_else(|| panic!("blocked stdin write must timeout instead of hanging"));
     assert_eq!(stdin_err.code(), "PROVIDER_TIMEOUT");
     assert!(stdin_start.elapsed() < Duration::from_secs(3));
+}
+
+fn format_salt_hex(salt: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in salt {
+        use core::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn build_synthetic_config_cipher_heap(
+    mod_base: usize,
+    heap_base: usize,
+    salt_contact: [u8; 16],
+    salt_msg: [u8; 16],
+) -> Vec<u8> {
+    let anchor_va = mod_base + 0x1000;
+    let anchor_len: u64 = 30;
+    let xor_mask = &ConfigCipherRule::default_wechat42().xor_masks[0];
+
+    let lit_contact = format!("x'{MASTER_HEX_A}{}'", format_salt_hex(&salt_contact));
+    let lit_msg = format!("x'{PER_DB_HEX_B}{}'", format_salt_hex(&salt_msg));
+    let lit_decoy = format!("x'{PSEUDO_HEX_C}{}'", format_salt_hex(&[0x99_u8; 16]));
+
+    let xor_encode = |raw: &[u8]| -> Vec<u8> {
+        raw.iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ xor_mask[i % xor_mask.len()])
+            .collect()
+    };
+
+    let blob_contact_xor = xor_encode(lit_contact.as_bytes());
+    let blob_msg_plain = lit_msg.as_bytes().to_vec();
+    let blob_decoy_xor = xor_encode(lit_decoy.as_bytes());
+
+    let mut heap = vec![0_u8; 0x2000];
+    let entries: [(&[u8], usize, usize, usize); 3] = [
+        (&blob_decoy_xor, 0x000, 0x100, 0x200),
+        (&blob_contact_xor, 0x400, 0x500, 0x600),
+        (&blob_msg_plain, 0x800, 0x900, 0xa00),
+    ];
+
+    for (blob, node_off, cfg_off, blob_off) in entries {
+        let cfg_va = u64::try_from(heap_base + cfg_off).unwrap_or(0);
+        let blob_va = u64::try_from(heap_base + blob_off).unwrap_or(0);
+        let blob_len_u64 = u64::try_from(blob.len()).unwrap_or(0);
+        let anchor_va_u64 = u64::try_from(anchor_va).unwrap_or(0);
+
+        heap[node_off + 0x10..node_off + 0x18].copy_from_slice(&anchor_va_u64.to_le_bytes());
+        heap[node_off + 0x18..node_off + 0x20].copy_from_slice(&anchor_len.to_le_bytes());
+        heap[node_off + 0x28..node_off + 0x30].copy_from_slice(&cfg_va.to_le_bytes());
+        heap[cfg_off + 0x88 + 0x08..cfg_off + 0x88 + 0x10].copy_from_slice(&blob_va.to_le_bytes());
+        heap[cfg_off + 0x88 + 0x10..cfg_off + 0x88 + 0x18]
+            .copy_from_slice(&blob_len_u64.to_le_bytes());
+        heap[blob_off..blob_off + blob.len()].copy_from_slice(blob);
+    }
+    heap
+}
+
+#[test]
+fn config_cipher_object_chain_scans_v42_raw_keys_and_preserves_mode_in_vault() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    let workspace = dir.path().join("workspace");
+
+    let raw_key_contact = match KeyHex::from_raw_enc_hex(MASTER_HEX_A) {
+        Ok(k) => k,
+        Err(err) => panic!("raw key A parse failed: {err}"),
+    };
+    let raw_key_msg = match KeyHex::from_raw_enc_hex(PER_DB_HEX_B) {
+        Ok(k) => k,
+        Err(err) => panic!("raw key B parse failed: {err}"),
+    };
+
+    let salt_contact = [0x1a_u8; 16];
+    let salt_msg = [0x2b_u8; 16];
+    if let Err(err) = fs::create_dir_all(&scratch) {
+        panic!("mkdir scratch failed: {err}");
+    }
+    if let Err(err) = write_synthetic_raw_key_encrypted_db(
+        &scratch,
+        &db_storage.join("contact").join("contact.db"),
+        &raw_key_contact,
+        salt_contact,
+        &["CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES ('c');"],
+    ) {
+        panic!("write contact.db failed: {err}");
+    }
+    if let Err(err) = write_synthetic_raw_key_encrypted_db(
+        &scratch,
+        &db_storage.join("message").join("message_0.db"),
+        &raw_key_msg,
+        salt_msg,
+        &["CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES ('m');"],
+    ) {
+        panic!("write message_0.db failed: {err}");
+    }
+
+    let anchor = b"com.Tencent.WCDB.Config.Cipher\0";
+    let pe_bytes = build_minimal_pe64_with_rdata(anchor);
+    let mod_base: usize = 0x1_8000_0000;
+    let heap_base: usize = 0x2_0000_0000;
+    let heap = build_synthetic_config_cipher_heap(mod_base, heap_base, salt_contact, salt_msg);
+
+    let source = InMemoryScanSource::new()
+        .with_pe_bytes(pe_bytes)
+        .with_module_base_addr(mod_base)
+        .with_region(mod_base + 0x1000, anchor.to_vec())
+        .with_region(heap_base, heap);
+
+    let rules = ScanRuleSet::default_wechat4();
+    let outcome = scan_with_source(&source, &rules, &db_storage, None, &[])
+        .unwrap_or_else(|e| panic!("Config.Cipher scan must succeed: {e}"));
+
+    assert_eq!(outcome.key_set.master_key, None);
+    assert_eq!(outcome.key_set.db_keys.len(), 2);
+    assert_eq!(
+        outcome.key_set.resolve_for_db("contact/contact.db"),
+        Some(&raw_key_contact)
+    );
+    assert_eq!(
+        outcome.key_set.resolve_for_db("message/message_0.db"),
+        Some(&raw_key_msg)
+    );
+    assert_eq!(
+        outcome
+            .key_set
+            .resolve_for_db("contact/contact.db")
+            .map(KeyHex::mode),
+        Some(KeyMode::RawEncKey)
+    );
+
+    let meta = VaultMetadata::new(
+        "v42_acc",
+        "wxid_v42_test",
+        AccountSourceKind::LocalProcess,
+        db_storage.to_string_lossy().as_ref(),
+    );
+    save_verified_vault(&workspace, &meta, &outcome.key_set, &[])
+        .unwrap_or_else(|e| panic!("save v42 vault must succeed: {e}"));
+    let loaded = load_and_verify_vault(&workspace, "v42_acc", None, &[])
+        .unwrap_or_else(|e| panic!("load v42 vault must succeed: {e}"));
+    assert_eq!(loaded.key_set, outcome.key_set);
+    assert_eq!(
+        loaded
+            .key_set
+            .resolve_for_db("message/message_0.db")
+            .map(KeyHex::mode),
+        Some(KeyMode::RawEncKey)
+    );
 }

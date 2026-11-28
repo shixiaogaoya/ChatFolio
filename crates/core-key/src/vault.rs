@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use memotrace_core_crypto::{KeySet, normalize_rel_path};
+use memotrace_core_crypto::{KeyMode, KeySet, normalize_rel_path};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -100,8 +100,12 @@ struct VaultPayloadSerDe {
     metadata: VaultMetadata,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_key_mode: Option<KeyMode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     db_keys: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     v2_media_key: Option<VaultV2MediaSerDe>,
 }
@@ -209,7 +213,9 @@ pub fn save_verified_vault(
     let payload = VaultPayloadSerDe {
         metadata: metadata.clone(),
         master_key: raw_key_fields.master_key.clone(),
+        master_key_mode: raw_key_fields.master_key_mode,
         db_keys: raw_key_fields.db_keys.clone(),
+        db_key_modes: raw_key_fields.db_key_modes.clone(),
         v2_media_key: raw_key_fields.v2_media_key.as_ref().map(|v2| VaultV2MediaSerDe {
             aes_key_hex: v2.aes_key_hex.clone(),
             xor_key: v2.xor_key,
@@ -370,9 +376,15 @@ fn build_keyset_json_from_vault(parsed: &VaultPayloadSerDe) -> Result<Zeroizing<
     for (rel, hex) in &parsed.db_keys {
         normalized_db_keys.insert(normalize_rel_path(rel), hex.clone());
     }
+    let mut normalized_db_modes = BTreeMap::new();
+    for (rel, mode) in &parsed.db_key_modes {
+        normalized_db_modes.insert(normalize_rel_path(rel), *mode);
+    }
     let raw = RawKeySetFields {
         master_key: parsed.master_key.clone(),
+        master_key_mode: parsed.master_key_mode,
         db_keys: normalized_db_keys,
+        db_key_modes: normalized_db_modes,
         v2_media_key: parsed.v2_media_key.as_ref().map(|v2| VaultV2MediaSerDe {
             aes_key_hex: v2.aes_key_hex.clone(),
             xor_key: v2.xor_key,
@@ -389,8 +401,12 @@ fn build_keyset_json_from_vault(parsed: &VaultPayloadSerDe) -> Result<Zeroizing<
 struct RawKeySetFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_key_mode: Option<KeyMode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     db_keys: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     v2_media_key: Option<VaultV2MediaSerDe>,
 }
