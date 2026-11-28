@@ -258,8 +258,7 @@ mod tests {
             resolve_and_verify_v2_key(Some(&kv_dir), Some(wxid), None, &sample_hex),
             "kvcomm hex-prefix 密钥校验",
         );
-        assert!(verified_hex.sample_verified);
-        assert_eq!(verified_hex.xor_key, xor_key);
+        assert!(verified_hex.is_sample_verified());
         let decoded_hex = must_ok(decrypt_v2_bytes(&sample_hex, &verified_hex), "解密 hex V2");
         assert_eq!(decoded_hex, jpeg);
 
@@ -269,13 +268,15 @@ mod tests {
             resolve_and_verify_v2_key(Some(&kv_dir), Some(wxid), None, &sample_raw),
             "kvcomm raw-md5 密钥校验",
         );
-        assert!(verified_raw.sample_verified);
+        assert!(verified_raw.is_sample_verified());
         let decoded_raw = must_ok(decrypt_v2_bytes(&sample_raw, &verified_raw), "解密 raw V2");
         assert_eq!(decoded_raw, png);
 
         let debug_str = format!("{verified_hex:?}");
         assert!(debug_str.contains("REDACTED"));
         assert!(!debug_str.contains(&hex_md5[..16]));
+        assert!(!debug_str.contains(&format!("0x{xor_key:02x}")));
+        assert!(debug_str.contains(&verified_hex.redacted_tag()));
     }
 
     #[test]
@@ -325,7 +326,7 @@ mod tests {
             resolve_and_verify_v2_key(Some(dir.path()), Some(acct_wxid), None, &real_v2),
             "按真实微信 4.2 布局派生并验证 V2 密钥",
         );
-        assert!(spec.sample_verified);
+        assert!(spec.is_sample_verified());
         let decoded = must_ok(decrypt_v2_bytes(&real_v2, &spec), "解密真实布局 V2");
         assert_eq!(decoded, jpeg);
 
@@ -370,7 +371,7 @@ mod tests {
             resolve_and_verify_v2_key(Some(missing_kv), Some("wxid_offline"), Some(&key_set), &sample),
             "KeySet 离线 V2 密钥兜底",
         );
-        assert!(verified.sample_verified);
+        assert!(verified.is_sample_verified());
         let plain = must_ok(decrypt_v2_bytes(&sample, &verified), "离线 KeySet 解密 V2");
         assert_eq!(plain, jpeg);
 
@@ -379,14 +380,14 @@ mod tests {
         let err = decrypt_v2_bytes(&sample, &unverified);
         assert_eq!(err, Err(MediaError::UnverifiedV2Key));
 
-        // 错误密钥样本校验失败且 sample_verified 保持 false。
+        // 错误密钥样本校验失败且 is_sample_verified 保持 false。
         let mut wrong = V2ImageKeySpec::from_raw([0xAA; 16], 0x11);
         let verify_err = verify_v2_key_with_sample(&mut wrong, &sample);
         assert!(matches!(
             verify_err,
             Err(MediaError::SampleVerificationFailed(_))
         ));
-        assert!(!wrong.sample_verified);
+        assert!(!wrong.is_sample_verified());
 
         // 批量解密同样拒绝未校验密钥。
         let tmp = must_ok(TempDir::new(), "临时目录");
@@ -663,5 +664,36 @@ mod tests {
             decode_silk_bytes_to_wav_bytes(&truncated_silk),
             Err(MediaError::InvalidSilkStream(_))
         ));
+
+        // 5. 文件入口禁止输出覆盖源文件（V1/V2/SILK）
+        let v1_same_err = decrypt_v1_xor_file(&v1_path, &v1_path);
+        assert!(matches!(
+            v1_same_err,
+            Err(MediaError::OutputConflictsWithSource { .. })
+        ));
+        assert_eq!(must_ok(fs::read(&v1_path), "V1 原件未损坏"), v1_bytes);
+
+        let v2_same_err = decrypt_v2_file(&v2_path, &v2_path, &spec);
+        assert!(matches!(
+            v2_same_err,
+            Err(MediaError::OutputConflictsWithSource { .. })
+        ));
+        assert_eq!(must_ok(fs::read(&v2_path), "V2 原件未损坏"), v2_bytes);
+
+        let silk_sample = must_ok(
+            silk::encode_pcm24k_to_silk_bytes(&synthesize_sine_pcm_24k(440.0, 100), true),
+            "合成 SILK",
+        );
+        let silk_same_path = tmp.path().join("voice_same.silk");
+        must_ok(fs::write(&silk_same_path, &silk_sample), "写入 SILK");
+        let silk_same_err = decode_silk_file_to_wav_file(&silk_same_path, &silk_same_path);
+        assert!(matches!(
+            silk_same_err,
+            Err(MediaError::OutputConflictsWithSource { .. })
+        ));
+        assert_eq!(
+            must_ok(fs::read(&silk_same_path), "SILK 原件未损坏"),
+            silk_sample
+        );
     }
 }

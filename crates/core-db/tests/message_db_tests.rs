@@ -400,3 +400,220 @@ fn scan_db_dir_ignores_fts_and_resource_auxiliary_dbs() -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+#[test]
+fn hardlink_rejects_escape_absolute_unc_and_junction_paths() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    let outside_dir = tmp.path().join("outside_secret");
+    fs::create_dir_all(&outside_dir)?;
+    let outside_file = outside_dir.join("leak.txt");
+    fs::write(&outside_file, b"outside")?;
+
+    let junction_path = synth.source_account_dir.join("escape_junction");
+    #[cfg(windows)]
+    let junction_created = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction_path)
+        .arg(&outside_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let junction_created = false;
+
+    let hardlink_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("hardlink.db"))?;
+    let mut malicious_cases: Vec<(&str, Option<&str>, &str)> = vec![
+        ("11111111111111111111111111111101", Some(r"C:\Windows\System32\drivers\etc"), "hosts"),
+        ("11111111111111111111111111111102", Some(r"\\evil.invalid\share"), "leak.dat"),
+        ("11111111111111111111111111111103", None, "C:drive_rel.dat"),
+        ("11111111111111111111111111111104", None, "../../outside_secret/leak.txt"),
+        ("11111111111111111111111111111105", Some("/etc"), "passwd"),
+    ];
+    if junction_created {
+        malicious_cases.push(("11111111111111111111111111111106", Some("escape_junction"), "leak.txt"));
+    }
+
+    for (idx, (md5, dir_entry, file_name)) in malicious_cases.iter().enumerate() {
+        let dir_id = i64::try_from(idx + 100)?;
+        if let Some(dir_val) = dir_entry {
+            hardlink_conn.execute(
+                "INSERT INTO dir2id (id, username) VALUES (?1, ?2);",
+                rusqlite::params![dir_id, *dir_val],
+            )?;
+            hardlink_conn.execute(
+                "INSERT INTO file_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, ?2, 16, NULL, ?3);",
+                rusqlite::params![*md5, *file_name, dir_id],
+            )?;
+        } else {
+            hardlink_conn.execute(
+                "INSERT INTO file_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, ?2, 16, NULL, NULL);",
+                rusqlite::params![*md5, *file_name],
+            )?;
+        }
+    }
+    drop(hardlink_conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    for (md5, dir_entry, file_name) in &malicious_cases {
+        let item = db.resolve_hardlink_by_md5(md5)?;
+        let Some(att) = item else {
+            panic!("expected hardlink row for {dir_entry:?}/{file_name}");
+        };
+        assert_eq!(
+            att.resolved_path, None,
+            "越界/UNC/重解析点路径必须拒绝解析: {dir_entry:?}/{file_name}"
+        );
+        assert!(
+            !att.exists_locally,
+            "越界/UNC/重解析点路径禁止触发存在校验: {dir_entry:?}/{file_name}"
+        );
+    }
+
+    // 正常账号内附件仍解析成功
+    let safe_img = db.resolve_hardlink_by_md5(&synth.existing_image_md5)?;
+    assert!(safe_img.is_some_and(|a| a.exists_locally && a.resolved_path.is_some()));
+    Ok(())
+}
+
+#[test]
+fn cross_shard_pagination_preserves_same_timestamp_and_local_id_in_both_directions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    let pre_db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let existing = pre_db.read_session_messages(&synth.group_session_id, None, 20)?;
+    let group_table = existing
+        .messages
+        .first()
+        .and_then(|m| m.shard.split("::").nth(1))
+        .ok_or("missing group table name")?
+        .to_owned();
+    drop(pre_db);
+
+    let dup_ts = 1_764_399_999_i64;
+    let dup_local_id = 888_i64;
+    for (shard_name, text) in [
+        ("message_0.db", "同键跨片消息-shard0"),
+        ("message_1.db", "同键跨片消息-shard1"),
+    ] {
+        let conn = rusqlite::Connection::open(synth.decrypted_db_dir.join(shard_name))?;
+        conn.execute(
+            &format!(
+                "INSERT INTO \"{group_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (?1, ?2, 1, 1, ?3, 0, ?4, NULL);"
+            ),
+            rusqlite::params![dup_local_id, dup_local_id + 100_000, dup_ts, text],
+        )?;
+    }
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+
+    let mut asc_msgs = Vec::new();
+    let mut asc_cursor = None;
+    loop {
+        let page = db.read_session_messages(&synth.group_session_id, asc_cursor, 1)?;
+        asc_msgs.extend(page.messages);
+        if !page.has_more {
+            break;
+        }
+        asc_cursor = page.next_cursor;
+    }
+    assert_eq!(asc_msgs.len(), 11);
+    assert!(asc_msgs.iter().any(|m| m.record.text == "同键跨片消息-shard0"));
+    assert!(asc_msgs.iter().any(|m| m.record.text == "同键跨片消息-shard1"));
+
+    let mut desc_msgs = Vec::new();
+    let mut desc_cursor = None;
+    loop {
+        let page = db.read_session_messages_desc(&synth.group_session_id, desc_cursor, 1)?;
+        desc_msgs.extend(page.messages);
+        if !page.has_more {
+            break;
+        }
+        desc_cursor = page.next_cursor;
+    }
+    assert_eq!(desc_msgs.len(), 11);
+    assert!(desc_msgs.iter().any(|m| m.record.text == "同键跨片消息-shard0"));
+    assert!(desc_msgs.iter().any(|m| m.record.text == "同键跨片消息-shard1"));
+
+    let asc_keys: Vec<_> = asc_msgs
+        .iter()
+        .map(|m| (m.shard.clone(), m.record.local_id))
+        .collect();
+    let mut desc_keys_rev: Vec<_> = desc_msgs
+        .iter()
+        .map(|m| (m.shard.clone(), m.record.local_id))
+        .collect();
+    desc_keys_rev.reverse();
+    assert_eq!(asc_keys, desc_keys_rev);
+    Ok(())
+}
+
+#[test]
+fn incremental_cursor_picks_up_new_rows_written_to_earlier_shard_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+
+    let mut cursor: Option<MessageCursor> = None;
+    let mut total = 0_usize;
+    let mut direct_table = None;
+    loop {
+        let batch = db.read_messages_after_cursor(cursor.as_ref(), 4)?;
+        for msg in &batch.messages {
+            if msg.record.session_id == synth.direct_session_id && direct_table.is_none() {
+                direct_table = msg.shard.split("::").nth(1).map(str::to_owned);
+            }
+        }
+        total += batch.messages.len();
+        cursor = batch.next_cursor;
+        if !batch.has_more {
+            break;
+        }
+    }
+    assert_eq!(total, 19);
+    let real_table = direct_table.ok_or("missing direct message table name")?;
+
+    // 向字典序更靠前（message_0.db）的单聊消息表追加一条新消息，验证不会被游标跳过
+    let conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("message_0.db"))?;
+    conn.execute(
+        &format!(
+            "INSERT INTO \"{real_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (999, 999999, 1, 1, 1764400000, 0, '新增前表消息', NULL);"
+        ),
+        [],
+    )?;
+    drop(conn);
+
+    let delta = db.read_messages_after_cursor(cursor.as_ref(), 10)?;
+    assert!(!delta.has_more);
+    assert_eq!(delta.messages.len(), 1);
+    assert_eq!(delta.messages[0].record.local_id, 999);
+    assert_eq!(delta.messages[0].record.text, "新增前表消息");
+
+    let empty_next = db.read_messages_after_cursor(delta.next_cursor.as_ref(), 10)?;
+    assert_eq!(
+        empty_next.messages,
+        [] as [memotrace_core_db::RichMessageRecord; 0]
+    );
+    Ok(())
+}

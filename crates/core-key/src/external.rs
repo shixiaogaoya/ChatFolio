@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::KeyError;
 use crate::model::{KeyProvider, KeyRequest, ProviderManifest};
 use crate::verify::verify_keyset_against_db_storage;
+use crate::win32_ffi::ProcessTreeJob;
+
+const MAX_EXTERNAL_STDOUT_BYTES: usize = 1024 * 1024;
 
 /// 外部扩展清单发现来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,34 +277,32 @@ impl KeyProvider for ExternalKeyProvider {
             });
         }
 
+        let request_json = Zeroizing::new(serde_json::to_string(request).map_err(|err| KeyError::Json {
+            context: "序列化 KeyRequest 失败".to_owned(),
+            detail: err.to_string(),
+        })?);
+
+        let timeout = self.effective_timeout();
+        let deadline = Instant::now() + timeout;
+
         let mut cmd = self.build_command()?;
         let mut child = cmd.spawn().map_err(|err| KeyError::ProviderSpawnFailed {
             provider_id: provider_id.to_owned(),
             detail: err.to_string(),
         })?;
+        let job = ProcessTreeJob::try_attach(&child);
 
-        let request_json = serde_json::to_string(request).map_err(|err| KeyError::Json {
-            context: "序列化 KeyRequest 失败".to_owned(),
-            detail: err.to_string(),
-        })?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(request_json.as_bytes())
-                .and_then(|()| stdin.write_all(b"\n"))
-                .and_then(|()| stdin.flush())
-                .map_err(|err| KeyError::ProviderSpawnFailed {
-                    provider_id: provider_id.to_owned(),
-                    detail: format!("写入标准输入失败: {err}"),
-                })?;
-        }
-
-        let timeout = self.effective_timeout();
-        let (stdout_raw, stderr_summary) = run_child_with_timeout(provider_id, &mut child, timeout)?;
+        let stdout_raw = run_child_with_deadline(
+            provider_id,
+            &mut child,
+            job.as_ref(),
+            request_json,
+            timeout,
+            deadline,
+        )?;
         let key_set = parse_external_stdout_keyset(provider_id, &stdout_raw)?;
 
         let db_storage_dir = request.effective_db_storage_dir();
-        let _ = stderr_summary;
         verify_keyset_against_db_storage(
             &key_set,
             db_storage_dir,
@@ -311,39 +313,86 @@ impl KeyProvider for ExternalKeyProvider {
     }
 }
 
-fn run_child_with_timeout(
-    provider_id: &str,
-    child: &mut Child,
-    timeout: Duration,
-) -> Result<(Zeroizing<String>, String), KeyError> {
+fn terminate_process_tree(child: &mut Child, job: Option<&ProcessTreeJob>) {
+    if let Some(j) = job {
+        j.terminate();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct ChildIoReceivers {
+    stdin_rx: mpsc::Receiver<Result<(), String>>,
+    stdout_rx: mpsc::Receiver<Result<Zeroizing<Vec<u8>>, String>>,
+}
+
+fn spawn_child_io_workers(child: &mut Child, request_json: Zeroizing<String>) -> ChildIoReceivers {
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = thread::spawn(move || -> Zeroizing<Vec<u8>> {
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    thread::spawn(move || {
+        let res = match stdin_pipe {
+            Some(mut pipe) => pipe
+                .write_all(request_json.as_bytes())
+                .and_then(|()| pipe.write_all(b"\n"))
+                .and_then(|()| pipe.flush())
+                .map_err(|err| err.to_string()),
+            None => Ok(()),
+        };
+        let _ = stdin_tx.send(res);
+    });
+
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Result<Zeroizing<Vec<u8>>, String>>(1);
+    thread::spawn(move || {
         let mut buf = Zeroizing::new(Vec::new());
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+        let res = match stdout_pipe {
+            Some(pipe) => {
+                let cap = u64::try_from(MAX_EXTERNAL_STDOUT_BYTES + 1)
+                    .unwrap_or(1024 * 1024 + 1);
+                match pipe.take(cap).read_to_end(&mut buf) {
+                    Ok(_) => Ok(buf),
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+            None => Ok(buf),
+        };
+        let _ = stdout_tx.send(res);
     });
 
-    let stderr_handle = thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
+    // 排空 stderr 管道防止子进程因缓冲区写满阻塞，同时严禁保留或转发任何原始字节内容。
+    thread::spawn(move || {
         if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+            let mut scratch = [0_u8; 1024];
+            while let Ok(n) = pipe.read(&mut scratch) {
+                if n == 0 {
+                    break;
+                }
+            }
+            scratch.zeroize();
         }
-        buf
     });
 
-    let deadline = Instant::now() + timeout;
+    ChildIoReceivers {
+        stdin_rx,
+        stdout_rx,
+    }
+}
+
+fn wait_child_exit_before_deadline(
+    provider_id: &str,
+    child: &mut Child,
+    job: Option<&ProcessTreeJob>,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<(), KeyError> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                    terminate_process_tree(child, job);
                     return Err(KeyError::ProviderTimeout {
                         provider_id: provider_id.to_owned(),
                         timeout_ms,
@@ -352,9 +401,7 @@ fn run_child_with_timeout(
                 thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                terminate_process_tree(child, job);
                 return Err(KeyError::ProviderSpawnFailed {
                     provider_id: provider_id.to_owned(),
                     detail: format!("等待子进程状态失败: {err}"),
@@ -363,17 +410,69 @@ fn run_child_with_timeout(
         }
     };
 
-    let stdout_bytes = stdout_handle
-        .join()
-        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
-    let stderr_summary = summarize_stderr(&stderr_bytes);
-
     if !status.success() {
+        terminate_process_tree(child, job);
         return Err(KeyError::ProviderNonZeroExit {
             provider_id: provider_id.to_owned(),
             exit_code: status.code(),
-            stderr_summary,
+        });
+    }
+    Ok(())
+}
+
+fn run_child_with_deadline(
+    provider_id: &str,
+    child: &mut Child,
+    job: Option<&ProcessTreeJob>,
+    request_json: Zeroizing<String>,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Zeroizing<String>, KeyError> {
+    let io = spawn_child_io_workers(child, request_json);
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    wait_child_exit_before_deadline(provider_id, child, job, timeout_ms, deadline)?;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match io.stdout_rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            terminate_process_tree(child, job);
+            return Err(KeyError::ProviderSpawnFailed {
+                provider_id: provider_id.to_owned(),
+                detail: format!("读取外部 KeyProvider 标准输出失败: {err}"),
+            });
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            terminate_process_tree(child, job);
+            return Err(KeyError::ProviderTimeout {
+                provider_id: provider_id.to_owned(),
+                timeout_ms,
+            });
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            terminate_process_tree(child, job);
+            return Err(KeyError::ProviderRejected {
+                provider_id: provider_id.to_owned(),
+                error_code: Some("STDOUT_CHANNEL_CLOSED".to_owned()),
+                message: "外部 KeyProvider 标准输出读取通道异常关闭".to_owned(),
+            });
+        }
+    };
+
+    if stdout_bytes.len() > MAX_EXTERNAL_STDOUT_BYTES {
+        return Err(KeyError::ProviderRejected {
+            provider_id: provider_id.to_owned(),
+            error_code: Some("STDOUT_TOO_LARGE".to_owned()),
+            message: format!("外部 KeyProvider 标准输出超过 {MAX_EXTERNAL_STDOUT_BYTES} 字节限制"),
+        });
+    }
+
+    if stdout_bytes.is_empty()
+        && let Ok(Err(stdin_err)) = io.stdin_rx.try_recv()
+    {
+        return Err(KeyError::ProviderSpawnFailed {
+            provider_id: provider_id.to_owned(),
+            detail: format!("写入标准输入失败: {stdin_err}"),
         });
     }
 
@@ -385,20 +484,7 @@ fn run_child_with_timeout(
         }
     })?);
 
-    Ok((stdout_str, stderr_summary))
-}
-
-fn summarize_stderr(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return "<empty>".to_owned();
-    }
-    let mut out: String = trimmed.chars().take(160).collect();
-    if trimmed.chars().count() > 160 {
-        out.push_str("...");
-    }
-    out
+    Ok(stdout_str)
 }
 
 #[derive(Deserialize)]
@@ -437,6 +523,10 @@ impl Drop for ExternalResponseRaw {
         if let Some(ref mut ks) = self.key_set {
             ks.zeroize();
         }
+        if let Some(ref mut ec) = self.error_code {
+            ec.zeroize();
+        }
+        self.message.zeroize();
     }
 }
 
@@ -507,12 +597,8 @@ fn parse_external_stdout_keyset(
     if !raw.ok {
         return Err(KeyError::ProviderRejected {
             provider_id: provider_id.to_owned(),
-            error_code: raw.error_code.clone(),
-            message: if raw.message.trim().is_empty() {
-                "外部 KeyProvider 返回 ok=false".to_owned()
-            } else {
-                raw.message.clone()
-            },
+            error_code: Some("PROVIDER_REPORTED_FAILURE".to_owned()),
+            message: "外部 KeyProvider 返回失败响应（详细输出已脱敏省略）".to_owned(),
         });
     }
 

@@ -15,7 +15,9 @@ use memotrace_core_crypto::{KeySet, OfflineV2MediaKey};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::cache::write_bytes_atomic;
+use crate::cache::{
+    create_exclusive_temp_file, ensure_output_differs_from_input, write_bytes_atomic,
+};
 use crate::error::MediaError;
 use crate::{DecodeOutcome, MediaKind, V2_HEADER_PREFIX, WXAM_HEADER_PREFIX};
 
@@ -64,41 +66,51 @@ pub struct V2ContainerHeader {
 }
 
 /// 由本地 `kvcomm` `code` + `wxid` 派生或 `KeySet` 兜底导入的 `V2` 图片密钥描述（不持久化明文）。
+///
+/// 所有密钥材料与校验绑定摘要均为私有字段，仅当通过样本魔数头校验后才会将校验摘要与当前密钥材料绑定，
+/// 防止绕过样本校验或校验后替换密钥材料。
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct V2ImageKeySpec {
-    pub xor_key: u8,
-    pub aes_128_ecb_len: usize,
-    pub sample_verified: bool,
+    xor_key: u8,
+    aes_128_ecb_len: usize,
     aes_key: [u8; 16],
     fingerprint_prefix: [u8; 4],
+    verified_key_digest: Option<[u8; 32]>,
+}
+
+fn key_material_digest(aes_key: &[u8; 16], xor_key: u8) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(aes_key);
+    hasher.update([xor_key]);
+    let digest = hasher.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 impl V2ImageKeySpec {
-    /// 仅占位构造经样本校验的状态标记。
+    /// 仅占位构造经样本校验前的未验证状态标记。
     #[must_use]
     pub const fn new_unverified(xor_key: u8) -> Self {
         Self {
             xor_key,
             aes_128_ecb_len: 16,
-            sample_verified: false,
             aes_key: [0_u8; 16],
             fingerprint_prefix: [0_u8; 4],
+            verified_key_digest: None,
         }
     }
 
     /// 使用原始 16 字节 `AES-128` 密钥与 1 字节 `XOR` 密钥构造（初始未校验）。
     #[must_use]
     pub fn from_raw(aes_key: [u8; 16], xor_key: u8) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(aes_key);
-        hasher.update([xor_key]);
-        let digest = hasher.finalize();
+        let digest = key_material_digest(&aes_key, xor_key);
         Self {
             xor_key,
             aes_128_ecb_len: 16,
-            sample_verified: false,
             aes_key,
             fingerprint_prefix: [digest[0], digest[1], digest[2], digest[3]],
+            verified_key_digest: None,
         }
     }
 
@@ -151,22 +163,29 @@ impl V2ImageKeySpec {
         )
     }
 
-    /// 借用底层 16 字节 `AES` 密钥引用。
+    /// 返回当前密钥材料是否已通过真实样本魔数头校验（校验状态绑定到具体密钥材料）。
     #[must_use]
-    pub const fn aes_key(&self) -> &[u8; 16] {
-        &self.aes_key
+    pub fn is_sample_verified(&self) -> bool {
+        self.aes_128_ecb_len == 16
+            && self.verified_key_digest == Some(key_material_digest(&self.aes_key, self.xor_key))
+    }
+
+    /// 返回预期 `AES-128-ECB` 密钥字节长度。
+    #[must_use]
+    pub const fn aes_128_ecb_len(&self) -> usize {
+        self.aes_128_ecb_len
     }
 }
 
 impl fmt::Debug for V2ImageKeySpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("V2ImageKeySpec")
-            .field("xor_key", &format_args!("0x{:02x}", self.xor_key))
-            .field("aes_128_ecb_len", &self.aes_128_ecb_len)
-            .field("sample_verified", &self.sample_verified)
+            .field("xor_key", &"[REDACTED]")
             .field("aes_key", &"[REDACTED]")
+            .field("aes_128_ecb_len", &self.aes_128_ecb_len)
+            .field("sample_verified", &self.is_sample_verified())
             .field("fingerprint_prefix", &self.redacted_tag())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -339,18 +358,14 @@ pub fn decrypt_v1_xor_stream<R: Read, W: Write>(
 
 /// 只读读取本地 `V1` XOR `.dat` 文件并流式解密原子落盘至 `output`。
 pub fn decrypt_v1_xor_file(input: &Path, output: &Path) -> Result<DecodeOutcome, MediaError> {
+    ensure_output_differs_from_input(input, output)?;
     let file =
         File::open(input).map_err(|err| MediaError::io(format!("打开 V1 文件 {}", input.display()), &err))?;
     let reader = BufReader::new(file);
 
-    let parent = output.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|err| MediaError::io(format!("创建输出目录 {}", parent.display()), &err))?;
-    let tmp_path = crate::cache::unique_tmp_path(output);
+    let (tmp_path, tmp_file) = create_exclusive_temp_file(output, "v1")?;
 
     let probe = {
-        let tmp_file = File::create(&tmp_path)
-            .map_err(|err| MediaError::io(format!("创建临时输出文件 {}", tmp_path.display()), &err))?;
         let writer = BufWriter::new(tmp_file);
         match decrypt_v1_xor_stream(reader, writer) {
             Ok(probe) => probe,
@@ -518,12 +533,12 @@ fn decrypt_v2_raw_with_spec(
 }
 
 /// 样本先验校验闸门：使用账号真实 `V2` `.dat` 样本验证密钥，仅命中 `JPEG`/`PNG`/`GIF`/`WxAM`
-/// 魔数头时将 `spec.sample_verified` 置为 `true`。
+/// 魔数头时才将校验状态绑定到当前密钥材料摘要。
 pub fn verify_v2_key_with_sample(
     spec: &mut V2ImageKeySpec,
     sample_v2_dat: &[u8],
 ) -> Result<DetectedImageFormat, MediaError> {
-    spec.sample_verified = false;
+    spec.verified_key_digest = None;
     if spec.aes_128_ecb_len != 16 {
         return Err(MediaError::SampleVerificationFailed(format!(
             "非法 AES 密钥长度：期望 16，实际 {}",
@@ -540,20 +555,14 @@ pub fn verify_v2_key_with_sample(
         ));
     };
 
-    spec.sample_verified = true;
+    spec.verified_key_digest = Some(key_material_digest(&spec.aes_key, spec.xor_key));
     Ok(format)
 }
 
 /// 使用已通过样本校验的 `V2ImageKeySpec` 解密单个动态 `V2` 容器字节切片。
 pub fn decrypt_v2_bytes(data: &[u8], key: &V2ImageKeySpec) -> Result<Vec<u8>, MediaError> {
-    if !key.sample_verified {
+    if !key.is_sample_verified() {
         return Err(MediaError::UnverifiedV2Key);
-    }
-    if key.aes_128_ecb_len != 16 {
-        return Err(MediaError::InvalidV2Container(format!(
-            "非法的 V2 AES 密钥长度标记：{}",
-            key.aes_128_ecb_len
-        )));
     }
     decrypt_v2_raw_with_spec(data, &key.aes_key, key.xor_key)
 }
@@ -564,9 +573,10 @@ pub fn decrypt_v2_file(
     output: &Path,
     key: &V2ImageKeySpec,
 ) -> Result<DecodeOutcome, MediaError> {
-    if !key.sample_verified {
+    if !key.is_sample_verified() {
         return Err(MediaError::UnverifiedV2Key);
     }
+    ensure_output_differs_from_input(input, output)?;
     let encrypted = fs::read(input)
         .map_err(|err| MediaError::io(format!("读取 V2 文件 {}", input.display()), &err))?;
     let decrypted = decrypt_v2_bytes(&encrypted, key)?;
@@ -590,7 +600,7 @@ pub fn batch_decrypt_v2_files(
     output_dir: &Path,
     key: &V2ImageKeySpec,
 ) -> Result<Vec<DecodeOutcome>, MediaError> {
-    if !key.sample_verified {
+    if !key.is_sample_verified() {
         return Err(MediaError::UnverifiedV2Key);
     }
     fs::create_dir_all(output_dir)
@@ -609,6 +619,7 @@ pub fn batch_decrypt_v2_files(
             .filter(|s| !s.is_empty())
             .unwrap_or("image");
         let target = output_dir.join(format!("{stem}.{ext}"));
+        ensure_output_differs_from_input(input, &target)?;
         write_bytes_atomic(&target, &decrypted)?;
         let kind = if decrypted.starts_with(WXAM_HEADER_PREFIX) {
             MediaKind::WxamHevcImage

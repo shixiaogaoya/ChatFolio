@@ -549,6 +549,129 @@ fn parallel_account_decrypt_incremental_skip_and_per_db_keys() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn concurrent_decrypt_same_target_uses_exclusive_temp_files_without_corruption() -> TestResult {
+    let tmp = TempDir::new()?;
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    let salt = [0x61_u8; 16];
+
+    let src_db = tmp.path().join("shared.db");
+    write_synthetic_encrypted_db(
+        tmp.path(),
+        &src_db,
+        &key,
+        salt,
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'concurrent_ok');",
+        ],
+    )?;
+
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir)?;
+    let dst_db = out_dir.join("shared.db");
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            handles.push(scope.spawn(|| decrypt_database(&src_db, &dst_db, &key)));
+        }
+        for handle in handles {
+            let Ok(res) = handle.join() else {
+                panic!("concurrent decrypt worker panicked");
+            };
+            if let Err(err) = res {
+                panic!("concurrent decrypt failed: {err}");
+            }
+        }
+    });
+
+    verify_decrypted_sqlite_smoke(&dst_db, "shared.db")?;
+    assert_eq!(query_first_label(&dst_db)?, "concurrent_ok");
+
+    let leftover_tmp: Vec<_> = fs::read_dir(&out_dir)?
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+        .collect();
+    assert!(leftover_tmp.is_empty(), "不应遗留临时文件: {leftover_tmp:?}");
+    Ok(())
+}
+
+#[test]
+fn wal_multi_commit_overwrite_same_page_uses_single_pass_validated_bytes() -> TestResult {
+    let tmp = TempDir::new()?;
+    let key = KeyHex::from_hex(MASTER_HEX)?;
+    let salt = [0x68_u8; 16];
+
+    let src_db = tmp.path().join("multi_tx.db");
+    write_synthetic_encrypted_db(
+        tmp.path(),
+        &src_db,
+        &key,
+        salt,
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'tx0');",
+        ],
+    )?;
+
+    let tx1_plain = build_plaintext_sqlite_with_reserve(
+        tmp.path(),
+        "tx1.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'tx1');",
+        ],
+    )?;
+    let tx2_plain = build_plaintext_sqlite_with_reserve(
+        tmp.path(),
+        "tx2.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'tx2_final');",
+        ],
+    )?;
+
+    let pages1 = u32::try_from(tx1_plain.len() / SQLCIPHER4_PAGE_SIZE)?;
+    let pages2 = u32::try_from(tx2_plain.len() / SQLCIPHER4_PAGE_SIZE)?;
+    let mut frames = Vec::new();
+    for p in 1..=pages1 {
+        let start = usize::try_from(p - 1)? * SQLCIPHER4_PAGE_SIZE;
+        frames.push(SyntheticWalFrame {
+            pgno: p,
+            db_size: if p == pages1 { pages1 } else { 0 },
+            plain_page: tx1_plain[start..start + SQLCIPHER4_PAGE_SIZE].to_vec(),
+        });
+    }
+    for p in 1..=pages2 {
+        let start = usize::try_from(p - 1)? * SQLCIPHER4_PAGE_SIZE;
+        frames.push(SyntheticWalFrame {
+            pgno: p,
+            db_size: if p == pages2 { pages2 } else { 0 },
+            plain_page: tx2_plain[start..start + SQLCIPHER4_PAGE_SIZE].to_vec(),
+        });
+    }
+    // 尾部追加一条未提交帧，不应被应用
+    frames.push(SyntheticWalFrame {
+        pgno: 2,
+        db_size: 0,
+        plain_page: vec![0xCD_u8; SQLCIPHER4_PAGE_SIZE],
+    });
+
+    let wal_bytes = build_encrypted_wal(&key, &salt, (3, 4), 1, false, &frames)?;
+    fs::write(wal_path_for(&src_db), wal_bytes)?;
+
+    let dst_db = tmp.path().join("multi_tx_out.db");
+    let stats = decrypt_database(&src_db, &dst_db, &key)?;
+    assert_eq!(stats.wal_frames_applied, usize::try_from(pages1 + pages2)?);
+    assert_eq!(query_first_label(&dst_db)?, "tx2_final");
+    Ok(())
+}
+
 fn query_first_label(db_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let label: String = conn.query_row("SELECT label FROM items WHERE id = 1;", [], |r| r.get(0))?;

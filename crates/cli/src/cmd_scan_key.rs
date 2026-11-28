@@ -1,6 +1,5 @@
 //! `scan-key` 子命令：本机只读内存扫描、手动导入、外部 `KeyProvider` 与 `DPAPI` 保险库。
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,12 +8,19 @@ use memotrace_core_db::{DiscoverConfig, discover_accounts};
 use memotrace_core_key::{
     AccountSourceKind, ExternalKeyProvider, KeyError, KeyProvider, KeyRequest, ManualKeyProvider,
     ReadOnlyMemoryScanner, VaultMetadata, VerifiedKeySetReport, discover_providers,
-    load_and_verify_vault, save_verified_vault, validate_account_id,
-    verify_keyset_against_db_storage,
+    load_and_verify_vault, read_secret_all_from_stdin, read_secret_line_from_stdin,
+    save_verified_vault, validate_account_id, verify_keyset_against_db_storage,
 };
-use zeroize::Zeroizing;
 
 use crate::parse_flag_value;
+
+#[derive(Clone, PartialEq, Eq)]
+enum ScanChannel {
+    ManualKeyStdin,
+    KeysetStdin,
+    ExternalProvider(String),
+    LoadVault,
+}
 
 #[derive(Default)]
 struct ScanKeyArgs {
@@ -24,13 +30,10 @@ struct ScanKeyArgs {
     wxid: Option<String>,
     xwechat_dir: Option<PathBuf>,
     sample_db: Option<String>,
-    manual_key_hex: Option<Zeroizing<String>>,
-    keyset_path: Option<PathBuf>,
-    provider_id: Option<String>,
+    channel: Option<ScanChannel>,
     install_dir: Option<PathBuf>,
     confirm_provider: bool,
     save_vault: bool,
-    load_vault: bool,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -88,16 +91,22 @@ fn parse_args(args: &[String]) -> Result<ScanKeyArgs, String> {
                 out.sample_db = Some(val);
             }
             "--manual-key-hex" => {
-                let val = parse_flag_value(args, &mut idx, "--manual-key-hex")?;
-                out.manual_key_hex = Some(Zeroizing::new(val));
+                return Err(
+                    "出于安全考虑已禁用 --manual-key-hex（明文参数会暴露在进程列表与命令历史中），请改用 --manual-key-stdin（无回显交互或标准输入）"
+                        .to_owned(),
+                );
             }
             "--keyset" => {
-                let val = parse_flag_value(args, &mut idx, "--keyset")?;
-                out.keyset_path = Some(PathBuf::from(val));
+                return Err(
+                    "出于安全考虑已禁用磁盘明文 --keyset，请改用 --keyset-stdin 或 --save-vault / --load-vault"
+                        .to_owned(),
+                );
             }
+            "--manual-key-stdin" => set_scan_channel(&mut out.channel, ScanChannel::ManualKeyStdin)?,
+            "--keyset-stdin" => set_scan_channel(&mut out.channel, ScanChannel::KeysetStdin)?,
             "--provider" => {
                 let val = parse_flag_value(args, &mut idx, "--provider")?;
-                out.provider_id = Some(val);
+                set_scan_channel(&mut out.channel, ScanChannel::ExternalProvider(val))?;
             }
             "--install-dir" => {
                 let val = parse_flag_value(args, &mut idx, "--install-dir")?;
@@ -105,27 +114,30 @@ fn parse_args(args: &[String]) -> Result<ScanKeyArgs, String> {
             }
             "--confirm-provider" => out.confirm_provider = true,
             "--save-vault" => out.save_vault = true,
-            "--load-vault" => out.load_vault = true,
+            "--load-vault" => set_scan_channel(&mut out.channel, ScanChannel::LoadVault)?,
             other => return Err(format!("未知参数 `{other}`")),
         }
         idx += 1;
     }
 
-    let channel_count = usize::from(out.manual_key_hex.is_some())
-        + usize::from(out.keyset_path.is_some())
-        + usize::from(out.provider_id.is_some())
-        + usize::from(out.load_vault);
-    if channel_count > 1 {
-        return Err(
-            "--manual-key-hex / --keyset / --provider / --load-vault 仅可任选其一".to_owned(),
-        );
-    }
-
-    if (out.save_vault || out.load_vault) && (out.workspace.is_none() || out.account.is_none()) {
+    if (out.save_vault || out.channel == Some(ScanChannel::LoadVault))
+        && (out.workspace.is_none() || out.account.is_none())
+    {
         return Err("--save-vault 与 --load-vault 必须同时指定 --workspace 与 --account".to_owned());
     }
 
     Ok(out)
+}
+
+fn set_scan_channel(slot: &mut Option<ScanChannel>, ch: ScanChannel) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(
+            "--manual-key-stdin / --keyset-stdin / --provider / --load-vault 仅可任选其一"
+                .to_owned(),
+        );
+    }
+    *slot = Some(ch);
+    Ok(())
 }
 
 fn execute(args: &ScanKeyArgs) -> Result<(), KeyError> {
@@ -133,7 +145,7 @@ fn execute(args: &ScanKeyArgs) -> Result<(), KeyError> {
         validate_account_id(account)?;
     }
 
-    if args.load_vault {
+    if args.channel == Some(ScanChannel::LoadVault) {
         return execute_load_vault(args);
     }
 
@@ -224,58 +236,60 @@ fn acquire_key_set(
     args: &ScanKeyArgs,
     request: &KeyRequest,
 ) -> Result<(String, AccountSourceKind, KeySet), KeyError> {
-    if let Some(hex) = args.manual_key_hex.as_ref() {
-        let provider = ManualKeyProvider::from_master_hex(hex)?;
-        let key_set = provider.acquire_verified_keyset(request)?;
-        return Ok((
-            provider.provider_id().to_owned(),
-            AccountSourceKind::ManualImport,
-            key_set,
-        ));
+    match args.channel.as_ref() {
+        Some(ScanChannel::ManualKeyStdin) => {
+            let hex = read_secret_line_from_stdin("请输入 64 位十六进制主密钥（输入无回显）: ")?;
+            let provider = ManualKeyProvider::from_master_hex(&hex)?;
+            let key_set = provider.acquire_verified_keyset(request)?;
+            Ok((
+                provider.provider_id().to_owned(),
+                AccountSourceKind::ManualImport,
+                key_set,
+            ))
+        }
+        Some(ScanChannel::KeysetStdin) => {
+            let raw =
+                read_secret_all_from_stdin("请粘贴 KeySet JSON 并以 EOF 结束（输入无回显）: ")?;
+            let provider = ManualKeyProvider::from_json_str(&raw)?;
+            let key_set = provider.acquire_verified_keyset(request)?;
+            Ok((
+                "manual-keyset-stdin".to_owned(),
+                AccountSourceKind::ManualImport,
+                key_set,
+            ))
+        }
+        Some(ScanChannel::ExternalProvider(provider_id)) => {
+            let install_dir = args.install_dir.clone().or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            });
+            let providers = discover_providers(args.workspace.as_deref(), install_dir.as_deref())?;
+            let discovered = providers
+                .into_iter()
+                .find(|p| p.manifest.id == *provider_id)
+                .ok_or_else(|| KeyError::ProviderNotFound {
+                    provider_id: provider_id.clone(),
+                })?;
+            let ext =
+                ExternalKeyProvider::new(discovered).with_user_confirmation(args.confirm_provider);
+            let key_set = ext.acquire_verified_keyset(request)?;
+            Ok((
+                format!("external:{}", ext.provider_id()),
+                AccountSourceKind::ExternalProvider,
+                key_set,
+            ))
+        }
+        Some(ScanChannel::LoadVault) | None => {
+            let scanner = ReadOnlyMemoryScanner::new();
+            let key_set = scanner.acquire_verified_keyset(request)?;
+            Ok((
+                scanner.provider_id().to_owned(),
+                AccountSourceKind::LocalProcess,
+                key_set,
+            ))
+        }
     }
-
-    if let Some(path) = args.keyset_path.as_ref() {
-        let raw = Zeroizing::new(
-            fs::read_to_string(path)
-                .map_err(|err| KeyError::io(format!("读取 KeySet 文件 {}", path.display()), &err))?,
-        );
-        let provider = ManualKeyProvider::from_json_str(&raw)?;
-        let key_set = provider.acquire_verified_keyset(request)?;
-        return Ok((
-            "manual-keyset-json".to_owned(),
-            AccountSourceKind::ManualImport,
-            key_set,
-        ));
-    }
-
-    if let Some(provider_id) = args.provider_id.as_deref() {
-        let install_dir = args
-            .install_dir
-            .clone()
-            .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)));
-        let providers = discover_providers(args.workspace.as_deref(), install_dir.as_deref())?;
-        let discovered = providers
-            .into_iter()
-            .find(|p| p.manifest.id == provider_id)
-            .ok_or_else(|| KeyError::ProviderNotFound {
-                provider_id: provider_id.to_owned(),
-            })?;
-        let ext = ExternalKeyProvider::new(discovered).with_user_confirmation(args.confirm_provider);
-        let key_set = ext.acquire_verified_keyset(request)?;
-        return Ok((
-            format!("external:{}", ext.provider_id()),
-            AccountSourceKind::ExternalProvider,
-            key_set,
-        ));
-    }
-
-    let scanner = ReadOnlyMemoryScanner::new();
-    let key_set = scanner.acquire_verified_keyset(request)?;
-    Ok((
-        scanner.provider_id().to_owned(),
-        AccountSourceKind::LocalProcess,
-        key_set,
-    ))
 }
 
 fn resolve_target_db_storage(
@@ -358,8 +372,8 @@ fn print_keyset_summary(key_set: &KeySet, report: &VerifiedKeySetReport) {
 pub fn print_help() {
     println!("用法: memotrace-cli scan-key [选项]");
     println!("  --db-storage <dir>       目标账号 db_storage 目录（省略时尝试只读自动探测）");
-    println!("  --manual-key-hex <64hex> 手动导入 64 位十六进制主密钥并强制逐库验真");
-    println!("  --keyset <json>          手动导入 KeySet JSON 文件并强制逐库验真");
+    println!("  --manual-key-stdin       通过无回显终端/标准输入导入 64 位十六进制主密钥并强制逐库验真");
+    println!("  --keyset-stdin           通过无回显终端/标准输入导入 KeySet JSON 并强制逐库验真");
     println!("  --provider <id>          使用工作区/安装目录 providers/<id>/provider.json 扩展");
     println!("  --confirm-provider       用户显式确认拉起外部 KeyProvider 子进程");
     println!("  --workspace <dir>        工作目录根路径（用于保存/加载 vault.dpapi 或发现 providers）");

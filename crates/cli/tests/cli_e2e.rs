@@ -2,8 +2,9 @@
 
 use std::fmt::Display;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use aes::Aes128;
 use aes::cipher::block_padding::Pkcs7;
@@ -38,6 +39,23 @@ fn must_ok<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
 fn run_cli(args: &[&str]) -> Output {
     let bin = env!("CARGO_BIN_EXE_memotrace-cli");
     must_ok(Command::new(bin).args(args).output(), "执行 memotrace-cli")
+}
+
+fn run_cli_with_stdin(args: &[&str], stdin_data: &str) -> Output {
+    let bin = env!("CARGO_BIN_EXE_memotrace-cli");
+    let mut child = must_ok(
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+        "启动 memotrace-cli",
+    );
+    if let Some(mut stdin) = child.stdin.take() {
+        must_ok(stdin.write_all(stdin_data.as_bytes()), "写入 stdin");
+    }
+    must_ok(child.wait_with_output(), "等待 memotrace-cli 输出")
 }
 
 fn combined_output(out: &Output) -> String {
@@ -168,7 +186,7 @@ fn cli_doctor_and_help_report_all_crates_and_redlines() {
 
 fn setup_synthetic_encrypted_db_storage(
     root: &Path,
-) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, KeyHex, KeyHex) {
+) -> (std::path::PathBuf, std::path::PathBuf, String, KeyHex, KeyHex) {
     let scratch = root.join("scratch");
     must_ok(fs::create_dir_all(&scratch), "创建 scratch 目录");
 
@@ -235,7 +253,6 @@ fn setup_synthetic_encrypted_db_storage(
         "写入加密 message_0.db",
     );
 
-    let keyset_path = root.join("keyset.json");
     let keyset_json = format!(
         r#"{{
             "master_key": "{SYNTH_MASTER_HEX}",
@@ -244,33 +261,33 @@ fn setup_synthetic_encrypted_db_storage(
             }}
         }}"#
     );
-    must_ok(fs::write(&keyset_path, keyset_json), "写入 keyset.json");
 
-    (db_storage, workspace, keyset_path, master_key, per_db_key)
+    (db_storage, workspace, keyset_json, master_key, per_db_key)
 }
 
 #[test]
 fn cli_scan_key_vault_diagnostics_and_provider_gate() {
     let tmp = must_ok(TempDir::new(), "创建 scan-key 临时目录");
-    let (db_storage, workspace, keyset_path, master_key, per_db_key) =
+    let (db_storage, workspace, keyset_json, master_key, per_db_key) =
         setup_synthetic_encrypted_db_storage(tmp.path());
 
     let db_storage_s = db_storage.to_string_lossy().into_owned();
     let workspace_s = workspace.to_string_lossy().into_owned();
-    let keyset_s = keyset_path.to_string_lossy().into_owned();
 
-    let scan_ok = run_cli(&[
-        "scan-key",
-        "--db-storage",
-        &db_storage_s,
-        "--keyset",
-        &keyset_s,
-        "--workspace",
-        &workspace_s,
-        "--account",
-        "wxid_cli_01",
-        "--save-vault",
-    ]);
+    let scan_ok = run_cli_with_stdin(
+        &[
+            "scan-key",
+            "--db-storage",
+            &db_storage_s,
+            "--keyset-stdin",
+            "--workspace",
+            &workspace_s,
+            "--account",
+            "wxid_cli_01",
+            "--save-vault",
+        ],
+        &keyset_json,
+    );
     assert!(scan_ok.status.success(), "{}", combined_output(&scan_ok));
     let scan_text = combined_output(&scan_ok);
     assert!(scan_text.contains(&master_key.redacted_tag()));
@@ -293,13 +310,15 @@ fn cli_scan_key_vault_diagnostics_and_provider_gate() {
     assert!(load_text.contains("dpapi-vault"));
     assert_no_plaintext_secret_leak(&load_text, &[SYNTH_MASTER_HEX, SYNTH_PER_DB_HEX]);
 
-    let wrong_scan = run_cli(&[
-        "scan-key",
-        "--db-storage",
-        &db_storage_s,
-        "--manual-key-hex",
+    let wrong_scan = run_cli_with_stdin(
+        &[
+            "scan-key",
+            "--db-storage",
+            &db_storage_s,
+            "--manual-key-stdin",
+        ],
         SYNTH_WRONG_HEX,
-    ]);
+    );
     assert!(!wrong_scan.status.success());
     let wrong_text = combined_output(&wrong_scan);
     assert!(wrong_text.contains("HMAC_VERIFY_FAILED"));
@@ -331,24 +350,25 @@ fn cli_scan_key_vault_diagnostics_and_provider_gate() {
 #[test]
 fn cli_decrypt_synthetic_sqlcipher4_with_wal_and_incremental_skip() {
     let tmp = must_ok(TempDir::new(), "创建 decrypt 临时目录");
-    let (db_storage, workspace, keyset_path, master_key, _) =
+    let (db_storage, workspace, keyset_json, master_key, _) =
         setup_synthetic_encrypted_db_storage(tmp.path());
 
     let db_storage_s = db_storage.to_string_lossy().into_owned();
     let workspace_s = workspace.to_string_lossy().into_owned();
-    let keyset_s = keyset_path.to_string_lossy().into_owned();
 
-    let dec1 = run_cli(&[
-        "decrypt",
-        "--source",
-        &db_storage_s,
-        "--workspace",
-        &workspace_s,
-        "--account",
-        "wxid_cli_01",
-        "--keyset",
-        &keyset_s,
-    ]);
+    let dec1 = run_cli_with_stdin(
+        &[
+            "decrypt",
+            "--source",
+            &db_storage_s,
+            "--workspace",
+            &workspace_s,
+            "--account",
+            "wxid_cli_01",
+            "--keyset-stdin",
+        ],
+        &keyset_json,
+    );
     assert!(dec1.status.success(), "{}", combined_output(&dec1));
     let dec1_text = combined_output(&dec1);
     assert!(dec1_text.contains("total=2, decrypted=2, skipped=0, failed=0"));
@@ -372,33 +392,37 @@ fn cli_decrypt_synthetic_sqlcipher4_with_wal_and_incremental_skip() {
     );
     assert_eq!(wal_msg, "wal-merged-row");
 
-    let dec2 = run_cli(&[
-        "decrypt",
-        "--source",
-        &db_storage_s,
-        "--workspace",
-        &workspace_s,
-        "--account",
-        "wxid_cli_01",
-        "--keyset",
-        &keyset_s,
-    ]);
+    let dec2 = run_cli_with_stdin(
+        &[
+            "decrypt",
+            "--source",
+            &db_storage_s,
+            "--workspace",
+            &workspace_s,
+            "--account",
+            "wxid_cli_01",
+            "--keyset-stdin",
+        ],
+        &keyset_json,
+    );
     assert!(dec2.status.success(), "{}", combined_output(&dec2));
     assert!(combined_output(&dec2).contains("total=2, decrypted=0, skipped=2, failed=0"));
 
     // 再测试 scan-key --save-vault -> decrypt --use-vault 无明文衔接闭环
-    let save_res = run_cli(&[
-        "scan-key",
-        "--db-storage",
-        &db_storage_s,
-        "--keyset",
-        &keyset_s,
-        "--workspace",
-        &workspace_s,
-        "--account",
-        "wxid_cli_vault",
-        "--save-vault",
-    ]);
+    let save_res = run_cli_with_stdin(
+        &[
+            "scan-key",
+            "--db-storage",
+            &db_storage_s,
+            "--keyset-stdin",
+            "--workspace",
+            &workspace_s,
+            "--account",
+            "wxid_cli_vault",
+            "--save-vault",
+        ],
+        &keyset_json,
+    );
     assert!(save_res.status.success(), "{}", combined_output(&save_res));
 
     let vault_dec = run_cli(&[
@@ -512,7 +536,6 @@ fn cli_decode_media_v1_v2_and_wxam_fallback() {
     let v2_out_file = tmp.path().join("v2_decoded.jpg");
     must_ok(fs::write(&v2_path, &v2_bytes), "写入合成 V2 图片");
 
-    let ks_path = tmp.path().join("v2_keyset.json");
     let ks_json = format!(
         r#"{{
             "v2_media_key": {{
@@ -521,17 +544,18 @@ fn cli_decode_media_v1_v2_and_wxam_fallback() {
             }}
         }}"#
     );
-    must_ok(fs::write(&ks_path, ks_json), "写入 V2 KeySet JSON");
 
-    let v2_res = run_cli(&[
-        "decode-media",
-        "--image",
-        v2_path.to_string_lossy().as_ref(),
-        "--keyset",
-        ks_path.to_string_lossy().as_ref(),
-        "--out",
-        v2_out_file.to_string_lossy().as_ref(),
-    ]);
+    let v2_res = run_cli_with_stdin(
+        &[
+            "decode-media",
+            "--image",
+            v2_path.to_string_lossy().as_ref(),
+            "--keyset-stdin",
+            "--out",
+            v2_out_file.to_string_lossy().as_ref(),
+        ],
+        &ks_json,
+    );
     assert!(v2_res.status.success(), "{}", combined_output(&v2_res));
     let v2_text = combined_output(&v2_res);
     assert!(v2_text.contains("Decoded kind=V2AesImage"));
@@ -652,4 +676,60 @@ fn create_synthetic_voice_media_db(path: &Path, silk_blob: &[u8]) {
         ),
         "插入 VoiceInfo SILK BLOB",
     );
+}
+
+#[test]
+fn cli_rejects_output_overwrite_wechat_source_and_cli_plaintext_keys() {
+    let tmp = must_ok(TempDir::new(), "创建安全回归临时目录");
+    let jpeg = synthetic_jpeg_bytes(400);
+    let v1_bytes: Vec<u8> = jpeg.iter().map(|&b| b ^ 0x33).collect();
+    let img_path = tmp.path().join("orig.dat");
+    must_ok(fs::write(&img_path, &v1_bytes), "写入原图");
+
+    let same_img = run_cli(&[
+        "decode-media",
+        "--image",
+        img_path.to_string_lossy().as_ref(),
+        "--out",
+        img_path.to_string_lossy().as_ref(),
+    ]);
+    assert!(!same_img.status.success());
+    assert_eq!(must_ok(fs::read(&img_path), "原图不得被覆盖"), v1_bytes);
+
+    let silk_bytes = synthetic_valid_tencent_silk();
+    let silk_path = tmp.path().join("orig.silk");
+    must_ok(fs::write(&silk_path, &silk_bytes), "写入 SILK");
+    let same_silk = run_cli(&[
+        "decode-media",
+        "--silk-file",
+        silk_path.to_string_lossy().as_ref(),
+        "--out",
+        silk_path.to_string_lossy().as_ref(),
+    ]);
+    assert!(!same_silk.status.success());
+    assert_eq!(must_ok(fs::read(&silk_path), "SILK 不得被覆盖"), silk_bytes);
+
+    let xw_out = tmp.path().join("xwechat_files").join("wxid_a").join("out.jpg");
+    let xw_res = run_cli(&[
+        "decode-media",
+        "--image",
+        img_path.to_string_lossy().as_ref(),
+        "--out",
+        xw_out.to_string_lossy().as_ref(),
+    ]);
+    assert!(!xw_res.status.success());
+    assert!(!xw_out.exists());
+
+    // 禁用命令行明文密钥与明文磁盘 keyset 参数
+    for bad_args in [
+        vec!["scan-key", "--manual-key-hex", SYNTH_MASTER_HEX],
+        vec!["scan-key", "--keyset", "secret.json"],
+        vec!["decrypt", "--source", "a", "--workspace", "b", "--account", "c", "--key-hex", SYNTH_MASTER_HEX],
+        vec!["decrypt", "--source", "a", "--workspace", "b", "--account", "c", "--keyset", "secret.json"],
+        vec!["decode-media", "--image", "a.dat", "--keyset", "secret.json", "--out", "b.jpg"],
+    ] {
+        let out = run_cli(&bad_args);
+        assert!(!out.status.success(), "明文参数必须被拒绝: {bad_args:?}");
+        assert_no_plaintext_secret_leak(&combined_output(&out), &[SYNTH_MASTER_HEX]);
+    }
 }

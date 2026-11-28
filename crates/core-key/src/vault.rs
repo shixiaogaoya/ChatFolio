@@ -1,9 +1,13 @@
 //! 账号隔离的 `Windows DPAPI`（`CurrentUser` 作用域）本地加密保险库 `accounts/<account_id>/vault.dpapi`。
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use memotrace_core_crypto::{KeySet, normalize_rel_path};
 use serde::{Deserialize, Serialize};
@@ -226,13 +230,57 @@ pub fn save_verified_vault(
         fs::create_dir_all(parent)
             .map_err(|err| KeyError::io(format!("创建账号保险库目录失败: {}", parent.display()), &err))?;
     }
-    let tmp_path = vault_path.with_extension("dpapi.tmp");
-    fs::write(&tmp_path, &protected)
-        .map_err(|err| KeyError::io(format!("写入临时保险库失败: {}", tmp_path.display()), &err))?;
-    fs::rename(&tmp_path, &vault_path)
-        .map_err(|err| KeyError::io(format!("原子落盘保险库失败: {}", vault_path.display()), &err))?;
+    let tmp_path = create_and_write_exclusive_vault_tmp(&vault_path, &protected)?;
+    if let Err(err) = fs::rename(&tmp_path, &vault_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(KeyError::io(
+            format!("原子落盘保险库失败: {}", vault_path.display()),
+            &err,
+        ));
+    }
 
     Ok(vault_path)
+}
+
+fn create_and_write_exclusive_vault_tmp(
+    vault_path: &Path,
+    protected: &[u8],
+) -> Result<PathBuf, KeyError> {
+    let parent = vault_path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+
+    for _ in 0..64_u8 {
+        let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".vault.dpapi.{pid}.{seq}.{nanos}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(protected).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(KeyError::io(
+                        format!("写入临时保险库失败: {}", tmp_path.display()),
+                        &err,
+                    ));
+                }
+                return Ok(tmp_path);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(KeyError::io(
+                    format!("排他创建临时保险库失败: {}", tmp_path.display()),
+                    &err,
+                ));
+            }
+        }
+    }
+
+    Err(KeyError::Io {
+        context: format!("排他创建临时保险库失败: {}", vault_path.display()),
+        message: "重试分配唯一临时文件名次数耗尽".to_owned(),
+    })
 }
 
 /// 加载 `accounts/<account_id>/vault.dpapi`，解密后强制对真实数据库首页执行 `HMAC-SHA512` 复验；

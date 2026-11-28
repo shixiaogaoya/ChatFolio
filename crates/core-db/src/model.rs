@@ -1,5 +1,6 @@
 //! 微信 4.x 账号、会话、富媒体、附属库及增量游标领域模型。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -196,11 +197,13 @@ impl ContactInfo {
     }
 }
 
-/// 面向 `add-fts-search` 的增量遍历游标（按 `(shard, local_id)` 确定性单调递增）。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// 面向 `add-fts-search` 的增量遍历游标（同时按各 `(db_file::table)` 维护独立 `local_id` 水位）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MessageCursor {
     pub shard: String,
     pub local_id: i64,
+    #[serde(default)]
+    pub table_watermarks: BTreeMap<String, i64>,
 }
 
 /// 增量游标批量读取结果。
@@ -211,11 +214,13 @@ pub struct CursorBatch {
     pub has_more: bool,
 }
 
-/// 会话时间线分页游标 `(timestamp, local_id)`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// 会话时间线分页游标 `(timestamp, local_id, shard)`。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TimelineCursor {
     pub timestamp: i64,
     pub local_id: i64,
+    #[serde(default)]
+    pub shard: Option<String>,
 }
 
 /// 会话时间线分页响应。

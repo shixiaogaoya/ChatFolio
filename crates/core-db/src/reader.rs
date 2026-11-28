@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, params_from_iter};
@@ -255,7 +256,7 @@ impl AccountDb {
                 shard_file,
                 schema,
                 session_id,
-                cursor,
+                cursor.as_ref(),
                 per_shard_limit,
                 descending,
                 &name2id,
@@ -284,6 +285,7 @@ impl AccountDb {
         let next_cursor = combined.last().map(|m| TimelineCursor {
             timestamp: m.record.timestamp,
             local_id: m.record.local_id,
+            shard: Some(m.shard.clone()),
         });
 
         Ok(SessionMessagePage {
@@ -293,7 +295,7 @@ impl AccountDb {
         })
     }
 
-    /// 按确定性 `(shard, local_id)` 顺序增量拉取消息（供 `add-fts-search` 断点续建）。
+    /// 按各 `(shard_file::table)` 独立水位增量拉取消息（供 `add-fts-search` 断点续建）。
     pub fn read_messages_after_cursor(
         &self,
         cursor: Option<&MessageCursor>,
@@ -310,24 +312,28 @@ impl AccountDb {
         let mut units = self.collect_message_table_units()?;
         units.sort_by(|a, b| a.shard_key.cmp(&b.shard_key));
 
+        let mut watermarks = cursor.map_or_else(BTreeMap::new, |c| {
+            let mut map = c.table_watermarks.clone();
+            if map.is_empty() && !c.shard.is_empty() {
+                if c.shard.contains("::") {
+                    map.insert(c.shard.clone(), c.local_id);
+                } else {
+                    for unit in &units {
+                        if unit.shard_file == c.shard {
+                            map.insert(unit.shard_key.clone(), c.local_id);
+                        }
+                    }
+                }
+            }
+            map
+        });
+
         let mut collected = Vec::new();
         let mut name2id_cache: HashMap<String, HashMap<i64, String>> = HashMap::new();
         let target_need = limit.saturating_add(1);
 
         for unit in units {
-            let min_local_id = match cursor {
-                None => None,
-                Some(c) if c.shard.contains("::") => match unit.shard_key.cmp(&c.shard) {
-                    std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => Some(c.local_id),
-                    std::cmp::Ordering::Greater => None,
-                },
-                Some(c) => match unit.shard_file.cmp(&c.shard) {
-                    std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => Some(c.local_id),
-                    std::cmp::Ordering::Greater => None,
-                },
-            };
+            let min_local_id = watermarks.get(&unit.shard_key).copied();
 
             let conn = open_readonly_sqlite(&unit.shard_path)?;
             if !name2id_cache.contains_key(&unit.shard_file) {
@@ -360,10 +366,23 @@ impl AccountDb {
         if has_more {
             collected.truncate(limit);
         }
-        let next_cursor = collected.last().map(|m| MessageCursor {
-            shard: m.shard.clone(),
-            local_id: m.record.local_id,
-        });
+        for msg in &collected {
+            watermarks
+                .entry(msg.shard.clone())
+                .and_modify(|max_id| *max_id = (*max_id).max(msg.record.local_id))
+                .or_insert(msg.record.local_id);
+        }
+
+        let next_cursor = collected.last().map_or_else(
+            || cursor.cloned(),
+            |m| {
+                Some(MessageCursor {
+                    shard: m.shard.clone(),
+                    local_id: m.record.local_id,
+                    table_watermarks: watermarks,
+                })
+            },
+        );
 
         Ok(CursorBatch {
             messages: collected,
@@ -740,7 +759,7 @@ fn query_session_rows(
     shard_file: &str,
     schema: &TableSchema,
     session_id: &str,
-    cursor: Option<TimelineCursor>,
+    cursor: Option<&TimelineCursor>,
     limit: usize,
     descending: bool,
     name2id: &HashMap<i64, String>,
@@ -749,21 +768,36 @@ fn query_session_rows(
     self_display_name: &str,
 ) -> Result<Vec<RichMessageRecord>, DbError> {
     let cols = build_msg_select_columns(schema)?;
+    let shard_key = format!("{shard_file}::{}", schema.name);
     let (where_clause, params_vec) = match cursor {
-        Some(c) if descending => (
-            format!(
-                "WHERE ({} < ?1) OR ({} = ?1 AND {} < ?2)",
-                cols.ts_col, cols.ts_col, cols.local_id_col
-            ),
-            vec![c.timestamp, c.local_id],
-        ),
-        Some(c) => (
-            format!(
-                "WHERE ({} > ?1) OR ({} = ?1 AND {} > ?2)",
-                cols.ts_col, cols.ts_col, cols.local_id_col
-            ),
-            vec![c.timestamp, c.local_id],
-        ),
+        Some(c) if descending => {
+            let include_same_key = c
+                .shard
+                .as_deref()
+                .is_some_and(|cs| shard_key.as_str() < cs);
+            let lid_cmp = if include_same_key { "<=" } else { "<" };
+            (
+                format!(
+                    "WHERE ({} < ?1) OR ({} = ?1 AND {} {lid_cmp} ?2)",
+                    cols.ts_col, cols.ts_col, cols.local_id_col
+                ),
+                vec![c.timestamp, c.local_id],
+            )
+        }
+        Some(c) => {
+            let include_same_key = c
+                .shard
+                .as_deref()
+                .is_some_and(|cs| shard_key.as_str() > cs);
+            let lid_cmp = if include_same_key { ">=" } else { ">" };
+            (
+                format!(
+                    "WHERE ({} > ?1) OR ({} = ?1 AND {} {lid_cmp} ?2)",
+                    cols.ts_col, cols.ts_col, cols.local_id_col
+                ),
+                vec![c.timestamp, c.local_id],
+            )
+        }
         None => (String::new(), Vec::new()),
     };
 
@@ -777,7 +811,6 @@ fn query_session_rows(
         cols.local_id_col
     );
 
-    let shard_key = format!("{shard_file}::{}", schema.name);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
         parse_msg_row(
@@ -1179,20 +1212,71 @@ fn compose_relative_path(
     file_name: &str,
 ) -> String {
     if let Some(rel) = explicit_rel.map(str::trim).filter(|s| !s.is_empty()) {
-        return rel.replace('\\', "/").trim_start_matches('/').to_owned();
+        if rel.starts_with('/') || rel.starts_with('\\') || rel.contains(':') {
+            return rel.to_owned();
+        }
+        return rel.replace('\\', "/");
     }
     let mut parts: Vec<String> = Vec::new();
     for seg in [dir1, dir2].into_iter().flatten() {
-        let clean = seg.trim().replace('\\', "/");
-        let clean = clean.trim_matches('/');
-        if !clean.is_empty() {
-            parts.push(clean.to_owned());
+        let clean = seg.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with('/') || clean.starts_with('\\') || clean.contains(':') {
+            return clean.to_owned();
+        }
+        let trimmed = clean.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            parts.push(trimmed.replace('\\', "/"));
         }
     }
-    if !file_name.trim().is_empty() {
-        parts.push(file_name.trim().to_owned());
+    let name_clean = file_name.trim();
+    if !name_clean.is_empty() {
+        if name_clean.starts_with('/') || name_clean.starts_with('\\') || name_clean.contains(':') {
+            return name_clean.to_owned();
+        }
+        parts.push(name_clean.replace('\\', "/"));
     }
     parts.join("/")
+}
+
+fn parse_safe_relative_segments(relative_path: &str) -> Option<Vec<&str>> {
+    if relative_path.is_empty()
+        || relative_path.contains('\0')
+        || relative_path.contains(':')
+        || relative_path.starts_with('/')
+        || relative_path.starts_with('\\')
+    {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    for seg in relative_path.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let normalized = segments.join("/");
+    let mut comp_count = 0_usize;
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(_) => comp_count += 1,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => {
+                return None;
+            }
+        }
+    }
+    if comp_count != segments.len() {
+        return None;
+    }
+
+    Some(segments)
 }
 
 fn resolve_local_attachment_path(
@@ -1202,18 +1286,39 @@ fn resolve_local_attachment_path(
     let Some(root) = source_account_dir else {
         return (None, false);
     };
-    if relative_path.is_empty() {
+    let Some(segments) = parse_safe_relative_segments(relative_path) else {
         return (None, false);
-    }
-    let mut candidate = root.to_path_buf();
-    for seg in relative_path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            continue;
-        }
+    };
+
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return (None, false);
+    };
+
+    let mut candidate = canonical_root.clone();
+    let mut all_exist_so_far = true;
+    for seg in segments {
         candidate.push(seg);
+        if all_exist_so_far {
+            if fs::symlink_metadata(&candidate).is_ok() {
+                let Ok(resolved_step) = fs::canonicalize(&candidate) else {
+                    return (None, false);
+                };
+                if !resolved_step.starts_with(&canonical_root) {
+                    return (None, false);
+                }
+                candidate = resolved_step;
+            } else {
+                all_exist_so_far = false;
+            }
+        }
     }
-    let exists = candidate.is_file();
-    (Some(candidate), exists)
+
+    if all_exist_so_far {
+        let is_file = fs::metadata(&candidate).is_ok_and(|meta| meta.is_file());
+        (Some(candidate), is_file)
+    } else {
+        (Some(candidate), false)
+    }
 }
 
 fn value_ref_to_i64(val: ValueRef<'_>) -> Option<i64> {

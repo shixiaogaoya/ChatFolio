@@ -31,6 +31,8 @@ pub enum CryptoError {
     Sqlite(String),
     /// 明文库 `PRAGMA quick_check` 冒烟校验未通过。
     QuickCheckFailed { rel_path: String, detail: String },
+    /// 解密过程中检测到源数据库或同名 `-wal` 发生变更，已中止刷新并保留既有副本。
+    SourceModifiedDuringDecrypt { rel_path: String },
 }
 
 impl CryptoError {
@@ -74,6 +76,12 @@ impl fmt::Display for CryptoError {
             Self::Sqlite(detail) => write!(f, "SQLite 校验失败：{detail}"),
             Self::QuickCheckFailed { rel_path, detail } => {
                 write!(f, "明文库 {rel_path} quick_check 失败：{detail}")
+            }
+            Self::SourceModifiedDuringDecrypt { rel_path } => {
+                write!(
+                    f,
+                    "源库或同名 -wal ({rel_path}) 在解密过程中发生变更，已中止本次刷新并保留既有明文副本"
+                )
             }
         }
     }

@@ -35,6 +35,11 @@ pub enum MediaError {
     InvalidCacheAccountId(String),
     /// 解码结果超出标准容器容量上限（如 4 GiB `WAV` RIFF 限制）。
     OutputTooLarge(String),
+    /// 解码输出路径与只读输入源文件路径冲突，拒绝覆盖原文件。
+    OutputConflictsWithSource {
+        input_path: String,
+        output_path: String,
+    },
 }
 
 impl MediaError {
@@ -78,6 +83,13 @@ impl fmt::Display for MediaError {
                 write!(f, "非法的账号缓存目录标识：{id}")
             }
             Self::OutputTooLarge(detail) => write!(f, "输出数据超出容器尺寸上限：{detail}"),
+            Self::OutputConflictsWithSource {
+                input_path,
+                output_path,
+            } => write!(
+                f,
+                "解码输出路径与输入源冲突，拒绝覆盖原文件：input={input_path}, output={output_path}"
+            ),
         }
     }
 }

@@ -558,7 +558,33 @@ fn external_provider_enforces_timeout_exit_code_and_path_safety() {
         "Mock NonZero",
         "fail.cmd",
         5,
-        "@echo off\r\necho boom 1>&2\r\nexit /b 7\r\n",
+        &format!("@echo off\r\necho candidate_secret_{MASTER_HEX_A} 1>&2\r\nexit /b 7\r\n"),
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-rejected",
+        "Mock Rejected",
+        "reject.cmd",
+        5,
+        &format!(
+            "@echo off\r\necho {{\"ok\":false,\"error_code\":\"LEAK_{MASTER_HEX_A}\",\"message\":\"secret={PER_DB_HEX_B}\"}}\r\n"
+        ),
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-grandchild-pipe",
+        "Mock Grandchild Pipe",
+        "grandchild.cmd",
+        1,
+        "@echo off\r\nstart /b ping -n 6 127.0.0.1\r\nexit /b 0\r\n",
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-no-read-stdin",
+        "Mock No Read Stdin",
+        "noread.cmd",
+        1,
+        "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n",
     );
 
     let discovered = discover_providers(None, Some(&install_dir))
@@ -589,6 +615,9 @@ fn external_provider_enforces_timeout_exit_code_and_path_safety() {
         .err()
         .unwrap_or_else(|| panic!("non-zero exit must fail"));
     assert_eq!(exit_err.code(), "PROVIDER_NON_ZERO_EXIT");
+    let exit_rendered = exit_err.to_string();
+    assert!(!exit_rendered.contains("candidate_secret"));
+    assert!(!exit_rendered.contains(MASTER_HEX_A));
 
     // 校验越界路径拦截（'..'）。
     let bad_dir = dir.path().join("bad_ws").join("providers").join("bad-path");
@@ -602,4 +631,100 @@ fn external_provider_enforces_timeout_exit_code_and_path_safety() {
         .err()
         .unwrap_or_else(|| panic!("parent traversal executable must be rejected"));
     assert_eq!(proto_err.code(), "PROVIDER_PROTOCOL_VIOLATION");
+}
+
+#[test]
+fn external_provider_redacts_rejected_details_and_prevents_pipe_hangs() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let install_dir = dir.path().join("install");
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    create_synthetic_db(
+        &scratch,
+        &db_storage.join("contact").join("contact.db"),
+        &parse_key(MASTER_HEX_A),
+        0x72,
+    );
+
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-rejected",
+        "Mock Rejected",
+        "reject.cmd",
+        5,
+        &format!(
+            "@echo off\r\necho {{\"ok\":false,\"error_code\":\"LEAK_{MASTER_HEX_A}\",\"message\":\"secret={PER_DB_HEX_B}\"}}\r\n"
+        ),
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-grandchild-pipe",
+        "Mock Grandchild Pipe",
+        "grandchild.cmd",
+        1,
+        "@echo off\r\nstart /b ping -n 6 127.0.0.1\r\nexit /b 0\r\n",
+    );
+    write_mock_provider(
+        &install_dir.join("providers"),
+        "mock-no-read-stdin",
+        "Mock No Read Stdin",
+        "noread.cmd",
+        1,
+        "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n",
+    );
+
+    let discovered = discover_providers(None, Some(&install_dir))
+        .unwrap_or_else(|e| panic!("discover_providers must succeed: {e}"));
+    let req = KeyRequest::new("acc_ext", "wxid_ext", db_storage.to_string_lossy().as_ref());
+
+    let rejected_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-rejected")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-rejected must exist"));
+    let rejected_err = ExternalKeyProvider::new(rejected_disc)
+        .with_user_confirmation(true)
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("rejected external provider must fail"));
+    assert_eq!(rejected_err.code(), "PROVIDER_REJECTED");
+    let rejected_rendered = rejected_err.to_string();
+    assert!(rejected_rendered.contains("PROVIDER_REPORTED_FAILURE"));
+    assert!(!rejected_rendered.contains(MASTER_HEX_A));
+    assert!(!rejected_rendered.contains(PER_DB_HEX_B));
+
+    let grandchild_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-grandchild-pipe")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-grandchild-pipe must exist"));
+    let gc_start = std::time::Instant::now();
+    let gc_err = ExternalKeyProvider::new(grandchild_disc)
+        .with_user_confirmation(true)
+        .with_timeout_override(Duration::from_millis(200))
+        .acquire_verified_keyset(&req)
+        .err()
+        .unwrap_or_else(|| panic!("grandchild holding stdout must timeout"));
+    assert_eq!(gc_err.code(), "PROVIDER_TIMEOUT");
+    assert!(gc_start.elapsed() < Duration::from_secs(3));
+
+    let noread_disc = discovered
+        .iter()
+        .find(|p| p.manifest.id == "mock-no-read-stdin")
+        .cloned()
+        .unwrap_or_else(|| panic!("mock-no-read-stdin must exist"));
+    let big_targets: Vec<String> = (0..3500)
+        .map(|i| format!("message/shard_{i:04}_padding_path.db"))
+        .collect();
+    let big_req = KeyRequest::new("acc_ext", "wxid_ext", db_storage.to_string_lossy().as_ref())
+        .with_target_dbs(big_targets);
+    let stdin_start = std::time::Instant::now();
+    let stdin_err = ExternalKeyProvider::new(noread_disc)
+        .with_user_confirmation(true)
+        .with_timeout_override(Duration::from_millis(200))
+        .acquire_verified_keyset(&big_req)
+        .err()
+        .unwrap_or_else(|| panic!("blocked stdin write must timeout instead of hanging"));
+    assert_eq!(stdin_err.code(), "PROVIDER_TIMEOUT");
+    assert!(stdin_start.elapsed() < Duration::from_secs(3));
 }

@@ -10,7 +10,10 @@ mod platform {
     use core::ffi::c_void;
     use core::mem::{size_of, zeroed};
     use core::ptr::{null, null_mut};
+    use std::io::{self, BufRead, Read, Write};
+    use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
+    use std::process::Child;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
@@ -18,11 +21,19 @@ mod platform {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
         Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
         TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -459,15 +470,244 @@ mod platform {
         );
         Ok(Zeroizing::new(guard.as_slice().to_vec()))
     }
+
+    /// 将外部 `KeyProvider` 子进程及其全部后代进程绑入 Windows Job Object，
+    /// 超时或作用域结束时统一终结进程树，防止后代继续持有 `stdout`/`stderr` 管道导致挂起。
+    pub struct ProcessTreeJob {
+        handle: OwnedHandle,
+    }
+
+    impl ProcessTreeJob {
+        /// 创建配置了 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的匿名 Job Object，并尝试绑定 `child`。
+        #[must_use]
+        pub fn try_attach(child: &Child) -> Option<Self> {
+            // SAFETY: `CreateJobObjectW` 传空安全属性与空名称创建匿名内核 Job 句柄，立即交由 `OwnedHandle` 托管。
+            let raw_job = unsafe { CreateJobObjectW(null(), null()) };
+            let job = OwnedHandle::new(raw_job)?;
+
+            // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` 为纯 C POD 结构体，零初始化后设置有效标志位。
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let info_len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
+
+            // SAFETY: `job` 为有效 Job 句柄，`&raw const info` 尺寸与 `info_len` 一致。
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    job.as_raw(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast::<c_void>(),
+                    info_len,
+                )
+            };
+            if set_ok == 0 {
+                return None;
+            }
+
+            let child_handle = child.as_raw_handle() as HANDLE;
+            if child_handle.is_null() || child_handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            // SAFETY: `job` 与 `child_handle` 均有效；若当前宿主位于不支持嵌套的旧环境中失败，返回 `None` 优雅降级。
+            let assigned = unsafe { AssignProcessToJobObject(job.as_raw(), child_handle) };
+            if assigned == 0 {
+                return None;
+            }
+
+            Some(Self { handle: job })
+        }
+
+        /// 立即终止 Job Object 内所有进程（含外部子进程及其派生的全部孙进程）。
+        pub fn terminate(&self) {
+            // SAFETY: `self.handle` 为有效 Job Object 句柄，触发退出码 `1` 的同步终结。
+            unsafe {
+                let _ = TerminateJobObject(self.handle.as_raw(), 1);
+            }
+        }
+    }
+
+    struct ConsoleEchoGuard {
+        handle: HANDLE,
+        original_mode: u32,
+    }
+
+    impl ConsoleEchoGuard {
+        fn disable_echo() -> Option<Self> {
+            // SAFETY: `GetStdHandle(STD_INPUT_HANDLE)` 返回标准句柄或 `INVALID_HANDLE_VALUE`。
+            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut mode: u32 = 0;
+            // SAFETY: 若当前标准输入非交互式控制台，则 `GetConsoleMode` 返回 0；仅对控制台句柄操作。
+            let is_console = unsafe { GetConsoleMode(handle, &raw mut mode) } != 0;
+            if !is_console {
+                return None;
+            }
+            if (mode & ENABLE_ECHO_INPUT) != 0 {
+                let no_echo = mode & !ENABLE_ECHO_INPUT;
+                // SAFETY: `handle` 已确认为有效控制台输入句柄，禁用回显并由 `Drop` 恢复。
+                let _ = unsafe { SetConsoleMode(handle, no_echo) };
+            }
+            Some(Self {
+                handle,
+                original_mode: mode,
+            })
+        }
+    }
+
+    impl Drop for ConsoleEchoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` 为有效控制台输入句柄，恢复禁用前记录的 `original_mode`。
+            unsafe {
+                let _ = SetConsoleMode(self.handle, self.original_mode);
+            }
+        }
+    }
+
+    const MAX_STDIN_SECRET_BYTES: usize = 1024 * 1024;
+
+    /// 从标准输入安全读取单行密钥：交互式终端关闭回显，管道输入静默读取至首行结束。
+    pub fn read_secret_line_from_stdin(prompt: &str) -> Result<Zeroizing<String>, KeyError> {
+        let echo_guard = ConsoleEchoGuard::disable_echo();
+        if echo_guard.is_some() && !prompt.is_empty() {
+            eprint!("{prompt}");
+            let _ = io::stderr().flush();
+        }
+
+        let mut buf = Zeroizing::new(String::new());
+        let read_res = io::stdin().lock().read_line(&mut buf);
+        if echo_guard.is_some() {
+            eprintln!();
+        }
+        let n = read_res.map_err(|err| KeyError::io("从标准输入读取密钥失败", &err))?;
+        if n == 0 {
+            return Err(KeyError::MissingKey {
+                detail: "标准输入未提供任何密钥内容（EOF）".to_owned(),
+            });
+        }
+        while buf.ends_with(['\r', '\n']) {
+            buf.pop();
+        }
+        if buf.trim().is_empty() {
+            return Err(KeyError::MissingKey {
+                detail: "标准输入提供的密钥内容为空".to_owned(),
+            });
+        }
+        Ok(buf)
+    }
+
+    /// 从标准输入安全读取完整文本（如 `KeySet` JSON，限 1 MiB）：交互终端关闭回显并读取至 EOF。
+    pub fn read_secret_all_from_stdin(prompt: &str) -> Result<Zeroizing<String>, KeyError> {
+        let echo_guard = ConsoleEchoGuard::disable_echo();
+        if echo_guard.is_some() && !prompt.is_empty() {
+            eprint!("{prompt}");
+            let _ = io::stderr().flush();
+        }
+
+        let mut bytes = Zeroizing::new(Vec::new());
+        let read_res = io::stdin()
+            .lock()
+            .take(u64::try_from(MAX_STDIN_SECRET_BYTES + 1).unwrap_or(1024 * 1024 + 1))
+            .read_to_end(&mut bytes);
+        if echo_guard.is_some() {
+            eprintln!();
+        }
+        read_res.map_err(|err| KeyError::io("从标准输入读取 KeySet JSON 失败", &err))?;
+        if bytes.len() > MAX_STDIN_SECRET_BYTES {
+            return Err(KeyError::InvalidKeyFormat {
+                detail: format!("标准输入 KeySet JSON 超过最大限制 {MAX_STDIN_SECRET_BYTES} 字节"),
+            });
+        }
+
+        let raw_vec = core::mem::take(&mut *bytes);
+        let text = Zeroizing::new(String::from_utf8(raw_vec).map_err(|_| KeyError::InvalidKeyFormat {
+            detail: "标准输入 KeySet 内容不是合法 UTF-8".to_owned(),
+        })?);
+        if text.trim().is_empty() {
+            return Err(KeyError::MissingKey {
+                detail: "标准输入未提供任何 KeySet JSON 内容".to_owned(),
+            });
+        }
+        Ok(text)
+    }
 }
 
 #[cfg(not(windows))]
 mod platform {
+    use std::io::{self, BufRead, Read, Write};
     use std::path::PathBuf;
+    use std::process::Child;
 
     use zeroize::Zeroizing;
 
     use crate::error::KeyError;
+
+    const MAX_STDIN_SECRET_BYTES: usize = 1024 * 1024;
+
+    pub struct ProcessTreeJob;
+
+    impl ProcessTreeJob {
+        #[must_use]
+        pub fn try_attach(_child: &Child) -> Option<Self> {
+            None
+        }
+
+        pub fn terminate(&self) {}
+    }
+
+    pub fn read_secret_line_from_stdin(prompt: &str) -> Result<Zeroizing<String>, KeyError> {
+        if !prompt.is_empty() && io::IsTerminal::is_terminal(&io::stdin()) {
+            eprint!("{prompt}");
+            let _ = io::stderr().flush();
+        }
+        let mut buf = Zeroizing::new(String::new());
+        let n = io::stdin()
+            .lock()
+            .read_line(&mut buf)
+            .map_err(|err| KeyError::io("从标准输入读取密钥失败", &err))?;
+        if n == 0 {
+            return Err(KeyError::MissingKey {
+                detail: "标准输入未提供任何密钥内容（EOF）".to_owned(),
+            });
+        }
+        while buf.ends_with(['\r', '\n']) {
+            buf.pop();
+        }
+        if buf.trim().is_empty() {
+            return Err(KeyError::MissingKey {
+                detail: "标准输入提供的密钥内容为空".to_owned(),
+            });
+        }
+        Ok(buf)
+    }
+
+    pub fn read_secret_all_from_stdin(prompt: &str) -> Result<Zeroizing<String>, KeyError> {
+        if !prompt.is_empty() && io::IsTerminal::is_terminal(&io::stdin()) {
+            eprint!("{prompt}");
+            let _ = io::stderr().flush();
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        io::stdin()
+            .lock()
+            .take(u64::try_from(MAX_STDIN_SECRET_BYTES + 1).unwrap_or(1024 * 1024 + 1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| KeyError::io("从标准输入读取 KeySet JSON 失败", &err))?;
+        if bytes.len() > MAX_STDIN_SECRET_BYTES {
+            return Err(KeyError::InvalidKeyFormat {
+                detail: format!("标准输入 KeySet JSON 超过最大限制 {MAX_STDIN_SECRET_BYTES} 字节"),
+            });
+        }
+        let raw_vec = core::mem::take(&mut *bytes);
+        let text = Zeroizing::new(String::from_utf8(raw_vec).map_err(|_| KeyError::InvalidKeyFormat {
+            detail: "标准输入 KeySet 内容不是合法 UTF-8".to_owned(),
+        })?);
+        if text.trim().is_empty() {
+            return Err(KeyError::MissingKey {
+                detail: "标准输入未提供任何 KeySet JSON 内容".to_owned(),
+            });
+        }
+        Ok(text)
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ProcessEntry {
@@ -540,6 +780,7 @@ mod platform {
 }
 
 pub use platform::{
-    ProcessMemoryReader, dpapi_protect, dpapi_unprotect, enumerate_processes_by_name,
-    find_module_in_process,
+    ProcessMemoryReader, ProcessTreeJob, dpapi_protect, dpapi_unprotect,
+    enumerate_processes_by_name, find_module_in_process, read_secret_all_from_stdin,
+    read_secret_line_from_stdin,
 };

@@ -1,22 +1,27 @@
 //! `decode-media` 子命令：V1/V2 图片解密、`WxAM` 拆包与诚实降级、`SILK v3` 双入口转 `WAV`。
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use memotrace_core_crypto::KeySet;
-use memotrace_core_db::AccountDb;
-use memotrace_core_key::validate_account_id;
+use memotrace_core_db::{AccountDb, DiscoverConfig, discover_accounts};
+use memotrace_core_key::{
+    load_and_verify_vault, read_secret_all_from_stdin, validate_account_id,
+};
 use memotrace_core_media::{
     AccountMediaCache, DecodeOutcome, V2_HEADER_PREFIX, V2ImageKeySpec, WXAM_HEADER_PREFIX,
     WxamDecodeOptions, WxamOutputFormat, decode_silk_bytes_to_wav_bytes,
     decode_silk_file_to_wav_file, decode_wxam_bytes_to_file, decode_wxam_file,
     decrypt_v1_xor_bytes, decrypt_v2_bytes, resolve_and_verify_v2_key,
 };
-use zeroize::Zeroizing;
 
 use crate::parse_flag_value;
+
+static DECODE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct DecodeMediaArgs {
@@ -26,7 +31,8 @@ struct DecodeMediaArgs {
     voice_blobs: bool,
     wxid: Option<String>,
     kvcomm_dir: Option<PathBuf>,
-    keyset_path: Option<PathBuf>,
+    keyset_stdin: bool,
+    use_vault: bool,
     sample_path: Option<PathBuf>,
     ffmpeg_path: Option<PathBuf>,
     thumb_path: Option<PathBuf>,
@@ -88,9 +94,13 @@ fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
                 out.kvcomm_dir = Some(PathBuf::from(val));
             }
             "--keyset" => {
-                let val = parse_flag_value(args, &mut idx, "--keyset")?;
-                out.keyset_path = Some(PathBuf::from(val));
+                return Err(
+                    "出于安全考虑已禁用磁盘明文 --keyset，请改用 --keyset-stdin 或 --use-vault"
+                        .to_owned(),
+                );
             }
+            "--keyset-stdin" => out.keyset_stdin = true,
+            "--use-vault" => out.use_vault = true,
             "--sample" => {
                 let val = parse_flag_value(args, &mut idx, "--sample")?;
                 out.sample_path = Some(PathBuf::from(val));
@@ -138,6 +148,14 @@ fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
         );
     }
 
+    if out.keyset_stdin && out.use_vault {
+        return Err("--keyset-stdin 与 --use-vault 仅可二选一".to_owned());
+    }
+
+    if out.use_vault && (out.workspace.is_none() || out.account.is_none()) {
+        return Err("--use-vault 必须配合 --workspace <dir> --account <id> 使用".to_owned());
+    }
+
     if out.voice_blobs && (out.workspace.is_none() || out.account.is_none()) {
         return Err("--voice-blobs 必须配合 --workspace <dir> --account <id> 使用".to_owned());
     }
@@ -157,6 +175,7 @@ fn execute(args: &DecodeMediaArgs) -> Result<(), String> {
     if let Some(account) = args.account.as_deref() {
         validate_account_id(account).map_err(|err| format!("账号标识非法: {err}"))?;
     }
+    validate_safe_output_targets(args)?;
 
     if let Some(image_path) = args.image.as_deref() {
         return run_image_decode(args, image_path);
@@ -204,7 +223,7 @@ fn run_image_decode(args: &DecodeMediaArgs, image_path: &Path) -> Result<(), Str
         println!(
             "[decode-media] V2 密钥指纹: {}, sample_verified={}",
             spec.redacted_tag(),
-            spec.sample_verified
+            spec.is_sample_verified()
         );
     }
 
@@ -266,18 +285,25 @@ fn resolve_v2_spec_if_needed(
         return Ok(None);
     }
 
-    let key_set = match args.keyset_path.as_deref() {
-        Some(path) => {
-            let text = Zeroizing::new(
-                fs::read_to_string(path)
-                    .map_err(|err| format!("读取 KeySet 文件 {} 失败: {err}", path.display()))?,
-            );
-            Some(
-                KeySet::from_json_str(&text)
-                    .map_err(|err| format!("解析 KeySet JSON {} 失败: {err}", path.display()))?,
-            )
-        }
-        None => None,
+    let key_set = if args.use_vault {
+        let Some(ws) = args.workspace.as_deref() else {
+            return Err("--use-vault 缺少 --workspace".to_owned());
+        };
+        let Some(acct) = args.account.as_deref() else {
+            return Err("--use-vault 缺少 --account".to_owned());
+        };
+        let loaded = load_and_verify_vault(ws, acct, None, &[])
+            .map_err(|err| format!("从 DPAPI 保险库加载密钥失败 [{}]: {err}", err.code()))?;
+        Some(loaded.key_set)
+    } else if args.keyset_stdin {
+        let raw_json = read_secret_all_from_stdin("请粘贴 KeySet JSON 并以 EOF 结束（输入无回显）: ")
+            .map_err(|err| format!("从标准输入读取 KeySet 失败 [{}]: {err}", err.code()))?;
+        Some(
+            KeySet::from_json_str(&raw_json)
+                .map_err(|err| format!("解析标准输入 KeySet JSON 失败: {err}"))?,
+        )
+    } else {
+        None
     };
 
     let sample_bytes = match args.sample_path.as_deref() {
@@ -491,20 +517,243 @@ fn print_decode_outcome(tag: &str, outcome: &DecodeOutcome) {
     }
 }
 
+fn validate_safe_output_targets(args: &DecodeMediaArgs) -> Result<(), String> {
+    let mut protected_roots: Vec<PathBuf> = Vec::new();
+    if let Some(kv) = args.kvcomm_dir.as_deref() {
+        protected_roots.push(normalize_path_for_compare(kv));
+    }
+    if let Ok(accounts) = discover_accounts(&DiscoverConfig::standard(None)) {
+        for acct in accounts {
+            protected_roots.push(normalize_path_for_compare(&acct.source_account_dir));
+        }
+    }
+
+    let input_files: Vec<PathBuf> = [
+        args.image.as_deref(),
+        args.silk_file.as_deref(),
+        args.sample_path.as_deref(),
+        args.thumb_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(normalize_path_for_compare)
+    .collect();
+
+    if let Some(out_path) = args.out_path.as_deref() {
+        let out_norm = normalize_path_for_compare(out_path);
+        check_target_path_safe(
+            "--out",
+            out_path,
+            &out_norm,
+            &input_files,
+            args.voice_db.as_deref(),
+            &protected_roots,
+        )?;
+    }
+
+    if let Some(ws) = args.workspace.as_deref() {
+        let ws_norm = normalize_path_for_compare(ws);
+        check_target_path_safe(
+            "--workspace",
+            ws,
+            &ws_norm,
+            &input_files,
+            args.voice_db.as_deref(),
+            &protected_roots,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn check_target_path_safe(
+    flag: &str,
+    raw_target: &Path,
+    target_norm: &Path,
+    input_files: &[PathBuf],
+    voice_db: Option<&Path>,
+    protected_roots: &[PathBuf],
+) -> Result<(), String> {
+    if has_wechat_source_component(raw_target) || has_wechat_source_component(target_norm) {
+        return Err(format!(
+            "安全拒绝：{flag} ({}) 位于微信源目录结构（xwechat_files/db_storage/kvcomm）内，禁止写入",
+            raw_target.display()
+        ));
+    }
+
+    for input_norm in input_files {
+        if path_is_equal_or_inside(target_norm, input_norm)
+            || path_is_equal_or_inside(input_norm, target_norm)
+        {
+            return Err(format!(
+                "安全拒绝：{flag} ({}) 与只读输入文件路径冲突，禁止覆盖原文件",
+                raw_target.display()
+            ));
+        }
+    }
+
+    if let Some(vdb) = voice_db {
+        let vdb_norm = normalize_path_for_compare(vdb);
+        if path_is_equal_or_inside(target_norm, &vdb_norm)
+            || path_is_equal_or_inside(&vdb_norm, target_norm)
+        {
+            return Err(format!(
+                "安全拒绝：{flag} ({}) 不得指向或包含只读 --voice-db 路径",
+                raw_target.display()
+            ));
+        }
+    }
+
+    for root_norm in protected_roots {
+        if path_is_equal_or_inside(target_norm, root_norm) {
+            return Err(format!(
+                "安全拒绝：{flag} ({}) 位于只读微信源数据目录下，禁止写入",
+                raw_target.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn has_wechat_source_component(path: &Path) -> bool {
+    path.components().any(|comp| {
+        matches!(comp, Component::Normal(seg) if {
+            let s = seg.to_string_lossy();
+            s.eq_ignore_ascii_case("xwechat_files")
+                || s.eq_ignore_ascii_case("db_storage")
+                || s.eq_ignore_ascii_case("kvcomm")
+        })
+    })
+}
+
+fn path_is_equal_or_inside(candidate: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut c_comps = candidate.components();
+        let mut b_comps = base.components();
+        loop {
+            match (b_comps.next(), c_comps.next()) {
+                (None, _) => return true,
+                (Some(_), None) => return false,
+                (Some(b), Some(c)) => {
+                    if !b
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&c.as_os_str().to_string_lossy())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(base)
+    }
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return strip_win_verbatim_prefix(canon);
+    }
+
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            let mut out = strip_win_verbatim_prefix(canon_parent);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cleaned.push(p.as_os_str()),
+            Component::RootDir => cleaned.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = cleaned.pop();
+            }
+            Component::Normal(seg) => cleaned.push(seg),
+        }
+    }
+    cleaned
+}
+
+fn strip_win_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|err| format!("创建输出目录 {} 失败: {err}", parent.display()))?;
-    let tmp = output.with_extension("tmp");
-    let mut file =
-        File::create(&tmp).map_err(|err| format!("创建临时文件 {} 失败: {err}", tmp.display()))?;
-    file.write_all(bytes)
-        .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|err| format!("刷新临时文件 {} 失败: {err}", tmp.display()))?;
+    let file_name = output
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("decode_out");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+
+    let mut created = None;
+    for _ in 0..64_u8 {
+        let seq = DECODE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.{nanos}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!("排他创建临时文件 {} 失败: {err}", tmp_path.display()));
+            }
+        }
+    }
+
+    let Some((tmp, mut file)) = created else {
+        return Err(format!("分配唯一临时文件失败: {}", output.display()));
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时文件 {} 失败: {err}", tmp.display()));
+    }
     drop(file);
-    fs::rename(&tmp, output)
-        .map_err(|err| format!("原子落盘 {} 失败: {err}", output.display()))?;
+    if let Err(err) = fs::rename(&tmp, output) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子落盘 {} 失败: {err}", output.display()));
+    }
     Ok(())
 }
 
@@ -514,7 +763,8 @@ pub fn print_help() {
     println!("  --image <dat_path>       解密 V1 XOR / V2 AES / WxAM 图片容器");
     println!("  --wxid <wxid>            V2 密钥派生使用的账号 wxid");
     println!("  --kvcomm-dir <dir>       本机 kvcomm key_*.statistic 统计目录");
-    println!("  --keyset <json>          可选 KeySet JSON（提供离线 v2_media_key）");
+    println!("  --keyset-stdin           通过无回显/标准输入传入 KeySet JSON（提供离线 v2_media_key）");
+    println!("  --use-vault              从 accounts/<account_id>/vault.dpapi 读取已验真 KeySet");
     println!("  --sample <v2_sample_dat> 可选 V2 先验校验样本文件");
     println!("  --ffmpeg <ffmpeg_path>   可选本机 ffmpeg 可执行路径（用于 WxAM 解帧）");
     println!("  --thumb <thumb_path>     可选缩略图路径（WxAM 降级时回传）");
@@ -524,6 +774,6 @@ pub fn print_help() {
     println!("  --voice-db <path>        读取 media_*.db 目录或文件内嵌 SILK BLOB 并转 WAV");
     println!("  --voice-blobs            结合 --workspace --account 转码账号下全部语音 BLOB");
     println!("输出目标（二选一）:");
-    println!("  --out <path>             显式输出文件（或 --voice-db 的输出目录）");
+    println!("  --out <path>             显式输出文件（禁止覆盖源文件或写入微信源目录）");
     println!("  --workspace <dir> --account <id>  写入 accounts/<id>/media-cache/ 并哈希去重");
 }

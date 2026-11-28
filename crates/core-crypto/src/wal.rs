@@ -32,11 +32,10 @@ struct WalHeader {
     csum2: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ValidatedFrameMeta {
+struct ValidatedFrameData {
     frame_no: u32,
     pgno: u32,
-    page_offset: u64,
+    raw_page: Vec<u8>,
 }
 
 /// 累计计算 `SQLite` WAL 校验和（输入长度须为 8 字节倍数）。
@@ -63,7 +62,7 @@ pub fn wal_checksum(big_endian: bool, init: (u32, u32), data: &[u8]) -> (u32, u3
     (s0, s1)
 }
 
-/// 以只读方式解析 `-wal` 文件中已提交的事务帧，解密每帧页数据并覆写到已解密的临时明文库文件。
+/// 以只读方式单遍解析 `-wal` 文件中已提交的事务帧，直接解密已验证的同一份帧数据并覆写到临时明文库文件。
 ///
 /// 返回实际应用到临时明文库的已提交帧数（若无已提交事务则返回 `0`）。
 pub fn merge_wal_into_decrypted_file(
@@ -85,15 +84,13 @@ pub fn merge_wal_into_decrypted_file(
     let hdr = parse_wal_header(&mut reader, wal_path)?;
 
     let mut running_csum = (hdr.csum1, hdr.csum2);
-    let mut valid_frames: Vec<ValidatedFrameMeta> = Vec::new();
-    let mut committed_count: usize = 0;
+    let mut pending_tx: Vec<ValidatedFrameData> = Vec::new();
+    let mut committed_frames: Vec<ValidatedFrameData> = Vec::new();
     let mut committed_db_size: u32 = 0;
 
     let mut frame_hdr = [0_u8; WAL_FRAME_HEADER_SIZE];
     let mut page_buf = [0_u8; SQLCIPHER4_PAGE_SIZE];
     let mut frame_idx: u32 = 0;
-    let mut cursor_offset = u64::try_from(WAL_HEADER_SIZE)
-        .map_err(|err| CryptoError::InvalidWal(err.to_string()))?;
 
     loop {
         let hdr_read = read_up_to(&mut reader, &mut frame_hdr, wal_path)?;
@@ -126,56 +123,44 @@ pub fn merge_wal_into_decrypted_file(
         running_csum = next_csum;
         frame_idx = frame_idx.saturating_add(1);
 
-        let page_offset = cursor_offset + u64::try_from(WAL_FRAME_HEADER_SIZE).unwrap_or(24);
-        valid_frames.push(ValidatedFrameMeta {
+        pending_tx.push(ValidatedFrameData {
             frame_no: frame_idx,
             pgno,
-            page_offset,
+            raw_page: page_buf.to_vec(),
         });
 
         if db_size > 0 {
-            committed_count = valid_frames.len();
+            committed_frames.append(&mut pending_tx);
             committed_db_size = db_size;
         }
-
-        cursor_offset += u64::try_from(WAL_FRAME_HEADER_SIZE + SQLCIPHER4_PAGE_SIZE)
-            .map_err(|err| CryptoError::InvalidWal(err.to_string()))?;
     }
 
-    if committed_count == 0 {
+    if committed_frames.is_empty() {
         return Ok(0);
     }
 
     let mut plain_page = [0_u8; SQLCIPHER4_PAGE_SIZE];
-    let mut wal_file = reader.into_inner();
     let page_size_u64 = u64::try_from(SQLCIPHER4_PAGE_SIZE)
         .map_err(|err| CryptoError::InvalidWal(err.to_string()))?;
 
-    for meta in &valid_frames[..committed_count] {
-        wal_file
-            .seek(SeekFrom::Start(meta.page_offset))
-            .map_err(|err| CryptoError::io(format!("定位 WAL 帧失败: {}", wal_path.display()), &err))?;
-        wal_file
-            .read_exact(&mut page_buf)
-            .map_err(|err| CryptoError::io(format!("读取 WAL 帧页失败: {}", wal_path.display()), &err))?;
-
-        decrypt_page_into(derived, &page_buf, meta.pgno, &mut plain_page).map_err(|err| {
+    for frame in &committed_frames {
+        decrypt_page_into(derived, &frame.raw_page, frame.pgno, &mut plain_page).map_err(|err| {
             match err {
                 CryptoError::HmacMismatch | CryptoError::PageHmacMismatch { .. } => {
                     CryptoError::WalFrameHmacMismatch {
-                        frame_no: meta.frame_no,
-                        page_no: meta.pgno,
+                        frame_no: frame.frame_no,
+                        page_no: frame.pgno,
                     }
                 }
                 other => other,
             }
         })?;
 
-        if meta.pgno == 1 {
+        if frame.pgno == 1 {
             plain_page[..SALT_SIZE].copy_from_slice(SQLITE_HEADER_MAGIC);
         }
 
-        let target_offset = u64::from(meta.pgno - 1) * page_size_u64;
+        let target_offset = u64::from(frame.pgno - 1) * page_size_u64;
         tmp_db_file
             .seek(SeekFrom::Start(target_offset))
             .map_err(|err| CryptoError::io("定位临时明文库页失败", &err))?;
@@ -189,7 +174,7 @@ pub fn merge_wal_into_decrypted_file(
         .set_len(final_len)
         .map_err(|err| CryptoError::io("调整临时明文库尺寸至 WAL db_size 失败", &err))?;
 
-    Ok(committed_count)
+    Ok(committed_frames.len())
 }
 
 fn parse_wal_header(reader: &mut BufReader<File>, wal_path: &Path) -> Result<WalHeader, CryptoError> {

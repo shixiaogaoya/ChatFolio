@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::cache::write_bytes_atomic;
+use crate::cache::{ensure_output_differs_from_input, write_bytes_atomic};
 use crate::error::MediaError;
 use crate::silk_ffi::SilkDecoder;
 use crate::{DecodeOutcome, MediaKind};
@@ -118,6 +118,7 @@ pub fn decode_silk_bytes_to_wav_bytes(silk: &[u8]) -> Result<Vec<u8>, MediaError
 
 /// 文件入口：只读读取本地 `SILK v3` 文件并原子写入标准 24kHz/16-bit 单声道 `WAV`。
 pub fn decode_silk_file_to_wav_file(input: &Path, output: &Path) -> Result<DecodeOutcome, MediaError> {
+    ensure_output_differs_from_input(input, output)?;
     let silk_bytes =
         fs::read(input).map_err(|err| MediaError::io(format!("读取 SILK 文件 {}", input.display()), &err))?;
     let wav_bytes = decode_silk_bytes_to_wav_bytes(&silk_bytes)?;

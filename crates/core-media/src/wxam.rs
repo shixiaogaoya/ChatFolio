@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::WXAM_HEADER_PREFIX;
+use crate::cache::ensure_output_differs_from_input;
 use crate::error::MediaError;
 use crate::{DecodeOutcome, MediaKind};
 
@@ -279,6 +280,7 @@ pub fn decode_wxam_file(
     output: &Path,
     options: &WxamDecodeOptions,
 ) -> Result<DecodeOutcome, MediaError> {
+    ensure_output_differs_from_input(input, output)?;
     if !input.is_file() {
         return Ok(fallback_outcome(
             options,

@@ -1,9 +1,10 @@
 //! 账号隔离媒体缓存（`accounts/<account_id>/media-cache/`），支持内容 `SHA-256` 去重与原子写入。
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -227,38 +228,142 @@ fn validate_account_id(account_id: &str) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// 生成同目录下的唯一临时文件路径，用于 `.tmp -> rename` 原子写入。
-pub(crate) fn unique_tmp_path(target: &Path) -> PathBuf {
+/// 规范化解析绝对/相对路径（优先解析最深现存祖先目录），用于安全比对输入与输出是否指向同一目标。
+pub(crate) fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return strip_win_verbatim_prefix(canon);
+    }
+
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            let mut out = strip_win_verbatim_prefix(canon_parent);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+
+    lexical_clean_path(&abs)
+}
+
+fn strip_win_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// 拒绝向输入源文件同一路径写入解密/转码输出，防止覆盖微信原件或本地音视频源文件。
+pub(crate) fn ensure_output_differs_from_input(
+    input: &Path,
+    output: &Path,
+) -> Result<(), MediaError> {
+    let in_norm = normalize_path_for_compare(input);
+    let out_norm = normalize_path_for_compare(output);
+    #[cfg(windows)]
+    let same = in_norm
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&out_norm.to_string_lossy());
+    #[cfg(not(windows))]
+    let same = in_norm == out_norm;
+
+    if same {
+        return Err(MediaError::OutputConflictsWithSource {
+            input_path: input.display().to_string(),
+            output_path: output.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// 在同目录排他创建唯一临时文件（`create_new(true)`），避免并发写入共享固定 `.tmp`。
+pub(crate) fn create_exclusive_temp_file(
+    target: &Path,
+    label: &str,
+) -> Result<(PathBuf, File), MediaError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|err| MediaError::io(format!("创建输出目录 {}", parent.display()), &err))?;
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("media");
-    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    parent.join(format!(".{file_name}.tmp.{pid}.{seq}"))
-}
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
 
-/// 将字节内容通过同目录 `.tmp -> rename` 原子写入目标路径。
-pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), MediaError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|err| MediaError::io(format!("创建输出目录 {}", parent.display()), &err))?;
-    let tmp_path = unique_tmp_path(target);
-
-    {
-        let mut tmp_file = File::create(&tmp_path).map_err(|err| {
-            MediaError::io(format!("创建临时文件 {}", tmp_path.display()), &err)
-        })?;
-        if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush()) {
-            drop(tmp_file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(MediaError::io(
-                format!("写入临时文件 {}", tmp_path.display()),
-                &err,
-            ));
+    for _ in 0..64_u8 {
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{label}.{pid}.{seq}.{nanos}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(MediaError::io(
+                    format!("排他创建临时文件 {}", candidate.display()),
+                    &err,
+                ));
+            }
         }
     }
+
+    Err(MediaError::Io {
+        context: format!("排他创建临时文件 {}", target.display()),
+        message: "重试分配唯一临时文件名次数耗尽".to_owned(),
+    })
+}
+
+/// 将字节内容通过排他唯一 `.tmp -> rename` 原子写入目标路径。
+pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), MediaError> {
+    let (tmp_path, mut tmp_file) = create_exclusive_temp_file(target, "cache")?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MediaError::io(
+            format!("写入临时文件 {}", tmp_path.display()),
+            &err,
+        ));
+    }
+    drop(tmp_file);
 
     if let Err(err) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);

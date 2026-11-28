@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
@@ -65,6 +66,8 @@ impl DecryptAccountOptions {
         self.account_dir.join("manifest.json")
     }
 }
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 单个数据库的增量清单记录，同时追踪源 `.db` 与同名 `-wal` 大小及修改时间。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,19 +134,41 @@ impl DecryptManifest {
         serde_json::from_str(&text).map_err(|err| CryptoError::JsonError(err.to_string()))
     }
 
-    /// 以 `.tmp` + 原子重命名方式保存 `manifest.json`。
+    /// 以排他临时文件 + 原子重命名方式保存 `manifest.json`。
     pub fn save_atomic(&self, path: &Path) -> Result<(), CryptoError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| CryptoError::io(format!("创建目录失败: {}", parent.display()), &err))?;
         }
-        let tmp_path = temp_sibling_path(path, "tmp");
-        let serialized = serde_json::to_string_pretty(self)
-            .map_err(|err| CryptoError::JsonError(err.to_string()))?;
-        fs::write(&tmp_path, serialized)
-            .map_err(|err| CryptoError::io(format!("写入临时 manifest 失败: {}", tmp_path.display()), &err))?;
-        fs::rename(&tmp_path, path)
-            .map_err(|err| CryptoError::io(format!("原子替换 manifest 失败: {}", path.display()), &err))?;
+        let (tmp_path, mut tmp_file) = create_exclusive_temp_file(path, "manifest")?;
+        let serialized = match serde_json::to_string_pretty(self) {
+            Ok(text) => text,
+            Err(err) => {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CryptoError::JsonError(err.to_string()));
+            }
+        };
+        if let Err(err) = tmp_file
+            .write_all(serialized.as_bytes())
+            .and_then(|()| tmp_file.flush())
+            .and_then(|()| tmp_file.sync_all())
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CryptoError::io(
+                format!("写入临时 manifest 失败: {}", tmp_path.display()),
+                &err,
+            ));
+        }
+        drop(tmp_file);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CryptoError::io(
+                format!("原子替换 manifest 失败: {}", path.display()),
+                &err,
+            ));
+        }
         Ok(())
     }
 }
@@ -176,11 +201,12 @@ pub struct DecryptSummary {
     pub entries: Vec<DbDecryptOutcome>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SourceMetadataSnapshot {
     db_byte_len: u64,
     db_modified_secs: u64,
     db_modified_nanos: u32,
+    wal_exists: bool,
     wal_byte_len: u64,
     wal_modified_secs: u64,
     wal_modified_nanos: u32,
@@ -212,7 +238,8 @@ pub fn decrypt_database(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown.db");
-    decrypt_database_with_label(source_db, target_db, key, rel_display)
+    let (stats, _) = decrypt_database_with_label(source_db, target_db, key, rel_display)?;
+    Ok(stats)
 }
 
 fn decrypt_database_with_label(
@@ -220,7 +247,8 @@ fn decrypt_database_with_label(
     target_db: &Path,
     key: &KeyHex,
     rel_label: &str,
-) -> Result<DecryptDbStats, CryptoError> {
+) -> Result<(DecryptDbStats, SourceMetadataSnapshot), CryptoError> {
+    let before_snapshot = capture_source_snapshot(source_db)?;
     let src_file = File::open(source_db)
         .map_err(|err| CryptoError::io(format!("只读打开源库失败: {}", source_db.display()), &err))?;
     let src_len_u64 = src_file
@@ -240,8 +268,15 @@ fn decrypt_database_with_label(
             .map_err(|err| CryptoError::io(format!("创建目标目录失败: {}", parent.display()), &err))?;
     }
 
-    let tmp_path = temp_sibling_path(target_db, "tmp");
-    let result = decrypt_to_temp_and_verify(src_file, source_db, &tmp_path, key, rel_label);
+    let (tmp_path, tmp_file) = create_exclusive_temp_file(target_db, "db")?;
+    let result = decrypt_to_temp_and_verify(
+        src_file,
+        source_db,
+        tmp_file,
+        &tmp_path,
+        key,
+        rel_label,
+    );
     let stats = match result {
         Ok(stats) => stats,
         Err(err) => {
@@ -249,6 +284,20 @@ fn decrypt_database_with_label(
             return Err(err);
         }
     };
+
+    let after_snapshot = match capture_source_snapshot(source_db) {
+        Ok(snap) => snap,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if after_snapshot != before_snapshot {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CryptoError::SourceModifiedDuringDecrypt {
+            rel_path: rel_label.to_owned(),
+        });
+    }
 
     if let Err(err) = fs::rename(&tmp_path, target_db) {
         let _ = fs::remove_file(&tmp_path);
@@ -258,12 +307,13 @@ fn decrypt_database_with_label(
         ));
     }
 
-    Ok(stats)
+    Ok((stats, before_snapshot))
 }
 
 fn decrypt_to_temp_and_verify(
     src_file: File,
     source_db: &Path,
+    tmp_file: File,
     tmp_path: &Path,
     key: &KeyHex,
     rel_label: &str,
@@ -279,8 +329,6 @@ fn decrypt_to_temp_and_verify(
         })?;
     let derived = DerivedDbKeys::derive(key, &salt);
 
-    let tmp_file = File::create(tmp_path)
-        .map_err(|err| CryptoError::io(format!("创建临时明文库失败: {}", tmp_path.display()), &err))?;
     let mut writer = BufWriter::new(tmp_file);
     let mut plain_buf = [0_u8; SQLCIPHER4_PAGE_SIZE];
 
@@ -430,7 +478,7 @@ fn execute_parallel_decrypt_tasks(
     tasks
         .into_par_iter()
         .map(|(task, key)| {
-            let stats = decrypt_database_with_label(
+            let (stats, verified_snapshot) = decrypt_database_with_label(
                 &task.source_db,
                 &task.target_db,
                 key,
@@ -438,12 +486,12 @@ fn execute_parallel_decrypt_tasks(
             )?;
             let entry = ManifestEntry {
                 relative_path: task.rel_path.clone(),
-                db_byte_len: task.snapshot.db_byte_len,
-                db_modified_secs: task.snapshot.db_modified_secs,
-                db_modified_nanos: task.snapshot.db_modified_nanos,
-                wal_byte_len: task.snapshot.wal_byte_len,
-                wal_modified_secs: task.snapshot.wal_modified_secs,
-                wal_modified_nanos: task.snapshot.wal_modified_nanos,
+                db_byte_len: verified_snapshot.db_byte_len,
+                db_modified_secs: verified_snapshot.db_modified_secs,
+                db_modified_nanos: verified_snapshot.db_modified_nanos,
+                wal_byte_len: verified_snapshot.wal_byte_len,
+                wal_modified_secs: verified_snapshot.wal_modified_secs,
+                wal_modified_nanos: verified_snapshot.wal_modified_nanos,
                 page_count: stats.page_count,
                 wal_frames_applied: stats.wal_frames_applied,
             };
@@ -507,17 +555,19 @@ fn capture_source_snapshot(source_db: &Path) -> Result<SourceMetadataSnapshot, C
     let (db_secs, db_nanos) = modified_timestamp(&db_meta);
 
     let wal_path = wal_path_for(source_db);
-    let (wal_byte_len, wal_secs, wal_nanos) = if let Ok(wal_meta) = fs::metadata(&wal_path) {
-        let (secs, nanos) = modified_timestamp(&wal_meta);
-        (wal_meta.len(), secs, nanos)
-    } else {
-        (0, 0, 0)
-    };
+    let (wal_exists, wal_byte_len, wal_secs, wal_nanos) =
+        if let Ok(wal_meta) = fs::metadata(&wal_path) {
+            let (secs, nanos) = modified_timestamp(&wal_meta);
+            (true, wal_meta.len(), secs, nanos)
+        } else {
+            (false, 0, 0, 0)
+        };
 
     Ok(SourceMetadataSnapshot {
         db_byte_len: db_meta.len(),
         db_modified_secs: db_secs,
         db_modified_nanos: db_nanos,
+        wal_exists,
         wal_byte_len,
         wal_modified_secs: wal_secs,
         wal_modified_nanos: wal_nanos,
@@ -598,11 +648,41 @@ pub fn verify_decrypted_sqlite_smoke(db_path: &Path, rel_label: &str) -> Result<
     Ok(())
 }
 
-fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = OsString::from(path.as_os_str());
-    os.push(".");
-    os.push(suffix);
-    PathBuf::from(os)
+fn create_exclusive_temp_file(target: &Path, label: &str) -> Result<(PathBuf, File), CryptoError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("memotrace");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+
+    for _ in 0..64_u8 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{label}.{pid}.{seq}.{nanos}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(CryptoError::io(
+                    format!("排他创建临时文件失败: {}", candidate.display()),
+                    &err,
+                ));
+            }
+        }
+    }
+
+    Err(CryptoError::Io {
+        context: format!("排他创建临时文件失败: {}", target.display()),
+        message: "重试分配唯一临时文件名次数耗尽".to_owned(),
+    })
 }
 
 fn read_exact_page(

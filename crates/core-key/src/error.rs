@@ -51,11 +51,10 @@ pub enum KeyError {
         provider_id: String,
         timeout_ms: u64,
     },
-    /// 外部 `KeyProvider` 子进程返回非零退出码。
+    /// 外部 `KeyProvider` 子进程返回非零退出码（严禁转发原始 stderr 以防泄露候选密钥）。
     ProviderNonZeroExit {
         provider_id: String,
         exit_code: Option<i32>,
-        stderr_summary: String,
     },
     /// 外部 `KeyProvider` 明确返回失败响应或非法 JSON 响应。
     ProviderRejected {
@@ -233,10 +232,9 @@ impl KeyError {
             Self::ProviderNonZeroExit {
                 provider_id,
                 exit_code,
-                stderr_summary,
             } => write!(
                 f,
-                "[PROVIDER_NON_ZERO_EXIT] 外部 KeyProvider ({provider_id}) 异常退出（code={exit_code:?}）：{stderr_summary}"
+                "[PROVIDER_NON_ZERO_EXIT] 外部 KeyProvider ({provider_id}) 异常退出（code={exit_code:?}）"
             ),
             Self::ProviderRejected {
                 provider_id,

@@ -36,6 +36,7 @@ pub use verify::{
     VerifiedKeySetReport, discover_db_files, find_anchor_db, verify_keyset_against_db_storage,
     verify_single_db_file,
 };
+pub use win32_ffi::{read_secret_all_from_stdin, read_secret_line_from_stdin};
 
 #[cfg(test)]
 mod tests {
