@@ -15,4 +15,5 @@
 ## 3. 静态门禁与本机微信 4.2.0.13 + 系统 ffmpeg 真机验收
 
 - [x] 3.1 通过 `openspec validate --all --strict --no-interactive`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `cargo run -p memotrace-cli -- doctor`
-- [x] 3.2 在独立临时工作目录完成本机微信 `4.2.0.13` + 系统 `ffmpeg` 的 M0 剩余 3 项真机验收（`scan-key` + `vault.dpapi`、`decrypt` 全库 + `-wal` + 增量跳过、`decode-media` V2/WxAM/语音 BLOB）并清理临时目录，同步勾选 `add-key-provider` 3.3、`add-db-decrypt` 3.2 与 `add-media-decode` 4.2
+- [x] 3.2 在独立临时工作目录完成本机微信 `4.2.0.13` + 系统 `ffmpeg` 的 M0 真机部分验收（`scan-key` + `vault.dpapi`、`decrypt` 全库（`wal_frames_applied=0`，`-wal` 合并仅由合成单测覆盖）+ 增量跳过、`decode-media` V2/WxAM/语音 BLOB）并清理临时目录，同步勾选 `add-key-provider` 3.3、`add-db-decrypt` 3.2（`4.2.0.13`）与 `add-media-decode` 4.2
+- [ ] 3.3 在存在待合并已提交帧（`wal_frames_applied>0`）的真机源库上完成 `-wal` 帧合并解密验证
