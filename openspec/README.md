@@ -26,6 +26,7 @@
 | [add-key-provider](./changes/add-key-provider/proposal.md) | M0 核心底座 | `key-provider` | `core-key` `KeySet` 模型（单主/Per-DB/离线 V2 兜底）、只读扫 Key、HMAC 自检、DPAPI 缓存与 `providers/` `stdin`/`stdout` JSON 协议 | 进行中 |
 | [add-message-db](./changes/add-message-db/proposal.md) | M0 核心底座 | `message-db` | `core-db` 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`、Zstd/XML 解码、`Emoji`/`MergedForward`/只读卡片与游标接口 | 进行中 |
 | [add-media-decode](./changes/add-media-decode/proposal.md) | M0 核心底座 | `media-decode` | `core-media` V1/动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包降级与内嵌 SILK v3 双入口转 WAV | 进行中 |
+| [fix-v42-key](./changes/fix-v42-key/proposal.md) | M0 核心底座 | `sqlcipher-decrypt`、`key-provider` | `core-crypto` 增加 `raw_enc_key` 直解与 `passphrase` 双模式兼容，`core-key` 增加纯 `0x0410` 只读微信 4.1.10+/4.2 `Config.Cipher` 对象链规则表 | 进行中 |
 | `init-ci` | M0 核心底座 | — | CI 自动执行 OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 规划中 |
 | `init-tauri-shell` | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与 `config.json` 持久化 | 规划中 |
 | `add-setup-wizard` | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 引导初始化界面、本机多账号切换、手动指定离线 `xwechat_files` 目录+手填密钥导入与错误诊断 | 规划中 |

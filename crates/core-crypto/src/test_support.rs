@@ -112,10 +112,29 @@ pub fn encrypt_page(
     Ok(out)
 }
 
-/// 将整个明文 `SQLite`（页对齐且 `reserve = 80`）加密为 `SQLCipher` 4 数据库字节。
+/// 将整个明文 `SQLite`（页对齐且 `reserve = 80`）加密为 `SQLCipher` 4 数据库字节（`Passphrase` 模式）。
 pub fn encrypt_sqlite_bytes(
     plain_db: &[u8],
     key: &KeyHex,
+    salt: [u8; SALT_SIZE],
+) -> Result<Vec<u8>, CryptoError> {
+    let derived = DerivedDbKeys::derive_from_passphrase(key, &salt);
+    encrypt_sqlite_bytes_with_derived(plain_db, &derived, salt)
+}
+
+/// 将整个明文 `SQLite` 直接使用 `raw_enc_key` 加密为 `SQLCipher` 4 数据库字节。
+pub fn encrypt_sqlite_bytes_with_raw_enc_key(
+    plain_db: &[u8],
+    raw_enc_key: &KeyHex,
+    salt: [u8; SALT_SIZE],
+) -> Result<Vec<u8>, CryptoError> {
+    let derived = DerivedDbKeys::from_raw_enc_key(raw_enc_key, &salt);
+    encrypt_sqlite_bytes_with_derived(plain_db, &derived, salt)
+}
+
+fn encrypt_sqlite_bytes_with_derived(
+    plain_db: &[u8],
+    derived: &DerivedDbKeys,
     salt: [u8; SALT_SIZE],
 ) -> Result<Vec<u8>, CryptoError> {
     validate_first_page_len(plain_db.len())?;
@@ -125,7 +144,6 @@ pub fn encrypt_sqlite_bytes(
         });
     }
 
-    let derived = DerivedDbKeys::derive(key, &salt);
     let mut encrypted = Vec::with_capacity(plain_db.len());
 
     let (chunks, _) = plain_db.as_chunks::<SQLCIPHER4_PAGE_SIZE>();
@@ -134,18 +152,41 @@ pub fn encrypt_sqlite_bytes(
             actual_bytes: plain_db.len(),
         })?;
         let iv = deterministic_iv(page_no, &salt);
-        let enc_page = encrypt_page(&derived, chunk, page_no, &salt, iv)?;
+        let enc_page = encrypt_page(derived, chunk, page_no, &salt, iv)?;
         encrypted.extend_from_slice(&enc_page);
     }
 
     Ok(encrypted)
 }
 
-/// 生成合成 `SQLCipher` 4 加密库并写入 `dest_path`。
+/// 生成合成 `SQLCipher` 4 加密库并写入 `dest_path`（`Passphrase` 模式）。
 pub fn write_synthetic_encrypted_db(
     scratch_dir: &Path,
     dest_path: &Path,
     key: &KeyHex,
+    salt: [u8; SALT_SIZE],
+    statements: &[&str],
+) -> Result<Vec<u8>, CryptoError> {
+    let derived = DerivedDbKeys::derive_from_passphrase(key, &salt);
+    write_synthetic_encrypted_db_with_derived(scratch_dir, dest_path, &derived, salt, statements)
+}
+
+/// 使用 `raw_enc_key` 直接加密合成 `SQLCipher` 4 数据库并写入 `dest_path`。
+pub fn write_synthetic_raw_key_encrypted_db(
+    scratch_dir: &Path,
+    dest_path: &Path,
+    raw_enc_key: &KeyHex,
+    salt: [u8; SALT_SIZE],
+    statements: &[&str],
+) -> Result<Vec<u8>, CryptoError> {
+    let derived = DerivedDbKeys::from_raw_enc_key(raw_enc_key, &salt);
+    write_synthetic_encrypted_db_with_derived(scratch_dir, dest_path, &derived, salt, statements)
+}
+
+fn write_synthetic_encrypted_db_with_derived(
+    scratch_dir: &Path,
+    dest_path: &Path,
+    derived: &DerivedDbKeys,
     salt: [u8; SALT_SIZE],
     statements: &[&str],
 ) -> Result<Vec<u8>, CryptoError> {
@@ -157,7 +198,7 @@ pub fn write_synthetic_encrypted_db(
             .unwrap_or("sample")
     );
     let plain = build_plaintext_sqlite_with_reserve(scratch_dir, &temp_name, statements)?;
-    let encrypted = encrypt_sqlite_bytes(&plain, key, salt)?;
+    let encrypted = encrypt_sqlite_bytes_with_derived(&plain, derived, salt)?;
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| CryptoError::io("创建合成加密库目录失败", &err))?;
@@ -180,7 +221,7 @@ pub struct SyntheticWalFrame {
     pub plain_page: Vec<u8>,
 }
 
-/// 使用指定密钥与主库 `salt` 构造合法的加密 `SQLite` `-wal` 文件字节流。
+/// 使用指定 `Passphrase` 密钥与主库 `salt` 构造合法的加密 `SQLite` `-wal` 文件字节流。
 pub fn build_encrypted_wal(
     key: &KeyHex,
     db_salt: &[u8; SALT_SIZE],
@@ -189,7 +230,45 @@ pub fn build_encrypted_wal(
     big_endian_cksum: bool,
     frames: &[SyntheticWalFrame],
 ) -> Result<Vec<u8>, CryptoError> {
-    let derived = DerivedDbKeys::derive(key, db_salt);
+    let derived = DerivedDbKeys::derive_from_passphrase(key, db_salt);
+    build_encrypted_wal_with_derived(
+        &derived,
+        db_salt,
+        wal_salts,
+        checkpoint_seq,
+        big_endian_cksum,
+        frames,
+    )
+}
+
+/// 使用指定 `raw_enc_key` 与主库 `salt` 构造合法的加密 `SQLite` `-wal` 文件字节流。
+pub fn build_encrypted_wal_with_raw_enc_key(
+    raw_enc_key: &KeyHex,
+    db_salt: &[u8; SALT_SIZE],
+    wal_salts: (u32, u32),
+    checkpoint_seq: u32,
+    big_endian_cksum: bool,
+    frames: &[SyntheticWalFrame],
+) -> Result<Vec<u8>, CryptoError> {
+    let derived = DerivedDbKeys::from_raw_enc_key(raw_enc_key, db_salt);
+    build_encrypted_wal_with_derived(
+        &derived,
+        db_salt,
+        wal_salts,
+        checkpoint_seq,
+        big_endian_cksum,
+        frames,
+    )
+}
+
+fn build_encrypted_wal_with_derived(
+    derived: &DerivedDbKeys,
+    db_salt: &[u8; SALT_SIZE],
+    wal_salts: (u32, u32),
+    checkpoint_seq: u32,
+    big_endian_cksum: bool,
+    frames: &[SyntheticWalFrame],
+) -> Result<Vec<u8>, CryptoError> {
     let magic = if big_endian_cksum {
         WAL_MAGIC_BE
     } else {
@@ -215,7 +294,7 @@ pub fn build_encrypted_wal(
     for (idx, frame) in frames.iter().enumerate() {
         let iv_seed = u32::try_from(idx + 1).unwrap_or(1).wrapping_add(100);
         let iv = deterministic_iv(frame.pgno.wrapping_add(iv_seed), db_salt);
-        let enc_page = encrypt_page(&derived, &frame.plain_page, frame.pgno, db_salt, iv)?;
+        let enc_page = encrypt_page(derived, &frame.plain_page, frame.pgno, db_salt, iv)?;
 
         let mut fhdr = [0_u8; WAL_FRAME_HEADER_SIZE];
         fhdr[0..4].copy_from_slice(&frame.pgno.to_be_bytes());

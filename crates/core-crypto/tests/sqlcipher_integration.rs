@@ -4,13 +4,17 @@ use std::fs;
 use std::path::Path;
 
 use memotrace_core_crypto::test_support::{
-    SyntheticWalFrame, build_encrypted_wal, build_plaintext_sqlite_with_reserve,
-    encrypt_sqlite_bytes, write_synthetic_encrypted_db,
+    SyntheticWalFrame, build_encrypted_wal, build_encrypted_wal_with_raw_enc_key,
+    build_plaintext_sqlite_with_reserve, encrypt_sqlite_bytes,
+    encrypt_sqlite_bytes_with_raw_enc_key, write_synthetic_encrypted_db,
+    write_synthetic_raw_key_encrypted_db,
 };
 use memotrace_core_crypto::{
-    CryptoError, DecryptAccountOptions, KeyHex, KeySet, KeyVerifyStatus, OfflineV2MediaKey,
-    SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC, decrypt_account, decrypt_database,
-    verify_decrypted_sqlite_smoke, verify_first_page, verify_first_page_file, wal_path_for,
+    CryptoError, DecryptAccountOptions, KeyHex, KeyMode, KeySet, KeyVerifyStatus,
+    OfflineV2MediaKey, ResolvedKeyMode, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC,
+    decrypt_account, decrypt_database, verify_decrypted_sqlite_smoke, verify_first_page,
+    verify_first_page_file, verify_first_page_file_with_mode, verify_first_page_with_mode,
+    wal_path_for,
 };
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -676,4 +680,279 @@ fn query_first_label(db_path: &Path) -> Result<String, Box<dyn std::error::Error
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let label: String = conn.query_row("SELECT label FROM items WHERE id = 1;", [], |r| r.get(0))?;
     Ok(label)
+}
+
+#[test]
+fn raw_enc_key_direct_decrypt_with_wal_and_strict_mode_isolation() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+
+    let raw_key_auto = KeyHex::from_hex(MASTER_HEX)?;
+    let raw_key_explicit = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let pass_key_only = KeyHex::from_passphrase_hex(MASTER_HEX)?;
+    let salt = [0x88_u8; 16];
+
+    let src_raw_db = tmp.path().join("raw_v42.db");
+    write_synthetic_raw_key_encrypted_db(
+        &scratch,
+        &src_raw_db,
+        &raw_key_explicit,
+        salt,
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'raw_base');",
+        ],
+    )?;
+
+    // 验证首页双模式判定：RawEncKey 与 Auto 均命中 RawEncKey，Passphrase 严格拒绝
+    assert_eq!(
+        verify_first_page_file_with_mode(&raw_key_explicit, &src_raw_db)?,
+        Some(ResolvedKeyMode::RawEncKey)
+    );
+    assert_eq!(
+        verify_first_page_file_with_mode(&raw_key_auto, &src_raw_db)?,
+        Some(ResolvedKeyMode::RawEncKey)
+    );
+    assert_eq!(
+        verify_first_page_file(&pass_key_only, &src_raw_db)?,
+        KeyVerifyStatus::Rejected
+    );
+
+    // 构造同样用 raw_enc_key 加密的 -wal 帧
+    let updated_plain = build_plaintext_sqlite_with_reserve(
+        &scratch,
+        "raw_updated.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'raw_wal_merged');",
+        ],
+    )?;
+    let total_pages = u32::try_from(updated_plain.len() / SQLCIPHER4_PAGE_SIZE)?;
+    let frames: Vec<SyntheticWalFrame> = (1..=total_pages)
+        .map(|p| {
+            let start = usize::try_from(p - 1).unwrap_or(0) * SQLCIPHER4_PAGE_SIZE;
+            SyntheticWalFrame {
+                pgno: p,
+                db_size: if p == total_pages { total_pages } else { 0 },
+                plain_page: updated_plain[start..start + SQLCIPHER4_PAGE_SIZE].to_vec(),
+            }
+        })
+        .collect();
+    let wal_bytes =
+        build_encrypted_wal_with_raw_enc_key(&raw_key_explicit, &salt, (21, 22), 1, false, &frames)?;
+    fs::write(wal_path_for(&src_raw_db), wal_bytes)?;
+
+    // 显式 RawEncKey 与 Auto 模式均应完整解密主库并合并 WAL
+    let dst_explicit = tmp.path().join("out_explicit.db");
+    let stats = decrypt_database(&src_raw_db, &dst_explicit, &raw_key_explicit)?;
+    assert_eq!(stats.wal_frames_applied, usize::try_from(total_pages)?);
+    assert_eq!(query_first_label(&dst_explicit)?, "raw_wal_merged");
+
+    let dst_auto = tmp.path().join("out_auto.db");
+    let stats_auto = decrypt_database(&src_raw_db, &dst_auto, &raw_key_auto)?;
+    assert_eq!(stats_auto.wal_frames_applied, usize::try_from(total_pages)?);
+    assert_eq!(query_first_label(&dst_auto)?, "raw_wal_merged");
+
+    // Passphrase 显式模式绝不可误解 raw_enc_key 库，也不得产出残缺文件
+    let dst_bad = tmp.path().join("out_bad.db");
+    assert_eq!(
+        decrypt_database(&src_raw_db, &dst_bad, &pass_key_only),
+        Err(CryptoError::HmacMismatch)
+    );
+    assert!(!dst_bad.exists());
+
+    // 反向隔离：传统 Passphrase 加密库，RawEncKey 显式模式必须拒绝，Auto 模式应回退 Passphrase 成功
+    let src_pass_db = tmp.path().join("pass_v40.db");
+    let pass_plain = build_plaintext_sqlite_with_reserve(
+        &scratch,
+        "pass.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'passphrase_ok');",
+        ],
+    )?;
+    let pass_enc = encrypt_sqlite_bytes(&pass_plain, &pass_key_only, [0x19_u8; 16])?;
+    fs::write(&src_pass_db, pass_enc)?;
+    let pass_p0 = fs::read(&src_pass_db)?;
+    assert_eq!(
+        verify_first_page_with_mode(&raw_key_explicit, &pass_p0)?,
+        None
+    );
+    assert_eq!(
+        verify_first_page_with_mode(&raw_key_auto, &pass_p0)?,
+        Some(ResolvedKeyMode::Passphrase)
+    );
+    let dst_pass = tmp.path().join("out_pass.db");
+    decrypt_database(&src_pass_db, &dst_pass, &raw_key_auto)?;
+    assert_eq!(query_first_label(&dst_pass)?, "passphrase_ok");
+    Ok(())
+}
+
+#[test]
+fn key_set_mixed_modes_json_roundtrip_and_parallel_decrypt() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp.path().join("db_storage");
+    let workspace = tmp.path().join("workspace");
+
+    let master_pass = KeyHex::from_passphrase_hex(MASTER_HEX)?;
+    let per_db_raw = KeyHex::from_raw_enc_hex(ALT_HEX)?;
+
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("contact/contact.db"),
+        &master_pass,
+        [0x11_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'contact_pass');",
+        ],
+    )?;
+    write_synthetic_raw_key_encrypted_db(
+        &scratch,
+        &db_storage.join("message/message_0.db"),
+        &per_db_raw,
+        [0x22_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'message_raw_v42');",
+        ],
+    )?;
+
+    let mut key_set = KeySet::with_master_key(master_pass);
+    key_set.insert_db_key("message/message_0.db", per_db_raw);
+
+    let json = key_set.to_json_zeroizing()?;
+    assert!(json.contains("\"master_key_mode\": \"passphrase\""));
+    assert!(json.contains("\"raw_enc_key\""));
+
+    let reparsed = KeySet::from_json_str(&json)?;
+    assert!(!format!("{reparsed:?}").contains(&MASTER_HEX[..16]));
+    assert_eq!(reparsed, key_set);
+    assert_eq!(
+        reparsed.master_key.as_ref().map(KeyHex::mode),
+        Some(KeyMode::Passphrase)
+    );
+    assert_eq!(
+        reparsed
+            .resolve_for_db("message/message_0.db")
+            .map(KeyHex::mode),
+        Some(KeyMode::RawEncKey)
+    );
+
+    // 并行增量解密混合模式账号
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "mixed_acc");
+    let summary = decrypt_account(&opts, &reparsed)?;
+    assert_eq!(summary.total_found, 2);
+    assert_eq!(summary.decrypted, 2);
+    assert_eq!(
+        query_first_label(&opts.target_db_dir().join("contact/contact.db"))?,
+        "contact_pass"
+    );
+    assert_eq!(
+        query_first_label(&opts.target_db_dir().join("message/message_0.db"))?,
+        "message_raw_v42"
+    );
+
+    // 验证 encrypt_sqlite_bytes_with_raw_enc_key 对齐检查
+    assert!(encrypt_sqlite_bytes_with_raw_enc_key(&[0_u8; 512], &KeyHex::from_raw_enc_hex(ALT_HEX)?, [0_u8; 16]).is_err());
+    Ok(())
+}
+
+#[test]
+fn smoke_check_handles_proprietary_fts5_tokenizer_while_checking_real_tables() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+
+    let plain_path = scratch.join("fts_plain.sqlite");
+    let _initial = build_plaintext_sqlite_with_reserve(
+        &scratch,
+        "fts_plain.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'fts_neighbor_ok');",
+        ],
+    )?;
+
+    {
+        let conn = Connection::open(&plain_path)?;
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql)
+             VALUES ('table', 'fts_v', 'fts_v', 0, 'CREATE VIRTUAL TABLE fts_v USING fts5(body, tokenize=MMFtsTokenizer)');
+             PRAGMA writable_schema = OFF;",
+        )?;
+    }
+
+    let updated_plain = fs::read(&plain_path)?;
+    let raw_key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let enc_bytes = encrypt_sqlite_bytes_with_raw_enc_key(&updated_plain, &raw_key, [0x77_u8; 16])?;
+    let src_db = tmp.path().join("contact_fts.db");
+    fs::write(&src_db, enc_bytes)?;
+
+    let dst_db = tmp.path().join("out_fts.db");
+    let stats = decrypt_database(&src_db, &dst_db, &raw_key)?;
+    assert!(stats.page_count >= 2);
+    assert_eq!(query_first_label(&dst_db)?, "fts_neighbor_ok");
+    Ok(())
+}
+
+#[test]
+fn smoke_fallback_rejects_orphan_pages_in_proprietary_fts_db() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+
+    let plain_path = scratch.join("fts_orphan.sqlite");
+    let _initial = build_plaintext_sqlite_with_reserve(
+        &scratch,
+        "fts_orphan.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'fts_neighbor_ok');",
+            "CREATE TABLE junk (payload BLOB);",
+            "INSERT INTO junk VALUES (randomblob(3000)), (randomblob(3000)), (randomblob(3000)), (randomblob(3000));",
+        ],
+    )?;
+
+    {
+        let conn = Connection::open(&plain_path)?;
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_master WHERE name = 'junk';
+             INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql)
+             VALUES ('table', 'fts_v', 'fts_v', 0, 'CREATE VIRTUAL TABLE fts_v USING fts5(body, tokenize=MMFtsTokenizer)');
+             PRAGMA writable_schema = OFF;",
+        )?;
+    }
+
+    let updated_plain = fs::read(&plain_path)?;
+    let raw_key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let enc_bytes = encrypt_sqlite_bytes_with_raw_enc_key(&updated_plain, &raw_key, [0x78_u8; 16])?;
+    let src_db = tmp.path().join("orphan_fts.db");
+    fs::write(&src_db, enc_bytes)?;
+
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir)?;
+    let dst_db = out_dir.join("out_orphan_fts.db");
+    let err = decrypt_database(&src_db, &dst_db, &raw_key)
+        .err()
+        .ok_or("orphan pages in FTS db must be rejected by quick_check fallback")?;
+    assert!(
+        matches!(err, CryptoError::QuickCheckFailed { .. }),
+        "unexpected error variant: {err:?}"
+    );
+    assert!(!dst_db.exists());
+
+    let leftover_smoke = fs::read_dir(&out_dir)?.any(|entry| {
+        entry
+            .ok()
+            .and_then(|e| e.file_name().to_str().map(|s| s.contains(".smoke.")))
+            .unwrap_or(false)
+    });
+    assert!(!leftover_smoke);
+    Ok(())
 }
