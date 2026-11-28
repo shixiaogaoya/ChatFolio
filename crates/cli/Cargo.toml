@@ -13,6 +13,13 @@ memotrace-core-db = { path = "../core-db" }
 memotrace-core-export = { path = "../core-export" }
 memotrace-core-key = { path = "../core-key" }
 memotrace-core-media = { path = "../core-media" }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+aes = "0.8"
+ecb = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
 
 [lints]
 workspace = true

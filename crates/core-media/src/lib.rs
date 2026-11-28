@@ -1,4 +1,31 @@
-//! 微信 4.x 离线媒体容器识别、V2 密钥元数据与诚实降级结果定义。
+//! 微信 4.x 离线媒体容器识别、`V1`/`V2` 解密、`WxAM` 拆包、`SILK v3` 转 `WAV` 与账号缓存隔离。
+
+mod cache;
+mod error;
+mod image;
+mod silk;
+mod silk_ffi;
+mod wxam;
+
+pub use cache::AccountMediaCache;
+pub use error::MediaError;
+pub use image::{
+    DetectedImageFormat, V1XorProbe, V2ContainerHeader, V2ImageKeySpec, batch_decrypt_v2_files,
+    decrypt_dat_file, decrypt_v1_xor_bytes, decrypt_v1_xor_file, decrypt_v1_xor_stream,
+    decrypt_v2_bytes, decrypt_v2_file, derive_and_verify_v2_key_from_kvcomm, detect_dat_kind,
+    detect_plaintext_image_format, detect_v2_sample_format, extract_code_from_kvcomm_filename,
+    extract_kvcomm_codes, find_kvcomm_statistic_files, parse_v2_header, probe_v1_xor_header,
+    resolve_and_verify_v2_key, verify_v2_key_with_sample,
+};
+pub use silk::{
+    SILK_V3_MAGIC, SILK_WAV_BITS_PER_SAMPLE, SILK_WAV_CHANNELS, SILK_WAV_SAMPLE_RATE,
+    TENCENT_SILK_V3_PREFIX, decode_silk_bytes_to_pcm24k, decode_silk_bytes_to_wav_bytes,
+    decode_silk_file_to_wav_file, is_silk_v3, pcm16_mono_to_wav_bytes,
+};
+pub use wxam::{
+    WxamDecodeOptions, WxamOutputFormat, decode_wxam_bytes_to_file, decode_wxam_file,
+    extract_wxam_hevc_annex_b,
+};
 
 /// 微信本地媒体类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,31 +37,11 @@ pub enum MediaKind {
     Mp4Video,
 }
 
-/// V2 图片容器魔数头前缀。
+/// `V2` 图片容器魔数头前缀。
 pub const V2_HEADER_PREFIX: &[u8; 6] = b"\x07\x08V2\x08\x07";
 
 /// `WxAM` 原图容器魔数前缀。
 pub const WXAM_HEADER_PREFIX: &[u8; 4] = b"wxgf";
-
-/// 由本地 `kvcomm` code 与账号 `wxid` 派生的 V2 图片密钥描述（不入库、不持久化明文）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V2ImageKeySpec {
-    pub xor_key: u8,
-    pub aes_128_ecb_len: usize,
-    pub sample_verified: bool,
-}
-
-impl V2ImageKeySpec {
-    /// 仅占位构造经样本校验的状态标记，实际 AES 密钥字节将在 M0 第 5 阶段接入。
-    #[must_use]
-    pub const fn new_unverified(xor_key: u8) -> Self {
-        Self {
-            xor_key,
-            aes_128_ecb_len: 16,
-            sample_verified: false,
-        }
-    }
-}
 
 /// 媒体解码结果：要么还原真实可读媒体，要么诚实降级并附带原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +61,123 @@ pub enum DecodeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
+    use std::fs;
+    use std::path::Path;
+
+    use aes::Aes128;
+    use aes::cipher::block_padding::Pkcs7;
+    use aes::cipher::{BlockEncryptMut as _, KeyInit};
+    use ecb::Encryptor;
+    use md5::{Digest as _, Md5};
+    use memotrace_core_crypto::{KeySet, OfflineV2MediaKey};
+    use tempfile::TempDir;
+
+    fn must_ok<T, E: core::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{ctx}: {err}"),
+        }
+    }
+
+    fn build_synthetic_v2_container(
+        plaintext: &[u8],
+        aes_plain_len: usize,
+        xor_len: usize,
+        aes_key: &[u8; 16],
+        xor_key: u8,
+    ) -> Vec<u8> {
+        let aes_end = aes_plain_len.min(plaintext.len());
+        let xor_start = plaintext.len().saturating_sub(xor_len).max(aes_end);
+        let aes_part = &plaintext[..aes_end];
+        let mid_part = &plaintext[aes_end..xor_start];
+        let xor_part = &plaintext[xor_start..];
+
+        let encryptor = must_ok(
+            Encryptor::<Aes128>::new_from_slice(aes_key),
+            "构造测试用 AES-128-ECB 加密器",
+        );
+        let mut aes_buf = vec![0_u8; aes_part.len() + 16];
+        aes_buf[..aes_part.len()].copy_from_slice(aes_part);
+        let aes_cipher_len = must_ok(
+            encryptor.encrypt_padded_mut::<Pkcs7>(&mut aes_buf, aes_part.len()),
+            "PKCS7 填充加密 V2 头",
+        )
+        .len();
+        let aes_cipher = &aes_buf[..aes_cipher_len];
+        let aes_size = u32::try_from(aes_cipher.len()).unwrap_or(u32::MAX);
+        let xor_size = u32::try_from(xor_part.len()).unwrap_or(u32::MAX);
+
+        let mut out = Vec::with_capacity(15 + aes_cipher.len() + mid_part.len() + xor_part.len());
+        out.extend_from_slice(V2_HEADER_PREFIX);
+        out.extend_from_slice(&aes_size.to_le_bytes());
+        out.extend_from_slice(&xor_size.to_le_bytes());
+        out.push(0x01);
+        out.extend_from_slice(aes_cipher);
+        out.extend_from_slice(mid_part);
+        out.extend(xor_part.iter().map(|&b| b ^ xor_key));
+        out
+    }
+
+    fn synthetic_jpeg_bytes(payload_len: usize) -> Vec<u8> {
+        let mut img = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
+        for idx in img.len()..payload_len {
+            let b = u8::try_from((idx * 37 + 13) % 251).unwrap_or(0);
+            img.push(b);
+        }
+        img.extend_from_slice(&[0xFF, 0xD9]);
+        img
+    }
+
+    fn synthetic_png_bytes() -> Vec<u8> {
+        vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ]
+    }
+
+    fn synthetic_webp_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&20_u32.to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8 ");
+        out.extend_from_slice(&8_u32.to_le_bytes());
+        out.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        out
+    }
+
+    fn synthetic_wxam_bytes() -> Vec<u8> {
+        let hevc = [
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, // VPS
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89, // PPS
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x12, 0x34, 0x56, 0x78, // IDR
+        ];
+        let offset = 16_u32;
+        let len = u32::try_from(hevc.len()).unwrap_or(0);
+        let mut wxgf = Vec::with_capacity(16 + hevc.len());
+        wxgf.extend_from_slice(WXAM_HEADER_PREFIX);
+        wxgf.extend_from_slice(&1_u32.to_le_bytes());
+        wxgf.extend_from_slice(&offset.to_le_bytes());
+        wxgf.extend_from_slice(&len.to_le_bytes());
+        wxgf.extend_from_slice(&hevc);
+        wxgf
+    }
+
+    fn synthesize_sine_pcm_24k(freq_hz: f64, duration_ms: usize) -> Vec<i16> {
+        let sample_count = (24_000 * duration_ms) / 1000;
+        let mut pcm = Vec::with_capacity(sample_count);
+        for n in 0..sample_count {
+            let t = f64::from(u32::try_from(n).unwrap_or(0)) / 24_000.0;
+            let amp = (2.0 * PI * freq_hz * t).sin() * 12_000.0;
+            let clamped = amp.round().clamp(-32_767.0, 32_767.0);
+            #[allow(clippy::cast_possible_truncation)]
+            pcm.push(clamped as i16);
+        }
+        pcm
+    }
 
     #[test]
     fn fallback_preserves_explicit_reason() {
@@ -68,5 +192,508 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn v1_xor_probes_all_formats_and_streams_roundtrip() {
+        let jpeg = synthetic_jpeg_bytes(4096);
+        let png = synthetic_png_bytes();
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec();
+        let bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".to_vec();
+        let webp = synthetic_webp_bytes();
+        let wxam = synthetic_wxam_bytes();
+
+        let vectors: [(&[u8], u8, DetectedImageFormat); 6] = [
+            (&jpeg, 0x5A, DetectedImageFormat::Jpeg),
+            (&png, 0xA3, DetectedImageFormat::Png),
+            (&gif, 0x3C, DetectedImageFormat::Gif),
+            (&bmp, 0x7E, DetectedImageFormat::Bmp),
+            (&webp, 0x19, DetectedImageFormat::Webp),
+            (&wxam, 0xCC, DetectedImageFormat::Wxam),
+        ];
+
+        for (plain, key, expected_fmt) in vectors {
+            let encrypted: Vec<u8> = plain.iter().map(|&b| b ^ key).collect();
+            let (decoded, probe) = must_ok(decrypt_v1_xor_bytes(&encrypted), "V1 XOR 字节解密");
+            assert_eq!(probe.xor_key, key);
+            assert_eq!(probe.format, expected_fmt);
+            assert_eq!(decoded, plain);
+
+            let mut streamed = Vec::new();
+            let stream_probe = must_ok(
+                decrypt_v1_xor_stream(encrypted.as_slice(), &mut streamed),
+                "V1 XOR 流式解密",
+            );
+            assert_eq!(stream_probe, probe);
+            assert_eq!(streamed, plain);
+        }
+    }
+
+    #[test]
+    fn v2_kvcomm_derivation_supports_hex_and_raw_md5_and_verifies_sample() {
+        let dir = must_ok(TempDir::new(), "创建临时 kvcomm 目录");
+        let kv_dir = dir.path().join("kvcomm");
+        must_ok(fs::create_dir_all(&kv_dir), "创建 kvcomm 子目录");
+
+        let code = 987_654_321_u64;
+        let wxid = "wxid_synthetic_demo_001";
+        must_ok(
+            fs::write(kv_dir.join("key_1001.statistic"), format!("code={code}\n")),
+            "写入合成 kvcomm statistic",
+        );
+
+        let xor_key = (code & 0xFF) as u8;
+        let md5_input = format!("{code}{wxid}");
+        let raw_md5 = Md5::digest(md5_input.as_bytes());
+        let hex_md5 = format!("{raw_md5:x}");
+        let mut hex_key = [0_u8; 16];
+        hex_key.copy_from_slice(&hex_md5.as_bytes()[..16]);
+
+        let mut raw_key = [0_u8; 16];
+        raw_key.copy_from_slice(&raw_md5);
+
+        let jpeg = synthetic_jpeg_bytes(2048);
+        let sample_hex = build_synthetic_v2_container(&jpeg, 1024, 256, &hex_key, xor_key);
+        let verified_hex = must_ok(
+            resolve_and_verify_v2_key(Some(&kv_dir), Some(wxid), None, &sample_hex),
+            "kvcomm hex-prefix 密钥校验",
+        );
+        assert!(verified_hex.is_sample_verified());
+        let decoded_hex = must_ok(decrypt_v2_bytes(&sample_hex, &verified_hex), "解密 hex V2");
+        assert_eq!(decoded_hex, jpeg);
+
+        let png = synthetic_png_bytes();
+        let sample_raw = build_synthetic_v2_container(&png, 16, 4, &raw_key, xor_key);
+        let verified_raw = must_ok(
+            resolve_and_verify_v2_key(Some(&kv_dir), Some(wxid), None, &sample_raw),
+            "kvcomm raw-md5 密钥校验",
+        );
+        assert!(verified_raw.is_sample_verified());
+        let decoded_raw = must_ok(decrypt_v2_bytes(&sample_raw, &verified_raw), "解密 raw V2");
+        assert_eq!(decoded_raw, png);
+
+        let debug_str = format!("{verified_hex:?}");
+        assert!(debug_str.contains("REDACTED"));
+        assert!(!debug_str.contains(&hex_md5[..16]));
+        assert!(!debug_str.contains(&format!("0x{xor_key:02x}")));
+        assert!(debug_str.contains(&verified_hex.redacted_tag()));
+    }
+
+    #[test]
+    fn v2_real_wechat4_plain_aes_size_and_kvcomm_filename_code() {
+        let dir = must_ok(TempDir::new(), "创建真实格式 kvcomm 测试目录");
+        let kv_dir = dir.path().join("net_1").join("kvcomm");
+        must_ok(fs::create_dir_all(&kv_dir), "创建 net_1/kvcomm 子目录");
+
+        let code = 1_357_924_680_u64;
+        let bare_wxid = "wxid_synthetic_real42";
+        let acct_wxid = "wxid_synthetic_real42_a1b2";
+        // 文件体为纯不可解析噪声，验证仅靠文件名 key_<code>_*.statistic 即可派生
+        must_ok(
+            fs::write(kv_dir.join(format!("key_{code}_report.statistic")), [0xFF, 0x00, 0xAB, 0xCD]),
+            "写入二进制 statistic 文件",
+        );
+
+        let xor_key = (code & 0xFF) as u8;
+        let md5_hex = format!("{:x}", Md5::digest(format!("{code}{bare_wxid}").as_bytes()));
+        let mut aes_key = [0_u8; 16];
+        aes_key.copy_from_slice(&md5_hex.as_bytes()[..16]);
+
+        // 构造真实微信 4.2 V2 头：header 中记录明文长度 aes_plain=1024，而密文实际为 PKCS7 填充后 1040B
+        let jpeg = synthetic_jpeg_bytes(2400);
+        let aes_part = &jpeg[..1024];
+        let xor_part = &jpeg[1024..];
+        let encryptor = must_ok(Encryptor::<Aes128>::new_from_slice(&aes_key), "AES128");
+        let mut aes_buf = vec![0_u8; 1024 + 16];
+        aes_buf[..1024].copy_from_slice(aes_part);
+        let cipher_len = must_ok(
+            encryptor.encrypt_padded_mut::<Pkcs7>(&mut aes_buf, 1024),
+            "PKCS7 填充",
+        )
+        .len();
+        assert_eq!(cipher_len, 1040);
+
+        let mut real_v2 = Vec::with_capacity(15 + 1040 + xor_part.len());
+        real_v2.extend_from_slice(V2_HEADER_PREFIX);
+        real_v2.extend_from_slice(&1024_u32.to_le_bytes());
+        real_v2.extend_from_slice(&u32::try_from(xor_part.len()).unwrap_or(0).to_le_bytes());
+        real_v2.push(0x01);
+        real_v2.extend_from_slice(&aes_buf[..cipher_len]);
+        real_v2.extend(xor_part.iter().map(|&b| b ^ xor_key));
+
+        // 传入顶层目录 + 带 _4hex 后缀的账号名，均应自动命中并解密还原
+        let spec = must_ok(
+            resolve_and_verify_v2_key(Some(dir.path()), Some(acct_wxid), None, &real_v2),
+            "按真实微信 4.2 布局派生并验证 V2 密钥",
+        );
+        assert!(spec.is_sample_verified());
+        let decoded = must_ok(decrypt_v2_bytes(&real_v2, &spec), "解密真实布局 V2");
+        assert_eq!(decoded, jpeg);
+
+        // 也验证小图非 16 对齐明文长度（aes_plain=500 -> cipher=512）
+        let small_jpg = synthetic_jpeg_bytes(700);
+        let encryptor_small = must_ok(Encryptor::<Aes128>::new_from_slice(&aes_key), "AES128");
+        let mut small_buf = vec![0_u8; 512];
+        small_buf[..500].copy_from_slice(&small_jpg[..500]);
+        let small_clen = must_ok(
+            encryptor_small.encrypt_padded_mut::<Pkcs7>(&mut small_buf, 500),
+            "PKCS7 500",
+        )
+        .len();
+        assert_eq!(small_clen, 512);
+        let mut small_v2 = Vec::new();
+        small_v2.extend_from_slice(V2_HEADER_PREFIX);
+        small_v2.extend_from_slice(&500_u32.to_le_bytes());
+        small_v2.extend_from_slice(&u32::try_from(small_jpg.len() - 500).unwrap_or(0).to_le_bytes());
+        small_v2.push(0x01);
+        small_v2.extend_from_slice(&small_buf[..small_clen]);
+        small_v2.extend(small_jpg[500..].iter().map(|&b| b ^ xor_key));
+        let decoded_small = must_ok(decrypt_v2_bytes(&small_v2, &spec), "解密非16对齐 V2");
+        assert_eq!(decoded_small, small_jpg);
+    }
+
+    #[test]
+    fn v2_offline_keyset_fallback_and_unverified_gate() {
+        let aes_key = [
+            0x10, 0x22, 0x34, 0x46, 0x58, 0x6A, 0x7C, 0x8E, 0x91, 0xA3, 0xB5, 0xC7, 0xD9, 0xEB,
+            0x0D, 0x1F,
+        ];
+        let xor_key = 0x6D;
+        let jpeg = synthetic_jpeg_bytes(1600);
+        let sample = build_synthetic_v2_container(&jpeg, 512, 128, &aes_key, xor_key);
+
+        let mut key_set = KeySet::new();
+        key_set.v2_media_key = Some(OfflineV2MediaKey::from_raw(aes_key, xor_key));
+
+        // 缺少 kvcomm 时回退到 KeySet.v2_media_key，并通过样本校验。
+        let missing_kv = Path::new("non_existent_kvcomm_dir");
+        let verified = must_ok(
+            resolve_and_verify_v2_key(Some(missing_kv), Some("wxid_offline"), Some(&key_set), &sample),
+            "KeySet 离线 V2 密钥兜底",
+        );
+        assert!(verified.is_sample_verified());
+        let plain = must_ok(decrypt_v2_bytes(&sample, &verified), "离线 KeySet 解密 V2");
+        assert_eq!(plain, jpeg);
+
+        // 未经过 verify_v2_key_with_sample 校验的密钥必须被拒绝。
+        let unverified = V2ImageKeySpec::from_raw(aes_key, xor_key);
+        let err = decrypt_v2_bytes(&sample, &unverified);
+        assert_eq!(err, Err(MediaError::UnverifiedV2Key));
+
+        // 错误密钥样本校验失败且 is_sample_verified 保持 false。
+        let mut wrong = V2ImageKeySpec::from_raw([0xAA; 16], 0x11);
+        let verify_err = verify_v2_key_with_sample(&mut wrong, &sample);
+        assert!(matches!(
+            verify_err,
+            Err(MediaError::SampleVerificationFailed(_))
+        ));
+        assert!(!wrong.is_sample_verified());
+
+        // 批量解密同样拒绝未校验密钥。
+        let tmp = must_ok(TempDir::new(), "临时目录");
+        let batch_err = batch_decrypt_v2_files(&[], tmp.path(), &wrong);
+        assert_eq!(batch_err, Err(MediaError::UnverifiedV2Key));
+    }
+
+    #[test]
+    fn wxam_extracts_hevc_and_falls_back_honestly() {
+        let wxam = synthetic_wxam_bytes();
+        let hevc = must_ok(extract_wxam_hevc_annex_b(&wxam), "提取 WxAM HEVC");
+        assert!(hevc.starts_with(&[0x00, 0x00, 0x00, 0x01, 0x40]));
+
+        let tmp = must_ok(TempDir::new(), "创建 WxAM 测试目录");
+        let wxam_path = tmp.path().join("sample.wxam");
+        let thumb_path = tmp.path().join("thumb.jpg");
+        let out_path = tmp.path().join("out.jpg");
+        must_ok(fs::write(&wxam_path, &wxam), "写入测试 wxam");
+
+        // 未配置 ffmpeg -> FallbackThumbnail
+        let no_ffmpeg = WxamDecodeOptions::fallback_only(Some(thumb_path.clone()));
+        let outcome = must_ok(
+            decode_wxam_file(&wxam_path, &out_path, &no_ffmpeg),
+            "无 ffmpeg 降级",
+        );
+        assert!(matches!(
+            outcome,
+            DecodeOutcome::FallbackThumbnail {
+                thumbnail_path: Some(_),
+                ..
+            }
+        ));
+        assert!(!out_path.exists());
+
+        // 配置不存在的 ffmpeg -> FallbackThumbnail
+        let missing_ffmpeg = WxamDecodeOptions {
+            ffmpeg_path: Some(tmp.path().join("missing_ffmpeg.exe")),
+            thumbnail_path: Some(thumb_path.clone()),
+            output_format: WxamOutputFormat::Jpeg,
+        };
+        let outcome_missing = must_ok(
+            decode_wxam_file(&wxam_path, &out_path, &missing_ffmpeg),
+            "缺失 ffmpeg 降级",
+        );
+        assert!(matches!(
+            outcome_missing,
+            DecodeOutcome::FallbackThumbnail { .. }
+        ));
+
+        // 畸形 wxgf 头 -> FallbackThumbnail
+        let bad_wxam_path = tmp.path().join("corrupt.wxam");
+        must_ok(fs::write(&bad_wxam_path, b"wxgf\x01\x00\x00\x00badheaderdata"), "写入损坏 wxam");
+        let outcome_bad = must_ok(
+            decode_wxam_file(&bad_wxam_path, &out_path, &missing_ffmpeg),
+            "损坏 WxAM 头降级",
+        );
+        assert!(matches!(
+            outcome_bad,
+            DecodeOutcome::FallbackThumbnail { .. }
+        ));
+
+        // 原图已被清理 -> FallbackThumbnail
+        let cleaned_path = tmp.path().join("cleaned_by_wechat.wxam");
+        let outcome_cleaned = must_ok(
+            decode_wxam_file(&cleaned_path, &out_path, &no_ffmpeg),
+            "缺失原图降级",
+        );
+        assert!(matches!(
+            outcome_cleaned,
+            DecodeOutcome::FallbackThumbnail { .. }
+        ));
+    }
+
+    #[test]
+    fn silk_bytes_and_file_roundtrip_to_24k_mono_wav() {
+        let pcm = synthesize_sine_pcm_24k(440.0, 240);
+        let tencent_silk = must_ok(
+            silk::encode_pcm24k_to_silk_bytes(&pcm, true),
+            "合成 Tencent SILK v3",
+        );
+        assert!(is_silk_v3(&tencent_silk));
+        assert_eq!(tencent_silk[0], TENCENT_SILK_V3_PREFIX);
+
+        let wav = must_ok(
+            decode_silk_bytes_to_wav_bytes(&tencent_silk),
+            "内存 SILK BLOB 转 WAV",
+        );
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1);
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 24_000);
+        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16);
+        assert_eq!(&wav[36..40], b"data");
+        let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
+        assert_eq!(wav.len(), 44 + data_len);
+        assert!(data_len > 0);
+
+        // 验证无 0x02 前导字节的标准 #!SILK_V3 文件入口。
+        let std_silk = must_ok(
+            silk::encode_pcm24k_to_silk_bytes(&pcm, false),
+            "合成标准 SILK v3",
+        );
+        assert!(is_silk_v3(&std_silk));
+        assert!(std_silk.starts_with(SILK_V3_MAGIC));
+
+        let tmp = must_ok(TempDir::new(), "创建 SILK 测试目录");
+        let in_path = tmp.path().join("voice.silk");
+        let out_path = tmp.path().join("voice.wav");
+        must_ok(fs::write(&in_path, &std_silk), "写入测试 SILK 文件");
+        let outcome = must_ok(
+            decode_silk_file_to_wav_file(&in_path, &out_path),
+            "文件入口转 WAV",
+        );
+        assert_eq!(
+            outcome,
+            DecodeOutcome::Decoded {
+                kind: MediaKind::SilkVoice,
+                output_path: out_path.to_string_lossy().into_owned(),
+            }
+        );
+        let file_wav = must_ok(fs::read(&out_path), "读取输出 WAV");
+        assert_eq!(&file_wav[0..4], b"RIFF");
+        assert!(file_wav.len() > 44);
+    }
+
+    #[test]
+    fn account_media_cache_isolates_and_deduplicates_by_sha256() {
+        let ws = must_ok(TempDir::new(), "创建缓存工作区");
+        let cache_a = must_ok(
+            AccountMediaCache::open(ws.path(), "wxid_acct_a"),
+            "打开账号 A 缓存",
+        );
+        let cache_b = must_ok(
+            AccountMediaCache::open(ws.path(), "wxid_acct_b"),
+            "打开账号 B 缓存",
+        );
+
+        assert!(
+            cache_a
+                .cache_dir()
+                .ends_with(Path::new("accounts").join("wxid_acct_a").join("media-cache"))
+        );
+        assert_ne!(cache_a.cache_dir(), cache_b.cache_dir());
+
+        // 拒绝路径穿越账号名。
+        assert!(matches!(
+            AccountMediaCache::open(ws.path(), "../escape"),
+            Err(MediaError::InvalidCacheAccountId(_))
+        ));
+
+        // 语音 BLOB 内容哈希去重。
+        let pcm = synthesize_sine_pcm_24k(523.25, 160);
+        let silk = must_ok(silk::encode_pcm24k_to_silk_bytes(&pcm, true), "合成 SILK");
+        let first_voice = must_ok(cache_a.decode_silk_bytes_cached(&silk), "首次解码语音缓存");
+        let second_voice = must_ok(cache_a.decode_silk_bytes_cached(&silk), "命中语音缓存");
+        assert_eq!(first_voice, second_voice);
+
+        let DecodeOutcome::Decoded { output_path, .. } = first_voice else {
+            panic!("语音缓存应返回 Decoded");
+        };
+        assert!(Path::new(&output_path).starts_with(cache_a.cache_dir()));
+
+        // V1 图片内容哈希去重，只读源文件不被修改。
+        let src_dir = ws.path().join("readonly_xwechat");
+        must_ok(fs::create_dir_all(&src_dir), "创建只读源目录");
+        let jpeg = synthetic_jpeg_bytes(600);
+        let v1_dat: Vec<u8> = jpeg.iter().map(|&b| b ^ 0x42).collect();
+        let img1 = src_dir.join("msg_1.dat");
+        let img2 = src_dir.join("msg_2.dat");
+        must_ok(fs::write(&img1, &v1_dat), "写入源图 1");
+        must_ok(fs::write(&img2, &v1_dat), "写入源图 2");
+
+        let opts = WxamDecodeOptions::default();
+        let d1 = must_ok(
+            cache_a.decode_image_file_cached(&img1, None, &opts),
+            "解码源图 1",
+        );
+        let d2 = must_ok(
+            cache_a.decode_image_file_cached(&img2, None, &opts),
+            "解码源图 2 应命中去重缓存",
+        );
+        assert_eq!(d1, d2);
+        assert_eq!(must_ok(fs::read(&img1), "重读源图 1"), v1_dat);
+
+        let count_jpg = must_ok(fs::read_dir(cache_a.cache_dir()), "列举缓存目录")
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
+            .count();
+        assert_eq!(count_jpg, 1);
+
+        // V2 图片缓存在无缩略图时也能去重且不影响只读源。
+        let aes_key = [0x33_u8; 16];
+        let v2_dat = build_synthetic_v2_container(&jpeg, 256, 64, &aes_key, 0x77);
+        let mut v2_spec = V2ImageKeySpec::from_raw(aes_key, 0x77);
+        must_ok(verify_v2_key_with_sample(&mut v2_spec, &v2_dat), "校验 V2 样本");
+        let v2_path = src_dir.join("msg_v2.dat");
+        must_ok(fs::write(&v2_path, &v2_dat), "写入 V2 源图");
+        let v2_d1 = must_ok(
+            cache_b.decode_image_file_cached(&v2_path, Some(&v2_spec), &opts),
+            "V2 缓存解码 1",
+        );
+        let v2_d2 = must_ok(
+            cache_b.decode_image_bytes_cached(&v2_dat, Some(&v2_spec), &opts),
+            "V2 缓存命中 2",
+        );
+        assert_eq!(v2_d1, v2_d2);
+    }
+
+    #[test]
+    fn mixed_dat_v2_bounds_wxam_3byte_and_silk_errors() {
+        let tmp = must_ok(TempDir::new(), "创建边界测试目录");
+
+        // 1. 混合 V1 / V2 自动分派 decrypt_dat_file
+        let jpeg = synthetic_jpeg_bytes(512);
+        let v1_path = tmp.path().join("v1.dat");
+        let v1_out = tmp.path().join("v1.jpg");
+        let v1_bytes: Vec<u8> = jpeg.iter().map(|&b| b ^ 0x2B).collect();
+        must_ok(fs::write(&v1_path, &v1_bytes), "写入 V1");
+        let r1 = must_ok(decrypt_dat_file(&v1_path, &v1_out, None), "自动解 V1");
+        assert!(matches!(
+            r1,
+            DecodeOutcome::Decoded {
+                kind: MediaKind::LegacyXorImage,
+                ..
+            }
+        ));
+        assert_eq!(must_ok(fs::read(&v1_out), "读取 V1 明文"), jpeg);
+
+        let aes_key = [0x44_u8; 16];
+        let v2_bytes = build_synthetic_v2_container(&jpeg, 128, 32, &aes_key, 0x55);
+        let v2_path = tmp.path().join("v2.dat");
+        let v2_out = tmp.path().join("v2.jpg");
+        must_ok(fs::write(&v2_path, &v2_bytes), "写入 V2");
+        let mut spec = V2ImageKeySpec::from_raw(aes_key, 0x55);
+        must_ok(verify_v2_key_with_sample(&mut spec, &v2_bytes), "校验 V2");
+        let r2 = must_ok(
+            decrypt_dat_file(&v2_path, &v2_out, Some(&spec)),
+            "自动解 V2",
+        );
+        assert!(matches!(
+            r2,
+            DecodeOutcome::Decoded {
+                kind: MediaKind::V2AesImage,
+                ..
+            }
+        ));
+        assert_eq!(must_ok(fs::read(&v2_out), "读取 V2 明文"), jpeg);
+
+        // 2. 非法 V2 容器长度/对齐校验
+        assert!(matches!(
+            parse_v2_header(b"\x07\x08V2\x08\x07\x05\x00\x00\x00\x00\x00\x00\x00\x00"),
+            Err(MediaError::InvalidV2Container(_))
+        ));
+
+        // 3. 扫描 3-byte Annex-B 起始码（无显式偏移表，前导字节非零）
+        let mut scan_wxam = Vec::new();
+        scan_wxam.extend_from_slice(WXAM_HEADER_PREFIX);
+        scan_wxam.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x10, 0x04, 0x01, 0x02]);
+        scan_wxam.extend_from_slice(&[0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01]);
+        let extracted = must_ok(extract_wxam_hevc_annex_b(&scan_wxam), "3B 起始码扫描");
+        assert!(extracted.starts_with(&[0x00, 0x00, 0x01, 0x40, 0x01]));
+
+        // 4. SILK 魔数头与截断分包错误
+        assert_eq!(
+            decode_silk_bytes_to_wav_bytes(b"NOT_SILK"),
+            Err(MediaError::InvalidSilkHeader)
+        );
+        let mut truncated_silk = b"\x02#!SILK_V3".to_vec();
+        truncated_silk.extend_from_slice(&20_i16.to_le_bytes());
+        truncated_silk.extend_from_slice(&[1, 2, 3]);
+        assert!(matches!(
+            decode_silk_bytes_to_wav_bytes(&truncated_silk),
+            Err(MediaError::InvalidSilkStream(_))
+        ));
+
+        // 5. 文件入口禁止输出覆盖源文件（V1/V2/SILK）
+        let v1_same_err = decrypt_v1_xor_file(&v1_path, &v1_path);
+        assert!(matches!(
+            v1_same_err,
+            Err(MediaError::OutputConflictsWithSource { .. })
+        ));
+        assert_eq!(must_ok(fs::read(&v1_path), "V1 原件未损坏"), v1_bytes);
+
+        let v2_same_err = decrypt_v2_file(&v2_path, &v2_path, &spec);
+        assert!(matches!(
+            v2_same_err,
+            Err(MediaError::OutputConflictsWithSource { .. })
+        ));
+        assert_eq!(must_ok(fs::read(&v2_path), "V2 原件未损坏"), v2_bytes);
+
+        let silk_sample = must_ok(
+            silk::encode_pcm24k_to_silk_bytes(&synthesize_sine_pcm_24k(440.0, 100), true),
+            "合成 SILK",
+        );
+        let silk_same_path = tmp.path().join("voice_same.silk");
+        must_ok(fs::write(&silk_same_path, &silk_sample), "写入 SILK");
+        let silk_same_err = decode_silk_file_to_wav_file(&silk_same_path, &silk_same_path);
+        assert!(matches!(
+            silk_same_err,
+            Err(MediaError::OutputConflictsWithSource { .. })
+        ));
+        assert_eq!(
+            must_ok(fs::read(&silk_same_path), "SILK 原件未损坏"),
+            silk_sample
+        );
     }
 }

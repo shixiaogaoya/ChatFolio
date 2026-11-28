@@ -1,6 +1,28 @@
-//! `SQLCipher` 4 加密参数常量、错误定义与首页校验抽象。
+//! `SQLCipher` 4 加密参数常量、脱敏密钥抽象、单页/首页校验、`WAL` 帧合并与并行增量解密引擎。
 
-use core::fmt;
+mod cipher;
+mod error;
+mod key;
+mod pipeline;
+pub mod test_support;
+mod wal;
+
+pub use cipher::{
+    DerivedDbKeys, HMAC_SIZE, IV_SIZE, KeyVerifyStatus, decrypt_page, decrypt_page_into,
+    verify_first_page, verify_first_page_file, verify_page_hmac,
+};
+pub use error::CryptoError;
+pub use key::{
+    KeyHex, KeySet, MASTER_KEY_BYTES, OfflineV2MediaKey, V2_AES_KEY_BYTES, normalize_rel_path,
+};
+pub use pipeline::{
+    DbDecryptOutcome, DecryptAccountOptions, DecryptDbStats, DecryptManifest, DecryptSummary,
+    ManifestEntry, decrypt_account, decrypt_database, verify_decrypted_sqlite_smoke, wal_path_for,
+};
+pub use wal::{
+    WAL_FORMAT_VERSION, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE,
+    merge_wal_into_decrypted_file, wal_checksum,
+};
 
 /// `SQLCipher` 4 默认分页大小（字节）。
 pub const SQLCIPHER4_PAGE_SIZE: usize = 4096;
@@ -8,50 +30,14 @@ pub const SQLCIPHER4_PAGE_SIZE: usize = 4096;
 /// `SQLCipher` 4 文件头盐值长度（字节）。
 pub const SALT_SIZE: usize = 16;
 
-/// `SQLCipher` 4 PBKDF2-HMAC-SHA512 迭代轮数。
+/// `SQLCipher` 4 `PBKDF2-HMAC-SHA512` 迭代轮数。
 pub const PBKDF2_ROUNDS: u32 = 256_000;
 
-/// `SQLCipher` 4 每页末尾保留区字节数（16B IV + 64B HMAC-SHA512）。
+/// `SQLCipher` 4 每页末尾保留区字节数（16B `IV` + 64B `HMAC-SHA512`）。
 pub const RESERVE_SIZE: usize = 80;
 
-/// 解密后明文 SQLite 必须写回的标准文件头魔数。
+/// 解密后明文 `SQLite` 必须写回的标准文件头魔数。
 pub const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-/// 加解密核心错误类型。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CryptoError {
-    /// 文件尺寸小于单页最小要求或非页对齐。
-    InvalidPageLayout { actual_bytes: usize },
-    /// 首页 HMAC-SHA512 校验失败，说明密钥不匹配或文件已损坏。
-    HmacMismatch,
-    /// 输入密钥格式或长度非法。
-    InvalidKeyLength { expected: usize, actual: usize },
-}
-
-impl fmt::Display for CryptoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPageLayout { actual_bytes } => {
-                write!(f, "数据库页布局非法，实际字节数：{actual_bytes}")
-            }
-            Self::HmacMismatch => write!(f, "数据库首页 HMAC 校验失败，密钥不匹配"),
-            Self::InvalidKeyLength { expected, actual } => {
-                write!(f, "主密钥长度非法：期望 {expected} 字节，实际 {actual} 字节")
-            }
-        }
-    }
-}
-
-impl std::error::Error for CryptoError {}
-
-/// 数据库首页密钥校验状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyVerifyStatus {
-    /// 已通过数据库真实首页 HMAC-SHA512 校验。
-    Verified,
-    /// 未通过校验。
-    Rejected,
-}
 
 /// 校验第一页缓冲区是否满足 `SQLCipher` 4 最小页面尺寸要求。
 pub const fn validate_first_page_len(page_len: usize) -> Result<(), CryptoError> {
