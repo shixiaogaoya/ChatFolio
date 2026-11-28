@@ -15,4 +15,4 @@
 
 - [x] 3.1 实现 `ManualKeyProvider`，支持导入 64 位 Hex 单主密钥、Per-DB Key 映射及可选离线 V2 图片密钥
 - [x] 3.2 实现扫描顶层工作目录 `providers/*/provider.json`（及安装目录）的外部 CLI 协议（`stdin`/`stdout` JSON 兼容返回单 `key_hex`、`db_keys` 映射表与可选 `v2_media_key` + 超时控制，严禁命令行参数传密钥）
-- [ ] 3.3 编写 `KeySet` 脱敏、逐库验真拦截、DPAPI 保险库与外部协议模拟单测，并在 `memotrace-cli` 实现 `scan-key` 子命令完成本机验证
+- [x] 3.3 编写 `KeySet` 脱敏、逐库验真拦截、DPAPI 保险库与外部协议模拟单测，并在 `memotrace-cli` 实现 `scan-key` 子命令完成本机验证

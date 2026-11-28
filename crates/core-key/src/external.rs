@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use memotrace_core_crypto::{KeyHex, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use memotrace_core_crypto::{KeyHex, KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
 use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -495,7 +495,13 @@ struct ExternalResponseRaw {
     #[serde(default)]
     master_key: Option<String>,
     #[serde(default)]
+    key_mode: KeyMode,
+    #[serde(default)]
+    master_key_mode: Option<KeyMode>,
+    #[serde(default)]
     db_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default)]
     v2_media_key: Option<ExternalV2MediaRaw>,
     #[serde(default)]
@@ -543,7 +549,13 @@ struct ExternalKeySetRaw {
     #[serde(default)]
     key_hex: Option<String>,
     #[serde(default)]
+    key_mode: KeyMode,
+    #[serde(default)]
+    master_key_mode: Option<KeyMode>,
+    #[serde(default)]
     db_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default)]
     v2_media_key: Option<ExternalV2MediaRaw>,
 }
@@ -602,6 +614,23 @@ fn parse_external_stdout_keyset(
         });
     }
 
+    let default_mode = raw
+        .key_set
+        .as_ref()
+        .map_or(raw.key_mode, |ks| {
+            if ks.key_mode.is_auto() {
+                raw.key_mode
+            } else {
+                ks.key_mode
+            }
+        });
+    let master_mode = raw
+        .key_set
+        .as_ref()
+        .and_then(|ks| ks.master_key_mode)
+        .or(raw.master_key_mode)
+        .unwrap_or(default_mode);
+
     let master_hex = raw
         .key_set
         .as_ref()
@@ -610,31 +639,15 @@ fn parse_external_stdout_keyset(
         .or(raw.key_hex.as_deref());
 
     let master_key = match master_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(hex) => Some(KeyHex::from_hex(hex).map_err(|_| KeyError::InvalidKeyFormat {
-            detail: "外部 KeyProvider 返回的主密钥格式非法".to_owned(),
-        })?),
+        Some(hex) => Some(
+            KeyHex::from_hex_with_mode(hex, master_mode).map_err(|_| KeyError::InvalidKeyFormat {
+                detail: "外部 KeyProvider 返回的主密钥格式非法".to_owned(),
+            })?,
+        ),
         None => None,
     };
 
-    let mut db_keys = BTreeMap::new();
-    let raw_db_keys = raw
-        .key_set
-        .as_ref()
-        .filter(|ks| !ks.db_keys.is_empty())
-        .map_or(&raw.db_keys, |ks| &ks.db_keys);
-
-    for (rel_path, hex) in raw_db_keys {
-        let norm = normalize_rel_path(rel_path);
-        if norm.is_empty() {
-            return Err(KeyError::InvalidKeyFormat {
-                detail: "外部 KeyProvider 返回的 db_keys 存在空路径".to_owned(),
-            });
-        }
-        let parsed = KeyHex::from_hex(hex).map_err(|_| KeyError::InvalidKeyFormat {
-            detail: format!("外部 KeyProvider 返回的按库密钥 {norm} 格式非法"),
-        })?;
-        db_keys.insert(norm, parsed);
-    }
+    let db_keys = collect_external_db_keys(&raw, default_mode)?;
 
     let raw_v2 = raw
         .key_set
@@ -663,4 +676,50 @@ fn parse_external_stdout_keyset(
         db_keys,
         v2_media_key,
     })
+}
+
+fn collect_external_db_keys(
+    raw: &ExternalResponseRaw,
+    default_mode: KeyMode,
+) -> Result<BTreeMap<String, KeyHex>, KeyError> {
+    let mut normalized_modes = BTreeMap::new();
+    for (rel, mode) in &raw.db_key_modes {
+        let norm = normalize_rel_path(rel);
+        if !norm.is_empty() {
+            normalized_modes.insert(norm, *mode);
+        }
+    }
+    if let Some(ks) = raw.key_set.as_ref() {
+        for (rel, mode) in &ks.db_key_modes {
+            let norm = normalize_rel_path(rel);
+            if !norm.is_empty() {
+                normalized_modes.insert(norm, *mode);
+            }
+        }
+    }
+
+    let mut db_keys = BTreeMap::new();
+    let raw_db_keys = raw
+        .key_set
+        .as_ref()
+        .filter(|ks| !ks.db_keys.is_empty())
+        .map_or(&raw.db_keys, |ks| &ks.db_keys);
+
+    for (rel_path, hex) in raw_db_keys {
+        let norm = normalize_rel_path(rel_path);
+        if norm.is_empty() {
+            return Err(KeyError::InvalidKeyFormat {
+                detail: "外部 KeyProvider 返回的 db_keys 存在空路径".to_owned(),
+            });
+        }
+        let mode = normalized_modes
+            .get(&norm)
+            .copied()
+            .unwrap_or(default_mode);
+        let parsed = KeyHex::from_hex_with_mode(hex, mode).map_err(|_| KeyError::InvalidKeyFormat {
+            detail: format!("外部 KeyProvider 返回的按库密钥 {norm} 格式非法"),
+        })?;
+        db_keys.insert(norm, parsed);
+    }
+    Ok(db_keys)
 }

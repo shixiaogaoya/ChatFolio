@@ -19,4 +19,4 @@
 ## 4. 合成单测与 CLI 探针验证
 
 - [x] 4.1 编写合成单测：覆盖 V1/V2 图片往返解密、离线 V2 密钥兜底与样本校验失败分支、WxAM 拆包/降级分支，以及内存 SILK BLOB 与本地文件双入口转码测试
-- [ ] 4.2 在 `memotrace-cli` 实现 `decode-media` 探针，覆盖本地媒体文件（含可选本机 `ffmpeg` 参数）与 `media_*.db` 语音 BLOB 解码验证
+- [x] 4.2 在 `memotrace-cli` 实现 `decode-media` 探针，覆盖本地媒体文件（含可选本机 `ffmpeg` 参数）与 `media_*.db` 语音 BLOB 解码验证

@@ -16,17 +16,18 @@ pub use external::{
 };
 pub use manual::ManualKeyProvider;
 pub use memotrace_core_crypto::{
-    CryptoError, KeyHex, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, OfflineV2MediaKey,
-    V2_AES_KEY_BYTES, normalize_rel_path,
+    CryptoError, KeyHex, KeyMode, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, OfflineV2MediaKey,
+    ResolvedKeyMode, V2_AES_KEY_BYTES, normalize_rel_path,
 };
 pub use model::{
     DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, KeyProvider, KeyRequest,
     KeyResponse, MIN_PROCESS_READ_ACCESS, ProviderManifest,
 };
 pub use scanner::{
-    CandidateKeyEncoding, InMemoryScanSource, MemoryMarkerRule, MemoryRegionSlice,
-    MemoryScanOutcome, MemoryScanSource, PeFeatureHit, PeFeatureRule, PeScanSummary,
-    PeSectionSummary, ReadOnlyMemoryScanner, ScanRuleSet, inspect_pe_bytes, scan_with_source,
+    CandidateKeyEncoding, ConfigCipherRule, InMemoryScanSource, MemoryMarkerRule,
+    MemoryRegionSlice, MemoryScanOutcome, MemoryScanSource, PeFeatureHit, PeFeatureRule,
+    PeScanSummary, PeSectionSummary, ReadOnlyMemoryScanner, ScanRuleSet, inspect_pe_bytes,
+    scan_with_source,
 };
 pub use vault::{
     AccountSourceKind, LoadedVault, VaultMetadata, list_vault_accounts, load_and_verify_vault,

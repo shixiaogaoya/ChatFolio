@@ -403,6 +403,7 @@ dependencies = [
  "memotrace-core-crypto",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "windows-sys 0.59.0",
  "zeroize",

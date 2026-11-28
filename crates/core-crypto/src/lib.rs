@@ -9,11 +9,13 @@ mod wal;
 
 pub use cipher::{
     DerivedDbKeys, HMAC_SIZE, IV_SIZE, KeyVerifyStatus, decrypt_page, decrypt_page_into,
-    verify_first_page, verify_first_page_file, verify_page_hmac,
+    verify_first_page, verify_first_page_file, verify_first_page_file_with_mode,
+    verify_first_page_with_mode, verify_page_hmac,
 };
 pub use error::CryptoError;
 pub use key::{
-    KeyHex, KeySet, MASTER_KEY_BYTES, OfflineV2MediaKey, V2_AES_KEY_BYTES, normalize_rel_path,
+    KeyHex, KeyMode, KeySet, MASTER_KEY_BYTES, OfflineV2MediaKey, ResolvedKeyMode,
+    V2_AES_KEY_BYTES, normalize_rel_path,
 };
 pub use pipeline::{
     DbDecryptOutcome, DecryptAccountOptions, DecryptDbStats, DecryptManifest, DecryptSummary,
