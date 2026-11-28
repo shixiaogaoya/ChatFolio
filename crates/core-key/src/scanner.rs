@@ -6,9 +6,10 @@ use std::path::Path;
 
 use goblin::pe::PE;
 use memotrace_core_crypto::{
-    KeyHex, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, SQLCIPHER4_PAGE_SIZE, verify_first_page,
+    KeyHex, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, SALT_SIZE, SQLCIPHER4_PAGE_SIZE,
+    normalize_rel_path, verify_first_page,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::KeyError;
 use crate::model::{KeyProvider, KeyRequest};
@@ -17,9 +18,13 @@ use crate::win32_ffi::{
     ProcessMemoryReader, enumerate_processes_by_name, find_module_in_process,
 };
 
-const DEFAULT_MAX_REGION_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_MAX_REGION_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_PBKDF2_CANDIDATES: usize = 4096;
 const DEFAULT_MIN_UNIQUE_BYTES: usize = 12;
+const WINDOWS_MIN_USER_ADDR: usize = 0x10000;
+const WINDOWS_MAX_USER_ADDR: usize = 0x0000_8000_0000_0000;
+const CONFIG_ANCHOR_PE_RULE_NAME: &str = "wcdb_config_cipher_anchor";
 
 /// `PE` 节区字节特征规则（支持通配符 `None`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +59,60 @@ pub struct MemoryMarkerRule {
     pub encoding: CandidateKeyEncoding,
 }
 
+/// 微信 `4.1.10+` / `4.2` `WCDB Config.Cipher` 对象链只读提取规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigCipherRule {
+    /// 规则名称。
+    pub name: String,
+    /// 适用最低客户端版本提示（可选元数据）。
+    pub min_version: Option<String>,
+    /// 适用最高客户端版本提示（可选元数据）。
+    pub max_version: Option<String>,
+    /// `WCDB` 配置名锚点字符串（默认 `"com.Tencent.WCDB.Config.Cipher"`）。
+    pub anchor_string: Vec<u8>,
+    /// 从 `(addr, len)` 串视图字段起始处向前回退到节点基址的偏移（默认 `0x10`）。
+    pub node_back_offset: usize,
+    /// 节点内保存 `Config` 对象指针的偏移（默认 `0x28`）。
+    pub config_ptr_offset: usize,
+    /// `Config` 对象内保存数据缓冲描述结构的偏移（默认 `0x88`）。
+    pub blob_object_offset: usize,
+    /// 数据缓冲描述结构内 `data_ptr` 字段偏移（默认 `0x08`）。
+    pub blob_ptr_offset: usize,
+    /// 数据缓冲描述结构内 `data_len` 字段偏移（默认 `0x10`）。
+    pub blob_len_offset: usize,
+    /// 允许读取的密文缓冲最大字节数（默认 `1024`）。
+    pub max_blob_len: usize,
+    /// 依次尝试的循环 `XOR` 掩码列表；空切片表示无混淆明文兜底。
+    pub xor_masks: Vec<Vec<u8>>,
+}
+
+impl ConfigCipherRule {
+    /// 构建微信 PC `4.1.10+` / `4.2` 默认 `Config.Cipher` 对象链规则。
+    #[must_use]
+    pub fn default_wechat42() -> Self {
+        Self {
+            name: "wcdb-config-cipher-4.1.10+".to_owned(),
+            min_version: Some("4.1.10".to_owned()),
+            max_version: Some("4.2.x".to_owned()),
+            anchor_string: b"com.Tencent.WCDB.Config.Cipher".to_vec(),
+            node_back_offset: 0x10,
+            config_ptr_offset: 0x28,
+            blob_object_offset: 0x88,
+            blob_ptr_offset: 0x08,
+            blob_len_offset: 0x10,
+            max_blob_len: 1024,
+            xor_masks: vec![
+                vec![
+                    0xd2, 0xc7, 0x44, 0x24, 0x58, 0x02, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24,
+                    0x50, 0x48, 0x8b, 0x45, 0x00, 0x48, 0x84, 0x4c, 0x24, 0x48, 0x48, 0x89, 0x44,
+                    0x25, 0x40, 0x48, 0x58, 0x4c, 0x24,
+                ],
+                Vec::new(),
+            ],
+        }
+    }
+}
+
 /// 结构化特征与内存扫描规则集，降低微信小版本更新后的适配成本。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanRuleSet {
@@ -63,6 +122,8 @@ pub struct ScanRuleSet {
     pub module_names: Vec<String>,
     /// `PE` 静态字节特征规则表。
     pub pe_rules: Vec<PeFeatureRule>,
+    /// 微信 `4.1.10+` / `4.2` `Config.Cipher` 对象链规则表。
+    pub config_cipher_rules: Vec<ConfigCipherRule>,
     /// 进程内存标记特征规则表。
     pub memory_markers: Vec<MemoryMarkerRule>,
     /// 是否提取独立 64 位十六进制字符串候选。
@@ -80,17 +141,29 @@ pub struct ScanRuleSet {
 }
 
 impl ScanRuleSet {
-    /// 构建微信 PC 4.x 默认特征规则集。
+    /// 构建微信 PC 4.x 默认特征规则集（优先 `Config.Cipher` 对象链，未命中回退传统扫描）。
     #[must_use]
     pub fn default_wechat4() -> Self {
         Self {
             process_names: vec!["Weixin.exe".to_owned()],
             module_names: vec!["Weixin.dll".to_owned()],
-            pe_rules: vec![PeFeatureRule {
-                name: "sqlcipher_pragma_key_literal".to_owned(),
-                section_name: Some(".rdata".to_owned()),
-                pattern: b"PRAGMA key".iter().copied().map(Some).collect(),
-            }],
+            pe_rules: vec![
+                PeFeatureRule {
+                    name: "sqlcipher_pragma_key_literal".to_owned(),
+                    section_name: Some(".rdata".to_owned()),
+                    pattern: b"PRAGMA key".iter().copied().map(Some).collect(),
+                },
+                PeFeatureRule {
+                    name: CONFIG_ANCHOR_PE_RULE_NAME.to_owned(),
+                    section_name: Some(".rdata".to_owned()),
+                    pattern: b"com.Tencent.WCDB.Config.Cipher"
+                        .iter()
+                        .copied()
+                        .map(Some)
+                        .collect(),
+                },
+            ],
+            config_cipher_rules: vec![ConfigCipherRule::default_wechat42()],
             memory_markers: vec![MemoryMarkerRule {
                 name: "sqlite_hex_key_prefix".to_owned(),
                 marker: b"x'".to_vec(),
@@ -255,14 +328,67 @@ pub trait MemoryScanSource {
     /// 返回关联模块（如 `Weixin.dll`）原始字节用于 `goblin` PE 特征分析。
     fn pe_bytes(&self) -> Option<&[u8]>;
 
+    /// 返回关联模块在目标进程中的加载基址（可选，用于 `RVA` 快速定位）。
+    fn module_base_addr(&self) -> Option<usize> {
+        None
+    }
+
+    /// 按绝对地址只读读取精确字节长度（用于 `Config.Cipher` 对象链指针解引用）。
+    fn read_at(&self, _addr: usize, _len: usize) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
+
     /// 读取全部可读候选内存区域。
     fn read_regions(&self) -> Result<Vec<MemoryRegionSlice>, KeyError>;
+
+    /// 流式分块遍历可读内存区域；当 `visitor(chunk_base_addr, chunk_bytes)` 返回 `false` 时提前终止。
+    fn visit_region_chunks(
+        &self,
+        max_region_bytes: usize,
+        chunk_size: usize,
+        overlap: usize,
+        visitor: &mut dyn FnMut(usize, &[u8]) -> bool,
+    ) -> Result<(), KeyError> {
+        let regions = self.read_regions()?;
+        visit_slices_in_chunks(&regions, max_region_bytes, chunk_size, overlap, visitor);
+        Ok(())
+    }
+}
+
+fn visit_slices_in_chunks(
+    regions: &[MemoryRegionSlice],
+    max_region_bytes: usize,
+    chunk_size: usize,
+    overlap: usize,
+    visitor: &mut dyn FnMut(usize, &[u8]) -> bool,
+) {
+    let step = chunk_size.max(1);
+    for region in regions {
+        let bytes = region.bytes.as_slice();
+        if bytes.is_empty() || bytes.len() > max_region_bytes {
+            continue;
+        }
+        let mut offset = 0_usize;
+        while offset < bytes.len() {
+            let start = if offset == 0 {
+                0
+            } else {
+                offset.saturating_sub(overlap)
+            };
+            let end = offset.saturating_add(step).min(bytes.len());
+            if !visitor(region.base_addr.saturating_add(start), &bytes[start..end]) {
+                return;
+            }
+            offset = end;
+        }
+    }
 }
 
 /// 可注入测试用 `PE` 字节与合成内存切片的内存扫描源。
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryScanSource {
     pe_bytes: Option<Vec<u8>>,
+    module_base_addr: Option<usize>,
     regions: Vec<MemoryRegionSlice>,
 }
 
@@ -280,6 +406,13 @@ impl InMemoryScanSource {
         self
     }
 
+    /// 设置主模块基址（用于验证 `PE RVA` 快速定位）。
+    #[must_use]
+    pub const fn with_module_base_addr(mut self, base_addr: usize) -> Self {
+        self.module_base_addr = Some(base_addr);
+        self
+    }
+
     /// 注入一段可读内存区域切片。
     #[must_use]
     pub fn with_region(mut self, base_addr: usize, bytes: Vec<u8>) -> Self {
@@ -293,14 +426,48 @@ impl MemoryScanSource for InMemoryScanSource {
         self.pe_bytes.as_deref()
     }
 
+    fn module_base_addr(&self) -> Option<usize> {
+        self.module_base_addr
+    }
+
+    fn read_at(&self, addr: usize, len: usize) -> Option<Zeroizing<Vec<u8>>> {
+        if len == 0 {
+            return Some(Zeroizing::new(Vec::new()));
+        }
+        for region in &self.regions {
+            if addr < region.base_addr {
+                continue;
+            }
+            let offset = addr - region.base_addr;
+            if let Some(end) = offset.checked_add(len)
+                && end <= region.bytes.len()
+            {
+                return Some(Zeroizing::new(region.bytes[offset..end].to_vec()));
+            }
+        }
+        None
+    }
+
     fn read_regions(&self) -> Result<Vec<MemoryRegionSlice>, KeyError> {
         Ok(self.regions.clone())
+    }
+
+    fn visit_region_chunks(
+        &self,
+        max_region_bytes: usize,
+        chunk_size: usize,
+        overlap: usize,
+        visitor: &mut dyn FnMut(usize, &[u8]) -> bool,
+    ) -> Result<(), KeyError> {
+        visit_slices_in_chunks(&self.regions, max_region_bytes, chunk_size, overlap, visitor);
+        Ok(())
     }
 }
 
 /// 基于真实 Windows 只读进程句柄（`0x0410`）的内存扫描源。
 struct LiveWin32ScanSource {
     reader: ProcessMemoryReader,
+    module_base_addr: usize,
     module_pe_bytes: Option<Vec<u8>>,
     max_region_bytes: usize,
     total_readable_bytes: usize,
@@ -356,6 +523,7 @@ impl LiveWin32ScanSource {
             let module_pe_bytes = fs::read(&region.module_path).ok();
             sources.push(Self {
                 reader,
+                module_base_addr: region.base_addr,
                 module_pe_bytes,
                 max_region_bytes: rules.max_region_bytes,
                 total_readable_bytes,
@@ -380,6 +548,22 @@ impl MemoryScanSource for LiveWin32ScanSource {
         self.module_pe_bytes.as_deref()
     }
 
+    fn module_base_addr(&self) -> Option<usize> {
+        Some(self.module_base_addr)
+    }
+
+    fn read_at(&self, addr: usize, len: usize) -> Option<Zeroizing<Vec<u8>>> {
+        if len == 0 {
+            return Some(Zeroizing::new(Vec::new()));
+        }
+        let bytes = self.reader.read_memory(addr, len).ok()?;
+        if bytes.len() == len {
+            Some(Zeroizing::new(bytes))
+        } else {
+            None
+        }
+    }
+
     fn read_regions(&self) -> Result<Vec<MemoryRegionSlice>, KeyError> {
         let meta_regions = self.reader.query_readable_regions();
         let mut slices = Vec::new();
@@ -395,6 +579,71 @@ impl MemoryScanSource for LiveWin32ScanSource {
         }
         Ok(slices)
     }
+
+    fn visit_region_chunks(
+        &self,
+        max_region_bytes: usize,
+        chunk_size: usize,
+        overlap: usize,
+        visitor: &mut dyn FnMut(usize, &[u8]) -> bool,
+    ) -> Result<(), KeyError> {
+        let meta_regions = self.reader.query_readable_regions();
+        let effective_max = self.max_region_bytes.min(max_region_bytes);
+        let step = chunk_size.max(1);
+
+        for info in meta_regions {
+            if info.region_size == 0 || info.region_size > effective_max {
+                continue;
+            }
+            let mut offset = 0_usize;
+            let mut tail = Zeroizing::new(Vec::new());
+            let mut tail_base = info.base_addr;
+
+            while offset < info.region_size {
+                let current_size = (info.region_size - offset).min(step);
+                let chunk_addr = info.base_addr.saturating_add(offset);
+                let Ok(chunk) = self.reader.read_memory(chunk_addr, current_size) else {
+                    tail.clear();
+                    offset = offset.saturating_add(current_size);
+                    tail_base = info.base_addr.saturating_add(offset);
+                    continue;
+                };
+                if chunk.is_empty() {
+                    tail.clear();
+                    offset = offset.saturating_add(current_size);
+                    tail_base = info.base_addr.saturating_add(offset);
+                    continue;
+                }
+
+                let data_base = if tail.is_empty() {
+                    chunk_addr
+                } else {
+                    tail_base
+                };
+                let mut combined = Zeroizing::new(Vec::with_capacity(tail.len() + chunk.len()));
+                combined.extend_from_slice(&tail);
+                combined.extend_from_slice(&chunk);
+                let mut chunk_zero = Zeroizing::new(chunk);
+                chunk_zero.zeroize();
+
+                if !visitor(data_base, &combined) {
+                    return Ok(());
+                }
+
+                if overlap > 0 {
+                    let keep = overlap.min(combined.len());
+                    let keep_start = combined.len() - keep;
+                    tail = Zeroizing::new(combined[keep_start..].to_vec());
+                    tail_base = data_base.saturating_add(keep_start);
+                } else {
+                    tail.clear();
+                    tail_base = info.base_addr.saturating_add(offset + current_size);
+                }
+                offset = offset.saturating_add(current_size);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 内存只读扫描返回结果。
@@ -406,6 +655,14 @@ pub struct MemoryScanOutcome {
     pub pe_summary: Option<PeScanSummary>,
     /// 本次扫描提取并去重后的候选密钥数量。
     pub candidates_tested: usize,
+}
+
+struct DbProbeTarget {
+    rel_path: String,
+    salt: [u8; SALT_SIZE],
+    page0: [u8; SQLCIPHER4_PAGE_SIZE],
+    required: bool,
+    matched: Option<KeyHex>,
 }
 
 /// 执行内存候选提取、首页 `PBKDF2`/`HMAC-SHA512` 筛选与强制逐库文件验真闸门。
@@ -423,45 +680,72 @@ pub fn scan_with_source(
 
     let (anchor_rel, anchor_path) = find_anchor_db(db_storage_dir, preferred_sample_db)?;
     let anchor_page0 = read_first_page(&anchor_path)?;
-    let regions = source.read_regions()?;
-
-    let candidates = extract_candidates_from_regions(&regions, rules);
-    if candidates.is_empty() {
-        return Err(KeyError::ScanNotFound {
-            detail: format!("未从可读内存区域提取到任何候选密钥（锚点库 {anchor_rel}）"),
-        });
-    }
+    let mut targets = build_db_probe_targets(db_storage_dir, &anchor_rel, target_dbs)?;
 
     let mut tested = 0_usize;
-    let mut verified_keys = Vec::new();
-    for raw_key in candidates {
-        if tested >= rules.max_pbkdf2_candidates {
-            break;
-        }
-        tested += 1;
-        let candidate = KeyHex::from_bytes(raw_key);
-        if verify_first_page(&candidate, &anchor_page0)? == KeyVerifyStatus::Verified {
-            verified_keys.push(candidate);
-            break;
+
+    // 阶段 1：优先走微信 4.1.10+ / 4.2 Config.Cipher 对象链只读扫描（raw_enc_key）。
+    if !rules.config_cipher_rules.is_empty() {
+        scan_config_cipher_rules(
+            source,
+            pe_summary.as_ref(),
+            rules,
+            &mut targets,
+            &mut tested,
+        )?;
+    }
+
+    let mut key_set = KeySet::new();
+    for target in &targets {
+        if let Some(key) = target.matched.as_ref() {
+            key_set.insert_db_key(&target.rel_path, key.clone());
         }
     }
 
-    let Some(master_key) = verified_keys.into_iter().next() else {
+    let all_required_matched = targets.iter().all(|t| !t.required || t.matched.is_some());
+
+    // 阶段 2：若阶段 1 未覆盖全部必选库（或为旧版 4.0.x–4.1.9 内存形态），回退传统流式扫描。
+    if !all_required_matched {
+        let fallback = extract_legacy_candidates_streaming(source, rules)?;
+        if fallback.is_empty() && key_set.db_keys.is_empty() {
+            return Err(KeyError::ScanNotFound {
+                detail: format!("未从可读内存区域提取到任何候选密钥（锚点库 {anchor_rel}）"),
+            });
+        }
+
+        let anchor_already_matched = targets
+            .iter()
+            .any(|t| t.rel_path == anchor_rel && t.matched.is_some());
+
+        if !anchor_already_matched {
+            let mut master_found = None;
+            for candidate_item in &fallback {
+                if tested >= rules.max_pbkdf2_candidates {
+                    break;
+                }
+                tested += 1;
+                let candidate = candidate_item.to_key_hex();
+                if verify_first_page(&candidate, &anchor_page0)? == KeyVerifyStatus::Verified {
+                    master_found = Some(candidate);
+                    break;
+                }
+            }
+            if let Some(master_key) = master_found {
+                key_set.master_key = Some(master_key);
+            }
+        }
+
+        // 为仍未命中的必选目标库按库逐一补齐 Per-DB Key（覆盖混用/独立键情况）。
+        populate_unmatched_targets_from_legacy(&mut key_set, &mut targets, &fallback, rules, &mut tested)?;
+    }
+
+    if key_set.master_key.is_none() && key_set.db_keys.is_empty() {
         return Err(KeyError::ScanNotFound {
             detail: format!(
                 "已检测 {tested} 个内存候选，但均未通过锚点库 {anchor_rel} 的首页 HMAC-SHA512 校验"
             ),
         });
-    };
-
-    let mut key_set = KeySet::with_master_key(master_key);
-    populate_per_db_overrides_if_needed(
-        &mut key_set,
-        &regions,
-        rules,
-        db_storage_dir,
-        target_dbs,
-    )?;
+    }
 
     verify_keyset_against_db_storage(&key_set, db_storage_dir, preferred_sample_db, target_dbs)?;
 
@@ -472,51 +756,547 @@ pub fn scan_with_source(
     })
 }
 
-fn populate_per_db_overrides_if_needed(
-    key_set: &mut KeySet,
-    regions: &[MemoryRegionSlice],
-    rules: &ScanRuleSet,
+fn build_db_probe_targets(
     db_storage_dir: &Path,
+    anchor_rel: &str,
     target_dbs: &[String],
+) -> Result<Vec<DbProbeTarget>, KeyError> {
+    let discovered = discover_db_files(db_storage_dir)?;
+    let normalized_targets: Vec<String> = target_dbs
+        .iter()
+        .map(|t| normalize_rel_path(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut targets = Vec::with_capacity(discovered.len());
+    for (rel, path) in discovered {
+        let is_explicit = normalized_targets.iter().any(|target| {
+            rel == *target || rel.rsplit('/').next() == Some(target.as_str())
+        });
+        let required = if normalized_targets.is_empty() {
+            true
+        } else {
+            is_explicit || rel == anchor_rel
+        };
+
+        let page0 = match read_first_page(&path) {
+            Ok(p) => p,
+            Err(err) => {
+                if required {
+                    return Err(err);
+                }
+                continue;
+            }
+        };
+        let mut salt = [0_u8; SALT_SIZE];
+        salt.copy_from_slice(&page0[..SALT_SIZE]);
+        targets.push(DbProbeTarget {
+            rel_path: rel,
+            salt,
+            page0,
+            required,
+            matched: None,
+        });
+    }
+    Ok(targets)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DecodedCandidate {
+    raw_key: [u8; MASTER_KEY_BYTES],
+    embedded_salt: Option<[u8; SALT_SIZE]>,
+}
+
+impl DecodedCandidate {
+    fn to_key_hex(self) -> KeyHex {
+        if self.embedded_salt.is_some() {
+            KeyHex::from_raw_enc_bytes(self.raw_key)
+        } else {
+            KeyHex::from_bytes(self.raw_key)
+        }
+    }
+}
+
+fn scan_config_cipher_rules(
+    source: &dyn MemoryScanSource,
+    pe_summary: Option<&PeScanSummary>,
+    rules: &ScanRuleSet,
+    targets: &mut [DbProbeTarget],
+    tested: &mut usize,
 ) -> Result<(), KeyError> {
-    if target_dbs.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
-    let discovered = discover_db_files(db_storage_dir)?;
-    let mut missing_targets = Vec::new();
+    let mut seen_candidates: HashSet<DecodedCandidate> = HashSet::new();
 
-    for target in target_dbs {
-        let Some((rel, path)) = discovered.iter().find(|(rel, _)| {
-            *rel == memotrace_core_crypto::normalize_rel_path(target)
-                || rel.rsplit('/').next()
-                    == Some(memotrace_core_crypto::normalize_rel_path(target).as_str())
-        }) else {
+    for rule in &rules.config_cipher_rules {
+        if targets.iter().all(|t| !t.required || t.matched.is_some())
+            && targets.iter().all(|t| t.matched.is_some())
+        {
+            break;
+        }
+        if rule.anchor_string.is_empty() {
+            continue;
+        }
+
+        let anchor_addrs = locate_rule_anchor_addrs(source, pe_summary, rules, rule)?;
+        if anchor_addrs.is_empty() {
+            continue;
+        }
+
+        let Some(anchor_len_u64) = u64::try_from(rule.anchor_string.len()).ok() else {
             continue;
         };
-        let page0 = read_first_page(path)?;
+        let mut pair_patterns = Vec::with_capacity(anchor_addrs.len());
+        for &addr in &anchor_addrs {
+            if let Ok(addr_u64) = u64::try_from(addr) {
+                let mut pat = [0_u8; 16];
+                pat[..8].copy_from_slice(&addr_u64.to_le_bytes());
+                pat[8..16].copy_from_slice(&anchor_len_u64.to_le_bytes());
+                pair_patterns.push(pat);
+            }
+        }
+        if pair_patterns.is_empty() {
+            continue;
+        }
+
+        let mut seen_config_ptrs: HashSet<usize> = HashSet::new();
+        let mut scan_err: Option<KeyError> = None;
+
+        source.visit_region_chunks(
+            rules.max_region_bytes,
+            DEFAULT_SCAN_CHUNK_BYTES,
+            0x80,
+            &mut |chunk_base, chunk_bytes| {
+                if targets.iter().all(|t| t.matched.is_some()) {
+                    return false;
+                }
+                for qaddr in find_16byte_patterns(chunk_base, chunk_bytes, &pair_patterns) {
+                    let Some(blob) = read_config_cipher_blob(
+                        source,
+                        rule,
+                        qaddr,
+                        &anchor_addrs,
+                        &mut seen_config_ptrs,
+                    ) else {
+                        continue;
+                    };
+
+                    for cand in decode_config_blob_candidates(&blob, rule, rules.min_unique_bytes) {
+                        if !seen_candidates.insert(cand) {
+                            continue;
+                        }
+                        if let Err(err) =
+                            verify_raw_candidate_against_targets(cand, targets, tested)
+                        {
+                            scan_err = Some(err);
+                            return false;
+                        }
+                        if targets.iter().all(|t| t.matched.is_some()) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+        )?;
+
+        if let Some(err) = scan_err {
+            return Err(err);
+        }
+    }
+
+    Ok(())
+}
+
+fn locate_rule_anchor_addrs(
+    source: &dyn MemoryScanSource,
+    pe_summary: Option<&PeScanSummary>,
+    rules: &ScanRuleSet,
+    rule: &ConfigCipherRule,
+) -> Result<HashSet<usize>, KeyError> {
+    let mut addrs = HashSet::new();
+
+    if let (Some(summary), Some(base_addr)) = (pe_summary, source.module_base_addr()) {
+        for hit in &summary.hits {
+            if hit.rule_name == CONFIG_ANCHOR_PE_RULE_NAME
+                && let Some(va) = base_addr.checked_add(usize::try_from(hit.rva).unwrap_or(usize::MAX))
+                && let Some(read_back) = source.read_at(va, rule.anchor_string.len())
+                && read_back.as_slice() == rule.anchor_string.as_slice()
+            {
+                addrs.insert(va);
+            }
+        }
+    }
+
+    if !addrs.is_empty() {
+        return Ok(addrs);
+    }
+
+    let overlap = rule.anchor_string.len().saturating_sub(1);
+    source.visit_region_chunks(
+        rules.max_region_bytes,
+        DEFAULT_SCAN_CHUNK_BYTES,
+        overlap,
+        &mut |chunk_base, chunk_bytes| {
+            for rel_off in find_subslice_offsets(chunk_bytes, &rule.anchor_string) {
+                addrs.insert(chunk_base.saturating_add(rel_off));
+            }
+            true
+        },
+    )?;
+
+    Ok(addrs)
+}
+
+fn read_config_cipher_blob(
+    source: &dyn MemoryScanSource,
+    rule: &ConfigCipherRule,
+    qaddr: usize,
+    anchor_addrs: &HashSet<usize>,
+    seen_config_ptrs: &mut HashSet<usize>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let node_base = qaddr.checked_sub(rule.node_back_offset)?;
+    let node_read_len = rule
+        .node_back_offset
+        .checked_add(16)?
+        .max(rule.config_ptr_offset.checked_add(8)?);
+    let node = source.read_at(node_base, node_read_len)?;
+
+    let str_ptr = read_usize_le(&node, rule.node_back_offset)?;
+    let str_len = read_usize_le(&node, rule.node_back_offset.checked_add(8)?)?;
+    if !anchor_addrs.contains(&str_ptr) || str_len != rule.anchor_string.len() {
+        return None;
+    }
+
+    let config_ptr = read_usize_le(&node, rule.config_ptr_offset)?;
+    if !is_valid_user_addr(config_ptr) || !seen_config_ptrs.insert(config_ptr) {
+        return None;
+    }
+
+    let obj_addr = config_ptr.checked_add(rule.blob_object_offset)?;
+    let obj_read_len = rule
+        .blob_ptr_offset
+        .checked_add(8)?
+        .max(rule.blob_len_offset.checked_add(8)?);
+    let obj = source.read_at(obj_addr, obj_read_len)?;
+
+    let data_ptr = read_usize_le(&obj, rule.blob_ptr_offset)?;
+    let data_len = read_usize_le(&obj, rule.blob_len_offset)?;
+    if data_len == 0 || data_len > rule.max_blob_len || !is_valid_user_addr(data_ptr) {
+        return None;
+    }
+
+    source.read_at(data_ptr, data_len)
+}
+
+fn decode_config_blob_candidates(
+    blob: &[u8],
+    rule: &ConfigCipherRule,
+    min_unique_bytes: usize,
+) -> Vec<DecodedCandidate> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let masks: &[Vec<u8>] = if rule.xor_masks.is_empty() {
+        &[Vec::new()]
+    } else {
+        &rule.xor_masks
+    };
+
+    for mask in masks {
+        let decoded: Zeroizing<Vec<u8>> = if mask.is_empty() {
+            Zeroizing::new(blob.to_vec())
+        } else {
+            let mut buf = Zeroizing::new(Vec::with_capacity(blob.len()));
+            for (idx, &b) in blob.iter().enumerate() {
+                buf.push(b ^ mask[idx % mask.len()]);
+            }
+            buf
+        };
+
+        for cand in extract_x_hex_literals(&decoded, min_unique_bytes) {
+            if seen.insert(cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+fn verify_raw_candidate_against_targets(
+    cand: DecodedCandidate,
+    targets: &mut [DbProbeTarget],
+    tested: &mut usize,
+) -> Result<(), KeyError> {
+    let key = KeyHex::from_raw_enc_bytes(cand.raw_key);
+    let mut matched_any = false;
+
+    if let Some(emb_salt) = cand.embedded_salt {
+        for target in targets.iter_mut() {
+            if target.matched.is_some() || target.salt != emb_salt {
+                continue;
+            }
+            *tested += 1;
+            if verify_first_page(&key, &target.page0)? == KeyVerifyStatus::Verified {
+                target.matched = Some(key.clone());
+                matched_any = true;
+            }
+        }
+        if matched_any {
+            return Ok(());
+        }
+    }
+
+    for target in targets.iter_mut() {
+        if target.matched.is_some() {
+            continue;
+        }
+        *tested += 1;
+        if verify_first_page(&key, &target.page0)? == KeyVerifyStatus::Verified {
+            target.matched = Some(key.clone());
+        }
+    }
+    Ok(())
+}
+
+fn populate_unmatched_targets_from_legacy(
+    key_set: &mut KeySet,
+    targets: &mut [DbProbeTarget],
+    candidates: &[DecodedCandidate],
+    rules: &ScanRuleSet,
+    tested: &mut usize,
+) -> Result<(), KeyError> {
+    for target in targets.iter_mut() {
+        if !target.required || target.matched.is_some() {
+            continue;
+        }
         if let Some(master) = key_set.master_key.as_ref()
-            && verify_first_page(master, &page0)? == KeyVerifyStatus::Verified
+            && verify_first_page(master, &target.page0)? == KeyVerifyStatus::Verified
         {
             continue;
         }
-        missing_targets.push((rel.clone(), page0));
-    }
-
-    if missing_targets.is_empty() {
-        return Ok(());
-    }
-
-    let candidates = extract_candidates_from_regions(regions, rules);
-    for (rel, page0) in missing_targets {
-        for raw_key in candidates.iter().take(rules.max_pbkdf2_candidates) {
-            let candidate = KeyHex::from_bytes(*raw_key);
-            if verify_first_page(&candidate, &page0)? == KeyVerifyStatus::Verified {
-                key_set.insert_db_key(&rel, candidate);
+        let mut local_tested = 0_usize;
+        for cand in candidates {
+            if local_tested >= rules.max_pbkdf2_candidates {
+                break;
+            }
+            if let Some(emb_salt) = cand.embedded_salt
+                && emb_salt != target.salt
+            {
+                continue;
+            }
+            local_tested += 1;
+            *tested += 1;
+            let key = cand.to_key_hex();
+            if verify_first_page(&key, &target.page0)? == KeyVerifyStatus::Verified {
+                key_set.insert_db_key(&target.rel_path, key.clone());
+                target.matched = Some(key);
                 break;
             }
         }
     }
     Ok(())
+}
+
+fn extract_legacy_candidates_streaming(
+    source: &dyn MemoryScanSource,
+    rules: &ScanRuleSet,
+) -> Result<Vec<DecodedCandidate>, KeyError> {
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    let marker_overlap = rules
+        .memory_markers
+        .iter()
+        .map(|m| m.marker.len().saturating_add(196))
+        .max()
+        .unwrap_or(200)
+        .max(200);
+
+    // 1. 优先按显式内存标记规则提取高置信候选密钥（含 x'<64..192hex>' 直解盐值）。
+    source.visit_region_chunks(
+        rules.max_region_bytes,
+        DEFAULT_SCAN_CHUNK_BYTES,
+        marker_overlap,
+        &mut |_base, bytes| {
+            for marker_rule in &rules.memory_markers {
+                extract_marker_candidates_decoded(
+                    bytes,
+                    marker_rule,
+                    rules.min_unique_bytes,
+                    &mut seen,
+                    &mut candidates,
+                );
+            }
+            for cand in extract_x_hex_literals(bytes, rules.min_unique_bytes) {
+                if seen.insert(cand) {
+                    candidates.push(cand);
+                }
+            }
+            true
+        },
+    )?;
+
+    // 2. 其次提取独立 64 位 ASCII 十六进制密钥串。
+    if rules.scan_ascii_hex {
+        source.visit_region_chunks(
+            rules.max_region_bytes,
+            DEFAULT_SCAN_CHUNK_BYTES,
+            MASTER_KEY_BYTES * 2 + 2,
+            &mut |_base, bytes| {
+                extract_ascii_hex_candidates(bytes, &mut seen, &mut candidates);
+                true
+            },
+        )?;
+    }
+
+    // 3. 最后执行对齐高熵 32 字节原始密钥滑窗扫描。
+    if rules.scan_aligned_raw_windows {
+        let step = rules.raw_window_step.max(1);
+        source.visit_region_chunks(
+            rules.max_region_bytes,
+            DEFAULT_SCAN_CHUNK_BYTES,
+            MASTER_KEY_BYTES,
+            &mut |_base, bytes| {
+                extract_aligned_raw_candidates(
+                    bytes,
+                    step,
+                    rules.min_unique_bytes,
+                    &mut seen,
+                    &mut candidates,
+                );
+                true
+            },
+        )?;
+    }
+
+    Ok(candidates)
+}
+
+fn read_usize_le(buf: &[u8], offset: usize) -> Option<usize> {
+    let end = offset.checked_add(8)?;
+    let slice = buf.get(offset..end)?;
+    let val = u64::from_le_bytes(slice.try_into().ok()?);
+    usize::try_from(val).ok()
+}
+
+const fn is_valid_user_addr(addr: usize) -> bool {
+    addr >= WINDOWS_MIN_USER_ADDR && addr < WINDOWS_MAX_USER_ADDR
+}
+
+fn find_subslice_offsets(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return offsets;
+    }
+    let first = needle[0];
+    let mut idx = 0_usize;
+    let limit = haystack.len() - needle.len();
+    while idx <= limit {
+        if haystack[idx] == first && haystack[idx..idx + needle.len()] == *needle {
+            offsets.push(idx);
+            idx += needle.len();
+        } else {
+            idx += 1;
+        }
+    }
+    offsets
+}
+
+fn find_16byte_patterns(base_addr: usize, haystack: &[u8], patterns: &[[u8; 16]]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    if patterns.is_empty() || haystack.len() < 16 {
+        return hits;
+    }
+    let len_bytes = &patterns[0][8..16];
+    let limit = haystack.len() - 16;
+    for idx in 0..=limit {
+        if haystack[idx + 8..idx + 16] != *len_bytes {
+            continue;
+        }
+        let candidate = &haystack[idx..idx + 16];
+        if patterns.iter().any(|p| p.as_slice() == candidate) {
+            hits.push(base_addr.saturating_add(idx));
+        }
+    }
+    hits
+}
+
+fn extract_x_hex_literals(bytes: &[u8], min_unique_bytes: usize) -> Vec<DecodedCandidate> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut idx = 0_usize;
+
+    while idx + 67 <= bytes.len() {
+        if (bytes[idx] == b'x' || bytes[idx] == b'X') && bytes[idx + 1] == b'\'' {
+            let hex_start = idx + 2;
+            let mut hex_end = hex_start;
+            while hex_end < bytes.len()
+                && hex_end - hex_start <= 192
+                && bytes[hex_end].is_ascii_hexdigit()
+            {
+                hex_end += 1;
+            }
+            let hex_len = hex_end - hex_start;
+            if (64..=192).contains(&hex_len)
+                && bytes.get(hex_end) == Some(&b'\'')
+                && let Ok(hex_str) = core::str::from_utf8(&bytes[hex_start..hex_end])
+            {
+                let mut starts = vec![0_usize];
+                if hex_len > 96 {
+                    let mut pos = 0_usize;
+                    while pos + 64 <= hex_len {
+                        starts.push(pos);
+                        pos += 32;
+                    }
+                    starts.push(hex_len - 64);
+                }
+                starts.sort_unstable();
+                starts.dedup();
+
+                for start in starts {
+                    let Some(key_slice) = hex_str.get(start..start + 64) else {
+                        continue;
+                    };
+                    let Ok(parsed) = KeyHex::from_hex(key_slice) else {
+                        continue;
+                    };
+                    let raw_key = *parsed.as_bytes();
+                    if !has_sufficient_byte_diversity(&raw_key, min_unique_bytes) {
+                        continue;
+                    }
+                    let embedded_salt = hex_str
+                        .get(start + 64..start + 96)
+                        .and_then(decode_16byte_hex);
+                    let item = DecodedCandidate {
+                        raw_key,
+                        embedded_salt,
+                    };
+                    if seen.insert(item) {
+                        out.push(item);
+                    }
+                }
+                idx = hex_end + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    out
+}
+
+fn decode_16byte_hex(hex: &str) -> Option<[u8; SALT_SIZE]> {
+    if hex.len() != SALT_SIZE * 2 {
+        return None;
+    }
+    let mut out = [0_u8; SALT_SIZE];
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let hi = char::from(chunk[0]).to_digit(16)?;
+        let lo = char::from(chunk[1]).to_digit(16)?;
+        out[idx] = u8::try_from((hi << 4) | lo).ok()?;
+    }
+    Some(out)
 }
 
 fn read_first_page(db_path: &Path) -> Result<[u8; SQLCIPHER4_PAGE_SIZE], KeyError> {
@@ -539,65 +1319,26 @@ fn read_first_page(db_path: &Path) -> Result<[u8; SQLCIPHER4_PAGE_SIZE], KeyErro
     Ok(buf)
 }
 
-fn extract_candidates_from_regions(
-    regions: &[MemoryRegionSlice],
-    rules: &ScanRuleSet,
-) -> Vec<[u8; MASTER_KEY_BYTES]> {
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-
-    let valid_regions: Vec<&[u8]> = regions
-        .iter()
-        .map(|r| r.bytes.as_slice())
-        .filter(|b| !b.is_empty() && b.len() <= rules.max_region_bytes)
-        .collect();
-
-    // 1. 优先跨全部区域按显式内存标记规则提取高置信候选密钥。
-    for bytes in &valid_regions {
-        for marker_rule in &rules.memory_markers {
-            extract_marker_candidates(bytes, marker_rule, &mut seen, &mut candidates);
-        }
-    }
-
-    // 2. 其次提取独立 64 位 ASCII 十六进制密钥串。
-    if rules.scan_ascii_hex {
-        for bytes in &valid_regions {
-            extract_ascii_hex_candidates(bytes, &mut seen, &mut candidates);
-        }
-    }
-
-    // 3. 最后执行对齐高熵 32 字节原始密钥滑窗扫描。
-    if rules.scan_aligned_raw_windows {
-        let step = rules.raw_window_step.max(1);
-        for bytes in &valid_regions {
-            extract_aligned_raw_candidates(
-                bytes,
-                step,
-                rules.min_unique_bytes,
-                &mut seen,
-                &mut candidates,
-            );
-        }
-    }
-
-    candidates
-}
-
 fn push_candidate(
     raw: [u8; MASTER_KEY_BYTES],
-    seen: &mut HashSet<[u8; MASTER_KEY_BYTES]>,
-    out: &mut Vec<[u8; MASTER_KEY_BYTES]>,
+    seen: &mut HashSet<DecodedCandidate>,
+    out: &mut Vec<DecodedCandidate>,
 ) {
-    if seen.insert(raw) {
-        out.push(raw);
+    let item = DecodedCandidate {
+        raw_key: raw,
+        embedded_salt: None,
+    };
+    if seen.insert(item) {
+        out.push(item);
     }
 }
 
-fn extract_marker_candidates(
+fn extract_marker_candidates_decoded(
     bytes: &[u8],
     rule: &MemoryMarkerRule,
-    seen: &mut HashSet<[u8; MASTER_KEY_BYTES]>,
-    out: &mut Vec<[u8; MASTER_KEY_BYTES]>,
+    min_unique_bytes: usize,
+    seen: &mut HashSet<DecodedCandidate>,
+    out: &mut Vec<DecodedCandidate>,
 ) {
     if rule.marker.is_empty() || bytes.len() < rule.marker.len() {
         return;
@@ -626,7 +1367,9 @@ fn extract_marker_candidates(
 
         match rule.encoding {
             CandidateKeyEncoding::Raw32 => {
-                if let Ok(raw) = <[u8; MASTER_KEY_BYTES]>::try_from(&bytes[start..end]) {
+                if let Ok(raw) = <[u8; MASTER_KEY_BYTES]>::try_from(&bytes[start..end])
+                    && has_sufficient_byte_diversity(&raw, min_unique_bytes)
+                {
                     push_candidate(raw, seen, out);
                 }
             }
@@ -643,8 +1386,8 @@ fn extract_marker_candidates(
 
 fn extract_ascii_hex_candidates(
     bytes: &[u8],
-    seen: &mut HashSet<[u8; MASTER_KEY_BYTES]>,
-    out: &mut Vec<[u8; MASTER_KEY_BYTES]>,
+    seen: &mut HashSet<DecodedCandidate>,
+    out: &mut Vec<DecodedCandidate>,
 ) {
     let hex_len = MASTER_KEY_BYTES * 2;
     let mut run_start: Option<usize> = None;
@@ -676,8 +1419,8 @@ fn extract_aligned_raw_candidates(
     bytes: &[u8],
     step: usize,
     min_unique_bytes: usize,
-    seen: &mut HashSet<[u8; MASTER_KEY_BYTES]>,
-    out: &mut Vec<[u8; MASTER_KEY_BYTES]>,
+    seen: &mut HashSet<DecodedCandidate>,
+    out: &mut Vec<DecodedCandidate>,
 ) {
     if bytes.len() < MASTER_KEY_BYTES {
         return;

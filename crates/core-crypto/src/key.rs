@@ -15,6 +15,36 @@ pub const MASTER_KEY_BYTES: usize = 32;
 /// 16 字节离线 V2 媒体 AES 密钥长度。
 pub const V2_AES_KEY_BYTES: usize = 16;
 
+/// 数据库密钥的派生解析模式，兼容传统 `passphrase`（256,000 轮 `PBKDF2`）与微信 `4.1.10+`/`4.2` `raw_enc_key` 直解。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMode {
+    /// 自动判定：优先校验 `RawEncKey`（2 轮 `mac_key`），未命中再回退 `Passphrase`（256,000 轮 `PBKDF2`）。
+    #[default]
+    Auto,
+    /// 口令模式：执行 256,000 轮 `PBKDF2-HMAC-SHA512` 派生单库 `enc_key`。
+    Passphrase,
+    /// 原始派生密钥模式：直接以 32 字节作为 `enc_key`，仅执行 2 轮 `mac_key` 派生。
+    RawEncKey,
+}
+
+impl KeyMode {
+    /// 是否为自动模式。
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// 首页校验后实际确认的密钥模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedKeyMode {
+    /// 已通过 256,000 轮 `PBKDF2-HMAC-SHA512` 派生校验。
+    Passphrase,
+    /// 已通过 `raw_enc_key` 直接校验。
+    RawEncKey,
+}
+
 /// 严格脱敏的 32 字节数据库密钥包装类型。
 ///
 /// 底层字节实现 `Zeroize` 与 `ZeroizeOnDrop`，`Debug` 与 `Display` 仅输出真实 `SHA-256` 前 4 字节指纹。
@@ -22,24 +52,73 @@ pub const V2_AES_KEY_BYTES: usize = 16;
 pub struct KeyHex {
     raw: [u8; MASTER_KEY_BYTES],
     fingerprint_prefix: [u8; 4],
+    #[zeroize(skip)]
+    mode: KeyMode,
 }
 
 impl KeyHex {
-    /// 从 64 位十六进制字符串解析 32 字节密钥，并计算 `SHA-256` 脱敏指纹。
+    /// 从 64 位十六进制字符串解析 32 字节密钥（默认 `KeyMode::Auto`），并计算 `SHA-256` 脱敏指纹。
     pub fn from_hex(hex: &str) -> Result<Self, CryptoError> {
-        let raw = decode_hex_array::<MASTER_KEY_BYTES>(hex)?;
-        Ok(Self::from_bytes(raw))
+        Self::from_hex_with_mode(hex, KeyMode::Auto)
     }
 
-    /// 从 32 字节原始数组构造密钥并计算 `SHA-256` 脱敏指纹。
+    /// 从 64 位十六进制字符串及显式 `KeyMode` 解析 32 字节密钥。
+    pub fn from_hex_with_mode(hex: &str, mode: KeyMode) -> Result<Self, CryptoError> {
+        let raw = decode_hex_array::<MASTER_KEY_BYTES>(hex)?;
+        Ok(Self::from_bytes_with_mode(raw, mode))
+    }
+
+    /// 解析显式标注为 `KeyMode::RawEncKey` 的 64 位十六进制密钥。
+    pub fn from_raw_enc_hex(hex: &str) -> Result<Self, CryptoError> {
+        Self::from_hex_with_mode(hex, KeyMode::RawEncKey)
+    }
+
+    /// 解析显式标注为 `KeyMode::Passphrase` 的 64 位十六进制密钥。
+    pub fn from_passphrase_hex(hex: &str) -> Result<Self, CryptoError> {
+        Self::from_hex_with_mode(hex, KeyMode::Passphrase)
+    }
+
+    /// 从 32 字节原始数组构造密钥（默认 `KeyMode::Auto`）并计算 `SHA-256` 脱敏指纹。
     #[must_use]
     pub fn from_bytes(bytes: [u8; MASTER_KEY_BYTES]) -> Self {
+        Self::from_bytes_with_mode(bytes, KeyMode::Auto)
+    }
+
+    /// 从 32 字节原始数组与显式 `KeyMode` 构造密钥。
+    #[must_use]
+    pub fn from_bytes_with_mode(bytes: [u8; MASTER_KEY_BYTES], mode: KeyMode) -> Self {
         let digest = Sha256::digest(bytes);
         let fingerprint_prefix = [digest[0], digest[1], digest[2], digest[3]];
         Self {
             raw: bytes,
             fingerprint_prefix,
+            mode,
         }
+    }
+
+    /// 构造显式 `KeyMode::RawEncKey` 的 32 字节密钥。
+    #[must_use]
+    pub fn from_raw_enc_bytes(bytes: [u8; MASTER_KEY_BYTES]) -> Self {
+        Self::from_bytes_with_mode(bytes, KeyMode::RawEncKey)
+    }
+
+    /// 构造显式 `KeyMode::Passphrase` 的 32 字节密钥。
+    #[must_use]
+    pub fn from_passphrase_bytes(bytes: [u8; MASTER_KEY_BYTES]) -> Self {
+        Self::from_bytes_with_mode(bytes, KeyMode::Passphrase)
+    }
+
+    /// 返回附加指定 `KeyMode` 的副本。
+    #[must_use]
+    pub const fn with_mode(mut self, mode: KeyMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// 返回当前密钥配置的派生解析模式。
+    #[must_use]
+    pub const fn mode(&self) -> KeyMode {
+        self.mode
     }
 
     /// 借用原始 32 字节密钥切片（仅限内存加解密调用）。
@@ -205,17 +284,28 @@ impl KeySet {
 
     /// 从 JSON 字符串解析 `KeySet`。
     ///
-    /// 兼容 `master_key` / `key_hex`、`db_keys` 与 `v2_media_key` 字段，
-    /// 解析后临时字符串均在作用域结束时自动清零。
+    /// 兼容 `master_key` / `key_hex`、`db_keys`、`v2_media_key` 及可选 `key_mode` /
+    /// `master_key_mode` / `db_key_modes` 字段，解析后临时字符串均在作用域结束时自动清零。
     pub fn from_json_str(json: &str) -> Result<Self, CryptoError> {
         let raw: KeySetJsonRaw =
             serde_json::from_str(json).map_err(|err| CryptoError::JsonError(err.to_string()))?;
 
+        let master_mode = raw.master_key_mode.unwrap_or(raw.key_mode);
         let master_hex = raw.master_key.as_deref().or(raw.key_hex.as_deref());
         let master_key = match master_hex {
-            Some(hex) if !hex.trim().is_empty() => Some(KeyHex::from_hex(hex)?),
+            Some(hex) if !hex.trim().is_empty() => {
+                Some(KeyHex::from_hex_with_mode(hex, master_mode)?)
+            }
             _ => None,
         };
+
+        let mut normalized_modes = BTreeMap::new();
+        for (rel_path, mode) in &raw.db_key_modes {
+            let norm = normalize_rel_path(rel_path);
+            if !norm.is_empty() {
+                normalized_modes.insert(norm, *mode);
+            }
+        }
 
         let mut db_keys = BTreeMap::new();
         for (rel_path, hex) in &raw.db_keys {
@@ -225,7 +315,11 @@ impl KeySet {
                     "db_keys 中存在空的数据库相对路径".to_owned(),
                 ));
             }
-            db_keys.insert(norm, KeyHex::from_hex(hex)?);
+            let mode = normalized_modes
+                .get(&norm)
+                .copied()
+                .unwrap_or(raw.key_mode);
+            db_keys.insert(norm, KeyHex::from_hex_with_mode(hex, mode)?);
         }
 
         let v2_media_key = match raw.v2_media_key.as_ref() {
@@ -245,12 +339,19 @@ impl KeySet {
 
     /// 将 `KeySet` 序列化为装在 `Zeroizing<String>` 中的 JSON 字符串。
     pub fn to_json_zeroizing(&self) -> Result<Zeroizing<String>, CryptoError> {
+        let master_key_mode = self
+            .master_key
+            .as_ref()
+            .map(KeyHex::mode)
+            .filter(|m| !m.is_auto());
         let mut raw = KeySetJsonSer {
             master_key: self
                 .master_key
                 .as_ref()
                 .map(|k| k.to_hex_zeroizing().to_string()),
+            master_key_mode,
             db_keys: BTreeMap::new(),
+            db_key_modes: BTreeMap::new(),
             v2_media_key: self.v2_media_key.as_ref().map(|v2| V2MediaKeyJsonRaw {
                 aes_key_hex: encode_hex_zeroizing(v2.aes_key()).to_string(),
                 xor_key: v2.xor_key(),
@@ -258,10 +359,12 @@ impl KeySet {
         };
 
         for (rel_path, key) in &self.db_keys {
-            raw.db_keys.insert(
-                normalize_rel_path(rel_path),
-                key.to_hex_zeroizing().to_string(),
-            );
+            let norm = normalize_rel_path(rel_path);
+            raw.db_keys
+                .insert(norm.clone(), key.to_hex_zeroizing().to_string());
+            if !key.mode().is_auto() {
+                raw.db_key_modes.insert(norm, key.mode());
+            }
         }
 
         let serialized = serde_json::to_string_pretty(&raw)
@@ -308,7 +411,13 @@ struct KeySetJsonRaw {
     #[serde(default)]
     key_hex: Option<String>,
     #[serde(default)]
+    key_mode: KeyMode,
+    #[serde(default)]
+    master_key_mode: Option<KeyMode>,
+    #[serde(default)]
     db_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default)]
     v2_media_key: Option<V2MediaKeyJsonRaw>,
 }
@@ -334,8 +443,12 @@ impl Drop for KeySetJsonRaw {
 struct KeySetJsonSer {
     #[serde(skip_serializing_if = "Option::is_none")]
     master_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    master_key_mode: Option<KeyMode>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     db_keys: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     v2_media_key: Option<V2MediaKeyJsonRaw>,
 }

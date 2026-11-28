@@ -13,7 +13,7 @@ use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CryptoError;
-use crate::key::KeyHex;
+use crate::key::{KeyHex, KeyMode, ResolvedKeyMode};
 use crate::{
     PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC,
     validate_first_page_len,
@@ -51,9 +51,66 @@ impl DerivedDbKeys {
     /// 使用 32 字节原始密钥与 16 字节首页 `salt` 派生 `enc_key`（256,000 轮）与 `mac_key`（2 轮）。
     #[must_use]
     pub fn derive(key: &KeyHex, salt: &[u8; SALT_SIZE]) -> Self {
+        Self::derive_from_passphrase(key, salt)
+    }
+
+    /// `Passphrase` 模式：使用 32 字节口令与 16 字节 `salt` 执行 256,000 轮 `PBKDF2-HMAC-SHA512`
+    /// 派生 `enc_key`，并再执行 2 轮派生 `mac_key`。
+    #[must_use]
+    pub fn derive_from_passphrase(key: &KeyHex, salt: &[u8; SALT_SIZE]) -> Self {
         let mut enc_key = [0_u8; 32];
         pbkdf2_hmac::<Sha512>(key.as_bytes(), salt, PBKDF2_ROUNDS, &mut enc_key);
+        Self::from_enc_key_and_salt(enc_key, salt)
+    }
 
+    /// `RawEncKey` 模式：跳过 256,000 轮 `PBKDF2`，直接以 32 字节密钥作为 `enc_key`
+    /// 并结合 `salt ^ 0x3a` 执行 2 轮 `PBKDF2-HMAC-SHA512` 派生 `mac_key`。
+    #[must_use]
+    pub fn from_raw_enc_key(key: &KeyHex, salt: &[u8; SALT_SIZE]) -> Self {
+        Self::from_enc_key_and_salt(*key.as_bytes(), salt)
+    }
+
+    /// 对照数据库第 1 页（至少 4096 字节）按 `KeyMode` 解析并校验唯一有效的 `DerivedDbKeys` 与模式。
+    pub fn resolve_for_first_page(
+        key: &KeyHex,
+        first_page: &[u8],
+    ) -> Result<(Self, ResolvedKeyMode), CryptoError> {
+        validate_first_page_len(first_page.len())?;
+        let page = &first_page[..SQLCIPHER4_PAGE_SIZE];
+        let salt: [u8; SALT_SIZE] =
+            page[..SALT_SIZE]
+                .try_into()
+                .map_err(|_| CryptoError::InvalidPageLayout {
+                    actual_bytes: first_page.len(),
+                })?;
+
+        match key.mode() {
+            KeyMode::RawEncKey => {
+                let derived = Self::from_raw_enc_key(key, &salt);
+                verify_page_hmac(&derived.mac_key, page, 1)?;
+                Ok((derived, ResolvedKeyMode::RawEncKey))
+            }
+            KeyMode::Passphrase => {
+                let derived = Self::derive_from_passphrase(key, &salt);
+                verify_page_hmac(&derived.mac_key, page, 1)?;
+                Ok((derived, ResolvedKeyMode::Passphrase))
+            }
+            KeyMode::Auto => {
+                let raw_derived = Self::from_raw_enc_key(key, &salt);
+                match verify_page_hmac(&raw_derived.mac_key, page, 1) {
+                    Ok(()) => return Ok((raw_derived, ResolvedKeyMode::RawEncKey)),
+                    Err(CryptoError::HmacMismatch | CryptoError::PageHmacMismatch { .. }) => {}
+                    Err(other) => return Err(other),
+                }
+
+                let pass_derived = Self::derive_from_passphrase(key, &salt);
+                verify_page_hmac(&pass_derived.mac_key, page, 1)?;
+                Ok((pass_derived, ResolvedKeyMode::Passphrase))
+            }
+        }
+    }
+
+    fn from_enc_key_and_salt(enc_key: [u8; 32], salt: &[u8; SALT_SIZE]) -> Self {
         let mut mac_salt = [0_u8; SALT_SIZE];
         for (dst, &src) in mac_salt.iter_mut().zip(salt.iter()) {
             *dst = src ^ 0x3a;
@@ -76,27 +133,32 @@ impl DerivedDbKeys {
     }
 }
 
-/// 校验证明给定 32 字节密钥是否匹配首页缓冲区（`page0` 至少 4096 字节）。
-pub fn verify_first_page(key: &KeyHex, page0: &[u8]) -> Result<KeyVerifyStatus, CryptoError> {
-    validate_first_page_len(page0.len())?;
-    let first_page = &page0[..SQLCIPHER4_PAGE_SIZE];
-    let salt: [u8; SALT_SIZE] = first_page[..SALT_SIZE]
-        .try_into()
-        .map_err(|_| CryptoError::InvalidPageLayout {
-            actual_bytes: page0.len(),
-        })?;
-    let derived = DerivedDbKeys::derive(key, &salt);
-    match verify_page_hmac(&derived.mac_key, first_page, 1) {
-        Ok(()) => Ok(KeyVerifyStatus::Verified),
-        Err(CryptoError::HmacMismatch | CryptoError::PageHmacMismatch { .. }) => {
-            Ok(KeyVerifyStatus::Rejected)
-        }
+/// 校验证明给定 32 字节密钥是否匹配首页缓冲区（`page0` 至少 4096 字节），通过时返回解析出的模式。
+pub fn verify_first_page_with_mode(
+    key: &KeyHex,
+    page0: &[u8],
+) -> Result<Option<ResolvedKeyMode>, CryptoError> {
+    match DerivedDbKeys::resolve_for_first_page(key, page0) {
+        Ok((_, resolved)) => Ok(Some(resolved)),
+        Err(CryptoError::HmacMismatch | CryptoError::PageHmacMismatch { .. }) => Ok(None),
         Err(other) => Err(other),
     }
 }
 
-/// 以严格只读模式打开数据库文件并读取前 4096 字节执行首页 `HMAC-SHA512` 校验。
-pub fn verify_first_page_file(key: &KeyHex, db_path: &Path) -> Result<KeyVerifyStatus, CryptoError> {
+/// 校验证明给定 32 字节密钥是否匹配首页缓冲区（`page0` 至少 4096 字节）。
+pub fn verify_first_page(key: &KeyHex, page0: &[u8]) -> Result<KeyVerifyStatus, CryptoError> {
+    Ok(if verify_first_page_with_mode(key, page0)?.is_some() {
+        KeyVerifyStatus::Verified
+    } else {
+        KeyVerifyStatus::Rejected
+    })
+}
+
+/// 以严格只读模式打开数据库文件并读取前 4096 字节执行首页 `HMAC-SHA512` 校验，通过时返回解析出的模式。
+pub fn verify_first_page_file_with_mode(
+    key: &KeyHex,
+    db_path: &Path,
+) -> Result<Option<ResolvedKeyMode>, CryptoError> {
     let mut file = File::open(db_path)
         .map_err(|err| CryptoError::io(format!("只读打开数据库首页失败: {}", db_path.display()), &err))?;
 
@@ -113,7 +175,18 @@ pub fn verify_first_page_file(key: &KeyHex, db_path: &Path) -> Result<KeyVerifyS
     }
 
     validate_first_page_len(read_total)?;
-    verify_first_page(key, &page0)
+    verify_first_page_with_mode(key, &page0)
+}
+
+/// 以严格只读模式打开数据库文件并读取前 4096 字节执行首页 `HMAC-SHA512` 校验。
+pub fn verify_first_page_file(key: &KeyHex, db_path: &Path) -> Result<KeyVerifyStatus, CryptoError> {
+    Ok(
+        if verify_first_page_file_with_mode(key, db_path)?.is_some() {
+            KeyVerifyStatus::Verified
+        } else {
+            KeyVerifyStatus::Rejected
+        },
+    )
 }
 
 /// 校验单个 4096 字节加密页的 `HMAC-SHA512`（1-based `page_no`）。
