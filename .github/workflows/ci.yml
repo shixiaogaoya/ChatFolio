@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  openspec-and-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate OpenSpec
+        run: npx --yes @fission-ai/openspec validate --all --strict --no-interactive
+
+      - name: Run CI script unit tests
+        run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
+
+      - name: Audit redlines (policy)
+        run: python3 scripts/ci/audit_redlines.py --skip-cargo-metadata
+
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run CI script unit tests
+        run: python -m unittest discover -s scripts/ci -p "test_*.py" -v
+
+      - name: Audit redlines (full)
+        run: python scripts/ci/audit_redlines.py
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run memotrace-cli doctor
+        run: cargo run -p memotrace-cli -- doctor
