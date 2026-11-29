@@ -1,22 +1,22 @@
 # MemoTrace 架构与技术说明
 
-本文档说明 MemoTrace（社区开源重写版）的分层架构、Rust 核心 crates 职责、密钥获取与验真流程、工作目录布局以及外部 `KeyProvider` 协议概要。各小切片规格与验收标准以 [openspec/README.md](../openspec/README.md) 为准。
+本文档说明 MemoTrace（社区开源重写版）的分层架构、Rust 核心 crates 职责、桌面宿主与便携模式边界、密钥获取与验真流程、工作目录布局以及外部 `KeyProvider` 协议概要。各小切片规格与验收标准以 [openspec/README.md](../openspec/README.md) 为准。
 
 ## 分层架构
 
-前端基于 React + TypeScript + Vite + Tailwind + shadcn/ui，通过 Tauri IPC 与 `src-tauri` 宿主通信；核心解密、解码与导出逻辑下沉在 `crates/core-*` 纯离线工作区中。
+前端基于 React + TypeScript + Vite + Tailwind + shadcn/ui，通过受控 Tauri IPC（含二进制响应送达本地解码媒体，不开放宽泛 `assetProtocol`）与 `src-tauri` 宿主通信；核心解密、解码、检索与导出逻辑全部下沉在 `crates/core-*` 纯离线工作区中。
 
 ```mermaid
 flowchart TD
     UI["src/ 前端界面 (React + TypeScript + Vite + Tailwind + shadcn/ui)"]
-    Host["src-tauri/ 桌面宿主 (Tauri v2、updater、ffmpeg sidecar)"]
-    UI -->|"Tauri IPC / 自定义媒体协议"| Host
+    Host["src-tauri/ 桌面宿主 (Tauri v2、便携隔离、LGPL ffmpeg sidecar、minisign updater)"]
+    UI -->|"受控 Tauri IPC / 二进制流"| Host
 
-    subgraph crates["crates/ Rust 纯离线核心层与 CLI"]
+    subgraph crates["crates/ Rust 纯离线核心层与 CLI（严格零网络）"]
         Crypto["core-crypto (SQLCipher 4 并行解密、-wal 合并、HMAC、原子落盘)"]
         Key["core-key (KeySet、只读扫描、手填、providers/、vault.dpapi)"]
         Db["core-db (分片库/附属库读取、Zstd/XML 解码、独立 fts.db)"]
-        Media["core-media (V1/V2 校验解密、WxAM 拆包降级、SILK 转 WAV)"]
+        Media["core-media (V1/V2/4.x 表情解密、WxAM 拆包降级、SILK 转 WAV)"]
         Export["core-export (file:// 分片 HTML、Markdown、游标 JSON)"]
         Cli["cli (memotrace-cli 探针与自检入口)"]
     end
@@ -24,16 +24,17 @@ flowchart TD
     Host --> crates
 ```
 
-## 核心 crate 职责与能力
+## 核心 crate 与宿主职责
 
-| crate | 核心职责 | 关键实现与技术边界 | 对应切片 |
+| 模块 | 核心职责 | 关键实现与技术边界 | 对应切片 |
 | :--- | :--- | :--- | :--- |
-| `core-crypto` | 数据库解密与完整性校验 | SQLCipher 4 并行增量解密、基于文件变化与运行期 `-wal` 帧解密合并、`raw_enc_key` 直解与 `passphrase` 双模式兼容、库首页 HMAC-SHA512 校验、`.tmp` 原子落盘 | [add-db-decrypt](../openspec/changes/archive/2026-11-29-add-db-decrypt/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) |
-| `core-key` | 密钥模型与分级获取 | `KeySet` 统一模型（单主密钥 / Per-DB Key / 可选离线 V2 图片密钥兜底）、`PROCESS_VM_READ \| PROCESS_QUERY_INFORMATION` 只读进程内存扫描（含微信 4.1.10+/4.2 `Config.Cipher` 规则表）、手动填 Key、Windows DPAPI 本地加密缓存（`vault.dpapi`）、`providers/*/provider.json` 扩展协议 | [add-key-provider](../openspec/changes/archive/2026-11-29-add-key-provider/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) |
-| `core-db` | 消息分片库读取与检索 | 读取 `contact.db`、`session.db`、`message_*.db`、`media_*.db`（内嵌语音 SILK BLOB）、`head_image.db`（本地头像）与 `hardlink.db`（附件磁盘映射）；Zstd/XML 解码、`Emoji`（仅本地缓存）、`MergedForward`（合并转发递归展开）、红包/转账/通话/位置/小程序只读卡片；独立 `fts.db`（Rust 侧 CJK 单字与英数原词预分词写入 SQLite FTS5，规划中） | [add-message-db](../openspec/changes/archive/2026-11-29-add-message-db/proposal.md) |
-| `core-media` | 离线媒体解码与降级 | V1 异或与动态 V2 图片解密（经 `kvcomm` 或离线 `KeySet` 兜底，并先过样本魔数头校验）；WxAM（`wxgf`）拆包交外部裁剪版 LGPL `ffmpeg` 解帧，缺少解码器或原图过期时返回 `FallbackThumbnail` 并标注原因；内嵌 SILK v3 解码器支持内存 BLOB 与文件路径双入口直转 WAV | [add-media-decode](../openspec/changes/archive/2026-11-29-add-media-decode/proposal.md) |
-| `core-export` | 多格式离线导出 | 规划中（M3）：单会话、多选批量、全账号及时间区间筛选；纯 `file://` 双击直开 HTML（按月分片或 JSONP `<script>` 分片，媒体按内容哈希去重写入 `assets/`，默认携带图片+语音、可选视频与附件）；Markdown 归档与带 `next_since` 游标的结构化 JSON | 规划中（M3） |
-| `cli` | 本地自检与核心探针 | `memotrace-cli` 提供 `doctor`、`decrypt`、`scan-key`、`inspect-db`、`decode-media` 与 `help` 命令，用于协议自检与合成样本验证 | [add-db-decrypt](../openspec/changes/archive/2026-11-29-add-db-decrypt/proposal.md) |
+| `core-crypto` | 数据库解密与完整性校验 | SQLCipher 4 并行增量解密、运行期 `-wal` 帧解密合并、`raw_enc_key` 与 `passphrase` 双模式兼容、首页 HMAC-SHA512 校验、`.tmp` 原子落盘 | [add-db-decrypt](../openspec/changes/archive/2026-11-29-add-db-decrypt/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) |
+| `core-key` | 密钥模型与分级获取 | `KeySet`（单主 / Per-DB / 离线 V2 兜底）、`0x0410` 只读内存扫描（含 4.1.10+/4.2 规则表）、手填、DPAPI `vault.dpapi`、`providers/*/provider.json` 扩展协议 | [add-key-provider](../openspec/changes/archive/2026-11-29-add-key-provider/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) |
+| `core-db` | 消息分片库读取与检索 | 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`；Zstd/XML 解码、16 种消息类型与合并转发递归；独立 `fts.db`（Rust CJK 单字 + 英数原词预分词写入 SQLite FTS5，游标增量同步） | [add-message-db](../openspec/changes/archive/2026-11-29-add-message-db/proposal.md)、[add-fts-search](../openspec/changes/archive/2026-11-29-add-fts-search/proposal.md) |
+| `core-media` | 离线媒体解码与降级 | V1 异或、动态 V2（`kvcomm` 或离线 `KeySet` 兜底 + 样本魔数头校验）、微信 4.x `AES-128-CBC` 自定义表情、WxAM（`wxgf`）拆包交外部 LGPL `ffmpeg`（不可解返回 `FallbackThumbnail`）、内嵌 SILK v3 双入口直转 24kHz WAV 及缓存统计清理 | [add-media-decode](../openspec/changes/archive/2026-11-29-add-media-decode/proposal.md)、[fix-emoji-cache](../openspec/changes/archive/2026-11-29-fix-emoji-cache/proposal.md) |
+| `core-export` | 多格式离线导出 | 单/多/全账号与时间区间筛选；纯 `file://` 按月 JSONP 分片 HTML（跨账号内容哈希去重 `assets/`、防 XSS 注入与媒体携带开关）、Markdown 归档及带 `next_since` 游标的结构化 JSON | [add-html-export](../openspec/changes/archive/2026-11-29-add-html-export/proposal.md)、[add-data-export](../openspec/changes/archive/2026-11-29-add-data-export/proposal.md) |
+| `cli` | 本地自检与核心探针 | `memotrace-cli` 提供 `doctor`、`decrypt`、`scan-key`、`inspect-db`、`decode-media` 与 `export` 子命令，用于离线自检与合成样本验证 | M0–M3 各切片 |
+| `src-tauri` | 桌面宿主、sidecar 与更新 | 引导初始化、三栏浏览与增量刷新读写守卫、`Custom > Sidecar > None` LGPL `ffmpeg` 解析、便携模式（`.memotrace-portable`）路径隔离及默认关闭的 minisign 验签更新器（唯一允许按用户授权外连的模块） | [add-ffmpeg-ci](../openspec/changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md)、[add-auto-updater](../openspec/changes/archive/2026-11-30-add-auto-updater/proposal.md)、[add-release-bundle](../openspec/changes/archive/2026-11-30-add-release-bundle/proposal.md) |
 
 ## 密钥获取与验真流程
 
@@ -68,9 +69,11 @@ sequenceDiagram
     end
 ```
 
-## 统一工作目录布局
+## 统一工作目录与便携模式布局
 
-工作目录与微信 `xwechat_files` 原目录相互隔离，源目录全程只读，所有解密、解码与索引产物统一写入用户指定的工作目录：
+工作目录与微信 `xwechat_files` 原目录相互隔离，源目录全程只读：
+- **安装版（`installed`）**：配置与默认工作目录位于 `%LOCALAPPDATA%\MemoTrace\workspace`（用户可在引导或设置页自定义独立目录）。
+- **便携版（`portable`）**：当程序同目录存在常规非符号链接标记文件 `.memotrace-portable` 且程序目录不在微信源目录内时，配置与工作目录自动隔离至程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%`，且更新器允许只读检查但拦截自动覆写。
 
 ```text
 workspace/
@@ -97,5 +100,7 @@ workspace/
 
 ## 相关文档
 
-- 全部 15 个小切片规划与能力域总索引：[openspec/README.md](../openspec/README.md)
+- 全部 17 个小切片规划与能力域总索引：[openspec/README.md](../openspec/README.md)
 - 工程红线、Rust 安全规范与代码审查清单：[AGENTS.md](../AGENTS.md)
+- Windows 双形态发布、minisign 密钥与首发脱敏核验指南：[docs/release.md](./release.md)
+- 第三方开源组件与 LGPL FFmpeg 随包分发声明：[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)

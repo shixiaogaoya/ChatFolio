@@ -18,7 +18,7 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0–M3 全部切片及 `fix-emoji-cache` 均已归档，后续按 M4 共 3 个规划切片按序演进。
+> 说明：6-crate Cargo Workspace 与 M0–M4 全部 17 个规划/修复切片均已完成本地门禁验收并归档至 `openspec/specs/`（其中需真实微信 4.x 真机环境或真实 GitHub Actions 打包发布的验收项均在各自归档 `tasks.md` 中如实保留 `[ ]` 留痕）。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -36,9 +36,9 @@
 | [fix-emoji-cache](./changes/archive/2026-11-29-fix-emoji-cache/proposal.md) | M2 浏览检索 | `media-decode`、`message-db` | 修复微信 4.x 分桶表情目录探测、`EmoticonKeySpec`/`AES-128-CBC` 离线解密、MD5 多大小写/`packed_hints` 兼容及 `Thumb` 诚实降级展示 | 已归档（含未实测留痕） |
 | [add-html-export](./changes/archive/2026-11-29-add-html-export/proposal.md) | M3 离线导出 | `exporter` | 纯 `file://` 双击直开按月/JSONP `<script>` 分片 HTML 导出、内容哈希去重 `assets/`、单/多/全账号与时间筛选及媒体携带开关 | 已归档（含未实测留痕） |
 | [add-data-export](./changes/archive/2026-11-29-add-data-export/proposal.md) | M3 离线导出 | `exporter` | 单/多选/全账号与时间区间筛选的 Markdown 归档及带 `next_since` 增量游标的结构化 JSON 导出 | 已归档（含未实测留痕） |
-| `add-ffmpeg-ci` | M4 构建更新 | `media-decode` | CI 构建期下载校验 LGPL 裁剪版 `ffmpeg` 并作为 Tauri sidecar 打包 | 规划中 |
-| `add-auto-updater` | M4 构建更新 | `updater` | 集成 `tauri-plugin-updater`、minisign 验签更新、代理与手动开关设置 | 规划中 |
-| `add-release-bundle` | M4 构建更新 | `updater` | Windows NSIS 安装版 + 免安装便携版（Portable ZIP）打包与公开首发脱敏核验 | 规划中 |
+| [add-ffmpeg-ci](./changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md) | M4 构建更新 | `media-decode` | CI 构建期下载校验 LGPL 裁剪版 `ffmpeg` 并作为 Tauri sidecar 打包与运行期集成 | 已归档（含未实测留痕） |
+| [add-auto-updater](./changes/archive/2026-11-30-add-auto-updater/proposal.md) | M4 构建更新 | `updater` | 集成 `tauri-plugin-updater`、minisign 验签更新、代理脱敏与便携模式保护 | 已归档（含未实测留痕） |
+| [add-release-bundle](./changes/archive/2026-11-30-add-release-bundle/proposal.md) | M4 构建更新 | `updater` | Windows NSIS 安装版 + 免安装便携版（Portable ZIP）打包、便携路径隔离与公开首发脱敏核验 | 已归档（含未实测留痕） |
 
 ## 工作目录统一布局
 
