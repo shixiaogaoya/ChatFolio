@@ -118,6 +118,15 @@ function maskWxid(wxid: string): string {
   return `${trimmed.slice(0, 7)}***${trimmed.slice(-4)}`;
 }
 
+function formatDiagnosticMessage(err: SetupErrorDto): string {
+  const prefix = `[${err.code}]`;
+  const trimmed = err.message.trim();
+  if (trimmed.startsWith(prefix)) {
+    return trimmed.slice(prefix.length).trim();
+  }
+  return trimmed;
+}
+
 export function SetupWizardPanel({
   activeAccountId,
   onAccountActivated,
@@ -569,7 +578,7 @@ export function SetupWizardPanel({
                         [{diagnosticError.code}]
                       </Badge>
                       <span className="text-sm font-medium text-foreground">
-                        {diagnosticError.message}
+                        {formatDiagnosticMessage(diagnosticError)}
                       </span>
                     </div>
                     {diagnosticError.hint && (

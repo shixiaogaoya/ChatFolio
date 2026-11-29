@@ -18,7 +18,7 @@ import {
   Sun,
 } from "lucide-react";
 import type { ComponentType } from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -214,6 +214,7 @@ export default function App() {
     type: "success" | "error";
     message: string;
   } | null>(null);
+  const themeSaveSeqRef = useRef<number>(0);
 
   const loadInitialState = useCallback(async () => {
     setIsLoading(true);
@@ -271,6 +272,49 @@ export default function App() {
     }
   };
 
+  const handleSelectTheme = useCallback(
+    async (nextTheme: ThemePreference) => {
+      setSaveFeedback(null);
+      setDraftConfig((prev) =>
+        prev ? { ...prev, theme: nextTheme } : prev,
+      );
+
+      if (!desktopHost) {
+        setSavedConfig((prev) =>
+          prev ? { ...prev, theme: nextTheme } : prev,
+        );
+        return;
+      }
+
+      const seq = ++themeSaveSeqRef.current;
+      try {
+        const latestOnDisk = await loadGlobalConfig();
+        const persisted = await saveGlobalConfig({
+          ...latestOnDisk,
+          theme: nextTheme,
+        });
+        if (seq !== themeSaveSeqRef.current) {
+          return;
+        }
+        setSavedConfig(persisted);
+        setDraftConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                theme: persisted.theme,
+                active_account_id: persisted.active_account_id,
+              }
+            : persisted,
+        );
+      } catch (err) {
+        if (seq === themeSaveSeqRef.current) {
+          setLoadError(`保存界面主题失败：${formatIpcError(err)}`);
+        }
+      }
+    },
+    [desktopHost],
+  );
+
   const handleAccountActivated = useCallback(
     async (updatedConfig?: GlobalConfig) => {
       try {
@@ -280,8 +324,14 @@ export default function App() {
         ]);
         setShellStatus(status);
         setSavedConfig(latestConfig);
-        setDraftConfig(latestConfig);
-        setProxyInput(normalizeProxyInput(latestConfig.proxy_url));
+        setDraftConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                active_account_id: latestConfig.active_account_id,
+              }
+            : latestConfig,
+        );
       } catch (err) {
         setLoadError(formatIpcError(err));
       }
@@ -546,16 +596,7 @@ export default function App() {
                     key={option.value}
                     type="button"
                     disabled={!draftConfig}
-                    onClick={() => {
-                      if (!draftConfig) {
-                        return;
-                      }
-                      setSaveFeedback(null);
-                      setDraftConfig({
-                        ...draftConfig,
-                        theme: option.value,
-                      });
-                    }}
+                    onClick={() => void handleSelectTheme(option.value)}
                     className={cn(
                       "inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                       selected
@@ -781,16 +822,7 @@ export default function App() {
                                 key={option.value}
                                 type="button"
                                 disabled={isLoading || !draftConfig}
-                                onClick={() => {
-                                  if (!draftConfig) {
-                                    return;
-                                  }
-                                  setSaveFeedback(null);
-                                  setDraftConfig({
-                                    ...draftConfig,
-                                    theme: option.value,
-                                  });
-                                }}
+                                onClick={() => void handleSelectTheme(option.value)}
                                 className={cn(
                                   "flex cursor-pointer items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                                   selected
