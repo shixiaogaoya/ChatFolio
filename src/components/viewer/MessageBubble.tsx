@@ -187,7 +187,11 @@ function LazyImageOrEmojiBody({
   }, [poolKey, imageUrl, mediaLoader]);
 
   if (kind === "emoji") {
+    const hasDecodedImage = Boolean(imageUrl) && !imageLoadFailed;
+    const isFallbackThumbnail =
+      hasDecodedImage && resolved?.status === "fallback_thumbnail";
     const emojiMissing =
+      !hasMediaKey ||
       !md5 ||
       resolved?.status === "not_found" ||
       (!loading && resolved !== null && !imageUrl) ||
@@ -195,29 +199,50 @@ function LazyImageOrEmojiBody({
       imageLoadFailed;
 
     if (emojiMissing) {
+      const fallbackReason = imageLoadFailed
+        ? "本地表情图片渲染失败（数据损坏或 Blob 失效）"
+        : errorMsg ||
+          resolved?.fallback_reason ||
+          (!hasMediaKey ? "表情消息缺少本地 MD5 索引" : undefined);
       return (
         <div ref={containerRef}>
           <MessageCardView
             content={content}
             isSelf={message.is_self}
+            fallbackReason={fallbackReason}
             onAccountBusy={onAccountBusy}
           />
         </div>
       );
     }
 
+    const fallbackTooltip =
+      resolved?.fallback_reason || "原图无法解码，已降级展示本地缩略图";
+
     return (
       <div
         ref={containerRef}
-        className="flex h-28 w-28 items-center justify-center rounded-lg border bg-card/80 p-2"
+        className="relative flex h-28 w-28 items-center justify-center overflow-hidden rounded-lg border bg-card/80 p-2"
+        title={isFallbackThumbnail ? fallbackTooltip : undefined}
       >
-        {imageUrl ? (
-          <img
-            src={imageUrl}
-            alt={content.card.title || "本地表情"}
-            className="max-h-24 max-w-24 object-contain"
-            onError={() => setImageLoadFailed(true)}
-          />
+        {hasDecodedImage && imageUrl ? (
+          <>
+            <img
+              src={imageUrl}
+              alt={content.card.title || "本地表情"}
+              className="max-h-24 max-w-24 object-contain"
+              onError={() => setImageLoadFailed(true)}
+            />
+            {isFallbackThumbnail && (
+              <span
+                className="absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded bg-amber-600/90 px-1 py-0.5 text-[9px] font-medium leading-none text-white shadow-xs"
+                title={fallbackTooltip}
+              >
+                <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                <span>缩略图降级</span>
+              </span>
+            )}
+          </>
         ) : (
           <div className="flex flex-col items-center gap-1 text-[11px] text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" />

@@ -38,6 +38,7 @@ pub struct PackedInfoHints {
     pub strings: Vec<String>,
     pub file_name: Option<String>,
     pub md5: Option<String>,
+    pub md5_candidates: Vec<String>,
 }
 
 /// 使用 `Zstd` 无损解压消息体字节流，限制最大输出字节数。
@@ -243,7 +244,7 @@ fn decode_text_or_xml(
         3 => parse_image_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
         34 => parse_voice_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
         43 => parse_video_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
-        47 => parse_emoji_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
+        47 => parse_emoji_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
         48 => parse_location_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
         50 => parse_call_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
         49 => parse_appmsg_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
@@ -410,10 +411,36 @@ fn parse_video_xml(
     }
 }
 
+fn normalize_md5_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_emoji_md5_attr(emoji: &XmlNode) -> Option<String> {
+    for key in ["md5", "MD5", "androidmd5"] {
+        if let Some(val) = emoji.attr(key).and_then(normalize_md5_hex) {
+            return Some(val);
+        }
+    }
+    for (k, v) in &emoji.attrs {
+        if (k.eq_ignore_ascii_case("md5") || k.eq_ignore_ascii_case("androidmd5"))
+            && let Some(val) = normalize_md5_hex(v)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn parse_emoji_xml(
     raw_type: i32,
     sub_type: i32,
     xml: &str,
+    packed_hints: Option<&PackedInfoHints>,
     was_zstd_compressed: bool,
     group_sender_prefix: Option<String>,
 ) -> DecodedMessagePayload {
@@ -425,13 +452,20 @@ fn parse_emoji_xml(
     if let Ok(doc) = parse_xml_tree(xml)
         && let Some(emoji) = doc.find_first("emoji")
     {
-        md5 = emoji.attr("md5").map(str::to_owned);
+        md5 = extract_emoji_md5_attr(emoji);
         product_id = emoji
             .attr("productid")
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         width = emoji.attr("width").and_then(|v| v.parse::<u32>().ok());
         height = emoji.attr("height").and_then(|v| v.parse::<u32>().ok());
+    }
+
+    if md5.is_none() {
+        md5 = packed_hints
+            .and_then(|h| h.md5_candidates.first().cloned())
+            .or_else(|| packed_hints.and_then(|h| h.md5.as_deref().and_then(normalize_md5_hex)));
     }
 
     // 严格只生成本地缓存索引键，绝不提取或请求微信 CDN URL。
@@ -1286,11 +1320,13 @@ pub fn extract_packed_info_hints(bytes: &[u8]) -> PackedInfoHints {
     let strings = collect_protobuf_utf8_strings(bytes, 0);
     let mut hints = PackedInfoHints::default();
     for s in strings {
-        if hints.md5.is_none()
-            && s.len() == 32
-            && s.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            hints.md5 = Some(s.to_ascii_lowercase());
+        if let Some(norm_md5) = normalize_md5_hex(&s) {
+            if hints.md5.is_none() {
+                hints.md5 = Some(norm_md5.clone());
+            }
+            if !hints.md5_candidates.contains(&norm_md5) {
+                hints.md5_candidates.push(norm_md5);
+            }
         } else if hints.file_name.is_none() && s.contains('.') && !s.contains('<') && s.len() <= 255 {
             hints.file_name = Some(s.clone());
         }
@@ -1838,6 +1874,91 @@ mod tests {
         assert_clean_quote(
             &parse_message_payload(49, quote_plain.as_bytes(), 0, None, false),
             "明早十点开会",
+        );
+    }
+
+    #[test]
+    fn emoji_xml_normalizes_case_variants_uses_packed_hints_and_ignores_cdn_urls() {
+        let assert_emoji = |decoded: DecodedMessagePayload,
+                            expected_md5: Option<&str>,
+                            expected_pid: Option<&str>,
+                            expected_key: Option<&str>| {
+            assert_eq!(decoded.kind, MessageKind::Emoji);
+            assert!(
+                !decoded.text.contains("http") && !decoded.text.contains("cdnurl"),
+                "表情 text 不得包含远端 URL: {}",
+                decoded.text
+            );
+            if let ParsedContent::Emoji {
+                md5,
+                product_id,
+                local_cache_key,
+                card,
+                ..
+            } = decoded.content
+            {
+                assert_eq!(md5.as_deref(), expected_md5);
+                assert_eq!(product_id.as_deref(), expected_pid);
+                assert_eq!(local_cache_key.as_deref(), expected_key);
+                assert_eq!(card.subtitle.as_deref(), expected_key);
+                for (k, v) in &card.details {
+                    assert!(
+                        !k.contains("url") && !v.contains("http"),
+                        "卡片详情不得包含远端 CDN URL: {k}={v}"
+                    );
+                }
+            } else {
+                panic!("expected ParsedContent::Emoji");
+            }
+        };
+
+        // 1. 标准小写 md5 + productid + 忽略 cdnurl/thumburl
+        let xml_lower = r#"<msg><emoji md5="AABBCCDDEEFF00112233445566778899" productid="com.synthetic.pack" cdnurl="https://example.invalid/emoji.png" thumburl="https://example.invalid/thumb.png" width="120" height="120" /></msg>"#;
+        assert_emoji(
+            parse_message_payload(47, xml_lower.as_bytes(), 0, None, false),
+            Some("aabbccddeeff00112233445566778899"),
+            Some("com.synthetic.pack"),
+            Some("emoji/com.synthetic.pack/aabbccddeeff00112233445566778899"),
+        );
+
+        // 2. 大写 MD5（含前后空白）+ 无 productid
+        let xml_upper = r#"<msg><emoji MD5="  11223344556677889900AABBCCDDEEFF  " externurl="https://example.invalid/ext" /></msg>"#;
+        assert_emoji(
+            parse_message_payload(47, xml_upper.as_bytes(), 0, None, false),
+            Some("11223344556677889900aabbccddeeff"),
+            None,
+            Some("emoji/custom/11223344556677889900aabbccddeeff"),
+        );
+
+        // 3. androidmd5 属性
+        let xml_android = r#"<msg><emoji md5="" androidmd5="CAFEBABE00112233445566778899AABB" cdnurl="https://example.invalid/cdn" /></msg>"#;
+        assert_emoji(
+            parse_message_payload(47, xml_android.as_bytes(), 0, None, false),
+            Some("cafebabe00112233445566778899aabb"),
+            None,
+            Some("emoji/custom/cafebabe00112233445566778899aabb"),
+        );
+
+        // 4. XML 缺失有效 md5 时回退 packed_hints.md5_candidates.first()，并验证去重保序
+        let first_upper = "DEADBEEF00112233445566778899AABB";
+        let first_lower = "deadbeef00112233445566778899aabb";
+        let second_lower = "0123456789abcdef0123456789abcdef";
+        let mut packed = build_wechat4_packed_info_with_stem(first_upper);
+        packed.extend(build_wechat4_packed_info_with_stem(first_lower));
+        packed.extend(build_wechat4_packed_info_with_stem(second_lower));
+        let hints = extract_packed_info_hints(&packed);
+        assert_eq!(hints.md5.as_deref(), Some(first_lower));
+        assert_eq!(
+            hints.md5_candidates,
+            vec![first_lower.to_owned(), second_lower.to_owned()]
+        );
+
+        let xml_missing_md5 = r#"<msg><emoji md5="not_a_valid_md5" cdnurl="https://example.invalid/c" /></msg>"#;
+        assert_emoji(
+            parse_message_payload(47, xml_missing_md5.as_bytes(), 0, Some(&packed), false),
+            Some(first_lower),
+            None,
+            Some(&format!("emoji/custom/{first_lower}")),
         );
     }
 }

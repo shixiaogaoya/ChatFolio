@@ -1,6 +1,15 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  cancelSyntheticExport,
+  listSyntheticExportableAccounts,
+  listSyntheticExportAccountSessions,
+  onSyntheticExportProgress,
+  runSyntheticHtmlExport,
+  runSyntheticJsonExport,
+  runSyntheticMarkdownExport,
+} from "@/lib/syntheticExportDemo";
+import {
   cancelSyntheticFtsIndex,
   getSyntheticFtsStatus,
   getSyntheticSessionMessagesAround,
@@ -909,6 +918,63 @@ export function validateFfmpegPathInput(rawPath: string): string | null {
   return validateSafeAbsolutePath(rawPath, "本机 ffmpeg_path");
 }
 
+function hasWorkspaceDbSegment(rawPath: string): boolean {
+  const segments = rawPath
+    .trim()
+    .replaceAll("/", "\\")
+    .split("\\")
+    .map((segment) => segment.trim().toLowerCase())
+    .filter(Boolean);
+
+  for (let idx = 0; idx + 2 < segments.length; idx += 1) {
+    if (segments[idx] === "accounts" && segments[idx + 2] === "db") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateExportOutputDirInput(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return "导出输出目录不能为空。";
+  }
+  const baseErr = validateSafeAbsolutePath(trimmed, "导出输出目录");
+  if (baseErr) {
+    return baseErr;
+  }
+
+  if (hasWorkspaceDbSegment(trimmed)) {
+    return "红线拦截：导出输出目录禁止落入工作区账号解密库（accounts/<id>/db）目录内。";
+  }
+
+  return null;
+}
+
+export function validateExportCursorPathInput(
+  rawPath: string,
+  fieldLabel = "游标文件路径",
+): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const baseErr = validateSafeAbsolutePath(trimmed, fieldLabel);
+  if (baseErr) {
+    return baseErr;
+  }
+
+  if (hasWorkspaceDbSegment(trimmed)) {
+    return `红线拦截：${fieldLabel}禁止落入工作区账号解密库（accounts/<id>/db）目录内。`;
+  }
+
+  if (trimmed.endsWith("\\") || trimmed.endsWith("/")) {
+    return `${fieldLabel}需指向具体文件（例如 cursor.json），不能以目录分隔符结尾。`;
+  }
+
+  return null;
+}
+
 export function validateProxyUrlInput(rawProxy: string): string | null {
   const trimmed = rawProxy.trim();
   if (!trimmed) {
@@ -1505,4 +1571,196 @@ export async function cleanMediaCache(
     return cleanSyntheticMediaCache(input);
   }
   return invoke<MediaCacheCleanReportDto>("clean_media_cache", { input });
+}
+
+// ---------------------------------------------------------------------------
+// add-html-export 离线分片 HTML 导出 IPC 契约（与冻结契约 1:1 对齐）
+// ---------------------------------------------------------------------------
+
+export interface ExportableAccountDto {
+  account_id: string;
+  wxid: string;
+  display_name: string;
+  has_decrypted_db: boolean;
+  source_available: boolean;
+  is_active: boolean;
+  last_synced_unix: number | null;
+}
+
+export interface ExportSessionItemDto {
+  session_id: string;
+  title: string;
+  is_group: boolean;
+  last_timestamp: number;
+}
+
+export interface ExportMediaOptionsInput {
+  include_images: boolean;
+  include_avatars: boolean;
+  include_emojis: boolean;
+  include_voices: boolean;
+}
+
+export interface RunHtmlExportInput {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  output_dir: string;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  media: ExportMediaOptionsInput;
+  theme_default?: ThemePreference;
+}
+
+export interface HtmlExportReportDto {
+  output_dir: string;
+  index_html_path: string;
+  account_count: number;
+  session_count: number;
+  chunk_count: number;
+  total_messages: number;
+  assets_written: number;
+  assets_deduplicated: number;
+  asset_bytes: number;
+  decoded_media: number;
+  fallback_media: number;
+  missing_media: number;
+  cancelled: boolean;
+  elapsed_ms: number;
+  warnings: string[];
+}
+
+export interface ExportProgressDto {
+  phase: string;
+  account_id: string;
+  session_title: string | null;
+  processed_messages: number;
+  exported_chunks: number;
+  exported_assets: number;
+}
+
+export async function listExportableAccounts(): Promise<
+  ExportableAccountDto[]
+> {
+  if (!isTauri()) {
+    return listSyntheticExportableAccounts();
+  }
+  return invoke<ExportableAccountDto[]>("list_exportable_accounts");
+}
+
+export async function listExportAccountSessions(
+  accountId: string,
+): Promise<ExportSessionItemDto[]> {
+  if (!isTauri()) {
+    return listSyntheticExportAccountSessions(accountId);
+  }
+  return invoke<ExportSessionItemDto[]>("list_export_account_sessions", {
+    accountId,
+  });
+}
+
+export async function runHtmlExport(
+  input: RunHtmlExportInput,
+): Promise<HtmlExportReportDto> {
+  if (!isTauri()) {
+    return runSyntheticHtmlExport(input);
+  }
+  return invoke<HtmlExportReportDto>("run_html_export", { input });
+}
+
+// ---------------------------------------------------------------------------
+// add-data-export Markdown 归档与增量游标 JSON 导出 IPC 契约（与冻结契约 1:1 对齐）
+// ---------------------------------------------------------------------------
+
+export interface RunMarkdownExportInput {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  output_dir: string;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  media: ExportMediaOptionsInput;
+}
+
+export interface MarkdownExportReportDto {
+  output_dir: string;
+  readme_path: string;
+  account_count: number;
+  session_count: number;
+  total_messages: number;
+  assets_written: number;
+  assets_deduplicated: number;
+  asset_bytes: number;
+  decoded_media: number;
+  fallback_media: number;
+  missing_media: number;
+  cancelled: boolean;
+  elapsed_ms: number;
+  warnings: string[];
+}
+
+export interface RunJsonExportInput {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  output_dir: string;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  media: ExportMediaOptionsInput;
+  cursor_path?: string | null;
+  cursor_out_path?: string | null;
+  since_timestamp?: number | null;
+}
+
+export interface JsonExportReportDto {
+  output_dir: string;
+  manifest_path: string;
+  cursor_out_path: string;
+  account_count: number;
+  session_count: number;
+  total_messages: number;
+  skipped_by_cursor: number;
+  global_next_since: number | null;
+  assets_written: number;
+  assets_deduplicated: number;
+  asset_bytes: number;
+  decoded_media: number;
+  fallback_media: number;
+  missing_media: number;
+  cancelled: boolean;
+  elapsed_ms: number;
+  warnings: string[];
+}
+
+export async function runMarkdownExport(
+  input: RunMarkdownExportInput,
+): Promise<MarkdownExportReportDto> {
+  if (!isTauri()) {
+    return runSyntheticMarkdownExport(input);
+  }
+  return invoke<MarkdownExportReportDto>("run_markdown_export", { input });
+}
+
+export async function runJsonExport(
+  input: RunJsonExportInput,
+): Promise<JsonExportReportDto> {
+  if (!isTauri()) {
+    return runSyntheticJsonExport(input);
+  }
+  return invoke<JsonExportReportDto>("run_json_export", { input });
+}
+
+export async function cancelExport(): Promise<boolean> {
+  if (!isTauri()) {
+    return cancelSyntheticExport();
+  }
+  return invoke<boolean>("cancel_export");
+}
+
+export async function onExportProgress(
+  handler: (progress: ExportProgressDto) => void,
+): Promise<() => void> {
+  if (!isTauri()) {
+    return onSyntheticExportProgress(handler);
+  }
+  return listen<ExportProgressDto>("export:progress", (event) => {
+    handler(event.payload);
+  });
 }

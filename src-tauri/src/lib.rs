@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod config;
 pub mod error;
+pub mod export;
 pub mod fts;
 pub mod setup;
 pub mod sync;
@@ -14,6 +15,7 @@ pub fn run() {
         .manage(commands::ActiveScanState::default())
         .manage(viewer::ViewerState::default())
         .manage(fts::FtsState::default())
+        .manage(export::ExportState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_shell_status,
             commands::get_default_workspace_dir,
@@ -47,6 +49,12 @@ pub fn run() {
             commands::run_incremental_sync,
             commands::get_media_cache_stats,
             commands::clean_media_cache,
+            commands::list_exportable_accounts,
+            commands::list_export_account_sessions,
+            commands::run_html_export,
+            commands::run_markdown_export,
+            commands::run_json_export,
+            commands::cancel_export,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

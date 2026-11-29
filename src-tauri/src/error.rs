@@ -4,6 +4,7 @@
 
 use memotrace_core_crypto::CryptoError;
 use memotrace_core_db::DbError;
+use memotrace_core_export::ExportError;
 use memotrace_core_key::KeyError;
 use memotrace_core_media::MediaError;
 use serde::Serialize;
@@ -127,6 +128,32 @@ impl AppError {
             "请重试操作；若持续出现该错误，请重启 MemoTrace 桌面端。",
         )
     }
+
+    /// 当前已有离线导出任务正在运行（`EXPORT_IN_PROGRESS`）。
+    #[must_use]
+    pub fn export_in_progress() -> Self {
+        Self::new(
+            "EXPORT_IN_PROGRESS",
+            "当前已有离线导出任务正在执行，暂不可并发启动新任务。",
+            "请等待当前导出完成，或先点击「中止导出」后再重新发起。",
+        )
+    }
+
+    /// 导出输出目录与工作区关键目录或微信源目录重叠（`EXPORT_CONFLICT`）。
+    #[must_use]
+    pub fn export_conflict(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new("EXPORT_CONFLICT", message, hint)
+    }
+
+    /// 导出任务已被协作式取消（`EXPORT_CANCELLED`）。
+    #[must_use]
+    pub fn export_cancelled() -> Self {
+        Self::new(
+            "EXPORT_CANCELLED",
+            "离线导出任务已按用户请求协作式中止。",
+            "如需完整归档，请清理部分产物或重新执行导出。",
+        )
+    }
 }
 
 impl From<KeyError> for AppError {
@@ -244,6 +271,34 @@ impl From<MediaError> for AppError {
             code: code.to_owned(),
             message: err.to_string(),
             hint: hint.to_owned(),
+        }
+    }
+}
+
+impl From<ExportError> for AppError {
+    fn from(err: ExportError) -> Self {
+        match err {
+            ExportError::Db(db_err) => db_err.into(),
+            ExportError::Media(media_err) => media_err.into(),
+            ExportError::InvalidArgument(msg) => Self::invalid_argument(
+                msg,
+                "请检查待导出账号、会话筛选、时间区间与输出目录参数。",
+            ),
+            ExportError::PathOverlap { .. } => Self::export_conflict(
+                err.to_string(),
+                "红线拦截：导出输出目录严禁与微信源目录或工作区关键目录重叠，请选择完全独立的目录。",
+            ),
+            ExportError::Cancelled => Self::export_cancelled(),
+            ExportError::Io { .. } => Self::new(
+                "IO_ERROR",
+                err.to_string(),
+                "离线导出写入文件或目录失败，请检查目标磁盘空间与写入权限。",
+            ),
+            ExportError::Json(_) => Self::new(
+                "JSON_ERROR",
+                err.to_string(),
+                "离线导出序列化 JSON 数据失败，请重试。",
+            ),
         }
     }
 }

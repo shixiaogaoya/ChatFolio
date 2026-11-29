@@ -1,4 +1,29 @@
-//! V1 离线导出格式（HTML / Markdown / 游标 JSON）领域契约。
+//! V1 离线导出格式（HTML / Markdown / 游标 JSON）领域契约与离线导出引擎。
+
+pub mod assets;
+mod common;
+pub mod error;
+pub mod html;
+pub mod json_export;
+pub mod markdown;
+pub mod model;
+
+pub use assets::{AccountMediaResolver, ExportAssetStore, validate_export_output_dir};
+pub use error::ExportError;
+pub use html::{
+    escape_json_for_script, export_accounts_html, sanitize_account_key, session_hash_for,
+};
+pub use json_export::export_accounts_json;
+pub use markdown::export_accounts_markdown;
+pub use model::{
+    ExportAccountSource, ExportCursorFile, ExportForwardedItem, ExportInfoCard,
+    ExportInfoCardCategory, ExportMediaRef, ExportMediaStatus, ExportMessageContent,
+    ExportMessageKind, ExportMessageRecord, ExportProgress, ExportSessionCursor,
+    HtmlExportReport, HtmlExportRequest, HtmlThemeDefault, JsonExportReport, JsonExportRequest,
+    MarkdownExportReport, MarkdownExportRequest, MediaExportOptions, SessionExportWatermark,
+    date_ymd_from_timestamp, format_timestamp_label, sanitize_rich_message,
+    year_month_from_timestamp,
+};
 
 use memotrace_core_db::MessageRecord;
 use memotrace_core_media::DecodeOutcome;

@@ -1,0 +1,2286 @@
+import {
+  AlertCircle,
+  AlertTriangle,
+  Archive,
+  Calendar,
+  CheckCircle2,
+  CheckSquare,
+  Clock,
+  FileCode2,
+  FileJson2,
+  FileText,
+  FolderOpen,
+  HardDriveDownload,
+  History,
+  Image as ImageIcon,
+  KeyRound,
+  Loader2,
+  MessageSquare,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Smile,
+  Square,
+  Sun,
+  UserCircle2,
+  Volume2,
+  XCircle,
+} from "lucide-react";
+import type { ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import {
+  formatByteSize,
+  formatMessageTime,
+  formatSessionDisplayTitle,
+  formatSessionTime,
+} from "@/components/viewer/viewerUtils";
+import {
+  type AppError,
+  cancelExport,
+  type ExportableAccountDto,
+  type ExportMediaOptionsInput,
+  type ExportProgressDto,
+  type ExportSessionItemDto,
+  type HtmlExportReportDto,
+  isDesktopHost,
+  type JsonExportReportDto,
+  listExportableAccounts,
+  listExportAccountSessions,
+  type MarkdownExportReportDto,
+  onExportProgress,
+  parseAppError,
+  pickDirectory,
+  runHtmlExport,
+  runJsonExport,
+  runMarkdownExport,
+  type ThemePreference,
+  validateExportCursorPathInput,
+  validateExportOutputDirInput,
+} from "@/lib/tauri";
+import { cn } from "@/lib/utils";
+
+export interface ExportWorkspaceProps {
+  activeAccountId: string | null;
+  defaultTheme?: ThemePreference;
+  refreshNonce?: number;
+  onNavigateToWizard: () => void;
+}
+
+type ExportFormatTab = "html" | "markdown" | "json";
+
+type ExportReportState =
+  | { format: "html"; report: HtmlExportReportDto }
+  | { format: "markdown"; report: MarkdownExportReportDto }
+  | { format: "json"; report: JsonExportReportDto };
+
+const FORMAT_TABS: {
+  id: ExportFormatTab;
+  label: string;
+  badge: string;
+  icon: ComponentType<{ className?: string }>;
+}[] = [
+  {
+    id: "html",
+    label: "分片 HTML",
+    badge: "file:// 直开",
+    icon: FileCode2,
+  },
+  {
+    id: "markdown",
+    label: "Markdown 归档",
+    badge: "笔记 / Git",
+    icon: FileText,
+  },
+  {
+    id: "json",
+    label: "增量游标 JSON",
+    badge: "游标续导",
+    icon: FileJson2,
+  },
+];
+
+const EXPORT_THEME_OPTIONS: {
+  value: ThemePreference;
+  label: string;
+  icon: ComponentType<{ className?: string }>;
+}[] = [
+  { value: "system", label: "跟随系统", icon: Monitor },
+  { value: "light", label: "浅色", icon: Sun },
+  { value: "dark", label: "深色", icon: Moon },
+];
+
+const DEFAULT_MEDIA_OPTIONS: ExportMediaOptionsInput = {
+  include_images: true,
+  include_avatars: true,
+  include_emojis: true,
+  include_voices: true,
+};
+
+const TEXT_ONLY_MEDIA_OPTIONS: ExportMediaOptionsInput = {
+  include_images: false,
+  include_avatars: false,
+  include_emojis: false,
+  include_voices: false,
+};
+
+const DEMO_DEFAULT_OUTPUT_DIRS: Record<ExportFormatTab, string> = {
+  html: "C:\\MemoTrace\\exports\\html-archive",
+  markdown: "C:\\MemoTrace\\exports\\markdown-archive",
+  json: "C:\\MemoTrace\\exports\\json-archive",
+};
+
+function joinDirAndFilename(dir: string, fileName: string): string {
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  const sep = trimmed.includes("\\") || /^[A-Za-z]:/.test(trimmed) ? "\\" : "/";
+  return `${trimmed}${sep}${fileName}`;
+}
+
+function parseLocalDateStartUnix(dateStr: string): number | null {
+  if (!dateStr) {
+    return null;
+  }
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (!y || !m || !d) {
+    return null;
+  }
+  return Math.floor(new Date(y, m - 1, d, 0, 0, 0, 0).getTime() / 1000);
+}
+
+function parseLocalDateEndUnix(dateStr: string): number | null {
+  if (!dateStr) {
+    return null;
+  }
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (!y || !m || !d) {
+    return null;
+  }
+  return Math.floor(new Date(y, m - 1, d, 23, 59, 59, 999).getTime() / 1000);
+}
+
+function parseSinceTimestampInput(raw: string): {
+  value: number | null;
+  error: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: null, error: null };
+  }
+
+  if (/^-?\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num) || num < 0) {
+      return {
+        value: null,
+        error: "Unix 时间戳需为非负整数（秒级，例如 1764319600）。",
+      };
+    }
+    return { value: num, error: null };
+  }
+
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    const localDate = new Date(y, m - 1, d, 0, 0, 0, 0);
+    if (
+      localDate.getFullYear() !== y ||
+      localDate.getMonth() !== m - 1 ||
+      localDate.getDate() !== d
+    ) {
+      return {
+        value: null,
+        error: "日期不存在，请检查年月日（例如 2026-11-28）。",
+      };
+    }
+    return { value: Math.floor(localDate.getTime() / 1000), error: null };
+  }
+
+  const normalizedDateTime =
+    trimmed.includes(" ") && !trimmed.includes("T")
+      ? trimmed.replace(" ", "T")
+      : trimmed;
+  const parsedMs = Date.parse(normalizedDateTime);
+  if (Number.isFinite(parsedMs) && parsedMs >= 0) {
+    return { value: Math.floor(parsedMs / 1000), error: null };
+  }
+
+  return {
+    value: null,
+    error:
+      "since 时间格式无效，请输入 Unix 秒级时间戳（如 1764319600）或日期时间（如 2026-11-28 00:00:00）。",
+  };
+}
+
+function formatExportPhase(phase: string, format: ExportFormatTab): string {
+  switch (phase.trim().toLowerCase()) {
+    case "preparing":
+    case "init":
+    case "starting":
+      return "正在校验目录与获取账号只读守卫";
+    case "exporting_messages":
+    case "exporting":
+    case "writing_chunks":
+      if (format === "markdown") {
+        return "正在生成 Markdown 会话归档与去重媒体资产";
+      }
+      if (format === "json") {
+        return "正在执行增量游标过滤与写入 JSON 消息归档";
+      }
+      return "正在写入按月分片与去重媒体资产";
+    case "writing_manifest":
+    case "finalizing":
+      if (format === "markdown") {
+        return "正在生成 README.md 总览索引";
+      }
+      if (format === "json") {
+        return "正在生成 manifest.json 与原子落盘游标文件";
+      }
+      return "正在生成 manifest.js 与离线浏览壳层";
+    case "completed":
+    case "done":
+      if (format === "markdown") {
+        return "Markdown 离线归档导出完成";
+      }
+      if (format === "json") {
+        return "增量游标 JSON 导出完成";
+      }
+      return "离线 HTML 归档导出完成";
+    case "cancelled":
+      return "导出任务已协作式中止";
+    default:
+      return phase || "正在执行离线导出";
+  }
+}
+
+function formatElapsedMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return "—";
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export function ExportWorkspace({
+  activeAccountId,
+  defaultTheme = "system",
+  refreshNonce = 0,
+  onNavigateToWizard,
+}: ExportWorkspaceProps) {
+  const desktopHost = isDesktopHost();
+  const accountsReqSeqRef = useRef(0);
+  const sessionsReqSeqRef = useRef(0);
+  const lastNonEmptyMediaRef = useRef<ExportMediaOptionsInput>({
+    ...DEFAULT_MEDIA_OPTIONS,
+  });
+
+  const [formatTab, setFormatTab] = useState<ExportFormatTab>("html");
+
+  const [accounts, setAccounts] = useState<ExportableAccountDto[]>([]);
+  const [loadingAccounts, setLoadingAccounts] = useState(false);
+  const [accountsError, setAccountsError] = useState<AppError | null>(null);
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
+
+  const [sessions, setSessions] = useState<ExportSessionItemDto[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [sessionsError, setSessionsError] = useState<AppError | null>(null);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [sessionFilter, setSessionFilter] = useState("");
+
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [mediaOptions, setMediaOptions] = useState<ExportMediaOptionsInput>({
+    ...DEFAULT_MEDIA_OPTIONS,
+  });
+  const [exportTheme, setExportTheme] = useState<ThemePreference>(defaultTheme);
+
+  const [outputDir, setOutputDir] = useState<string>(() =>
+    desktopHost ? "" : DEMO_DEFAULT_OUTPUT_DIRS.html,
+  );
+  const [demoDirNotice, setDemoDirNotice] = useState<string | null>(null);
+
+  // 增量游标 JSON 专属配置与本会话游标记忆
+  const [cursorPath, setCursorPath] = useState("");
+  const [cursorOutPath, setCursorOutPath] = useState("");
+  const [sinceInput, setSinceInput] = useState("");
+  const [demoCursorNotice, setDemoCursorNotice] = useState<string | null>(null);
+  const [lastJsonCursorOutPath, setLastJsonCursorOutPath] = useState<
+    string | null
+  >(null);
+  const [lastJsonNextSince, setLastJsonNextSince] = useState<number | null>(
+    null,
+  );
+
+  const [isExporting, setIsExporting] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [exportProgress, setExportProgress] =
+    useState<ExportProgressDto | null>(null);
+  const [exportReport, setExportReport] = useState<ExportReportState | null>(
+    null,
+  );
+  const [exportError, setExportError] = useState<AppError | null>(null);
+
+  useEffect(() => {
+    setExportTheme(defaultTheme);
+  }, [defaultTheme]);
+
+  const loadAccounts = useCallback(async () => {
+    const seq = ++accountsReqSeqRef.current;
+    setLoadingAccounts(true);
+    setAccountsError(null);
+
+    try {
+      const list = await listExportableAccounts();
+      if (seq !== accountsReqSeqRef.current) {
+        return;
+      }
+      setAccounts(list);
+
+      const readyIds = new Set(
+        list.filter((item) => item.has_decrypted_db).map((item) => item.account_id),
+      );
+      setSelectedAccountIds((prev) => {
+        const kept = prev.filter((id) => readyIds.has(id));
+        if (kept.length > 0) {
+          return kept;
+        }
+        if (activeAccountId && readyIds.has(activeAccountId)) {
+          return [activeAccountId];
+        }
+        const activeInList = list.find(
+          (item) => item.is_active && item.has_decrypted_db,
+        );
+        if (activeInList) {
+          return [activeInList.account_id];
+        }
+        const firstReady = list.find((item) => item.has_decrypted_db);
+        return firstReady ? [firstReady.account_id] : [];
+      });
+    } catch (err) {
+      if (seq !== accountsReqSeqRef.current) {
+        return;
+      }
+      setAccountsError(parseAppError(err));
+    } finally {
+      if (seq === accountsReqSeqRef.current) {
+        setLoadingAccounts(false);
+      }
+    }
+  }, [activeAccountId]);
+
+  useEffect(() => {
+    void loadAccounts();
+  }, [loadAccounts, refreshNonce]);
+
+  const decryptedAccounts = useMemo(
+    () => accounts.filter((item) => item.has_decrypted_db),
+    [accounts],
+  );
+
+  const validSelectedAccountIds = useMemo(() => {
+    const readySet = new Set(decryptedAccounts.map((item) => item.account_id));
+    return selectedAccountIds.filter((id) => readySet.has(id));
+  }, [decryptedAccounts, selectedAccountIds]);
+
+  const singleSelectedAccountId =
+    validSelectedAccountIds.length === 1 ? validSelectedAccountIds[0] : null;
+
+  useEffect(() => {
+    const seq = ++sessionsReqSeqRef.current;
+    setSessions([]);
+    setSessionsError(null);
+    setSelectedSessionIds([]);
+    setSessionFilter("");
+
+    if (!singleSelectedAccountId) {
+      setLoadingSessions(false);
+      return;
+    }
+
+    setLoadingSessions(true);
+    void listExportAccountSessions(singleSelectedAccountId)
+      .then((list) => {
+        if (seq !== sessionsReqSeqRef.current) {
+          return;
+        }
+        setSessions(list);
+      })
+      .catch((err: unknown) => {
+        if (seq !== sessionsReqSeqRef.current) {
+          return;
+        }
+        setSessionsError(parseAppError(err));
+      })
+      .finally(() => {
+        if (seq === sessionsReqSeqRef.current) {
+          setLoadingSessions(false);
+        }
+      });
+  }, [singleSelectedAccountId]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void onExportProgress((progress) => {
+      if (!active) {
+        return;
+      }
+      setExportProgress(progress);
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const filteredSessions = useMemo(() => {
+    const q = sessionFilter.trim().toLowerCase();
+    if (!q) {
+      return sessions;
+    }
+    return sessions.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.session_id.toLowerCase().includes(q),
+    );
+  }, [sessions, sessionFilter]);
+
+  const dateRangeError = useMemo(() => {
+    const startUnix = parseLocalDateStartUnix(startDate);
+    const endUnix = parseLocalDateEndUnix(endDate);
+    if (startUnix !== null && endUnix !== null && startUnix > endUnix) {
+      return "起始日期不能晚于结束日期。";
+    }
+    return null;
+  }, [startDate, endDate]);
+
+  const outputDirError = useMemo(
+    () => validateExportOutputDirInput(outputDir),
+    [outputDir],
+  );
+
+  const cursorPathError = useMemo(
+    () => validateExportCursorPathInput(cursorPath, "输入游标文件路径"),
+    [cursorPath],
+  );
+
+  const cursorOutPathError = useMemo(
+    () => validateExportCursorPathInput(cursorOutPath, "输出游标文件路径"),
+    [cursorOutPath],
+  );
+
+  const sinceParseResult = useMemo(
+    () => parseSinceTimestampInput(sinceInput),
+    [sinceInput],
+  );
+
+  const isTextOnlyMode =
+    !mediaOptions.include_images &&
+    !mediaOptions.include_avatars &&
+    !mediaOptions.include_emojis &&
+    !mediaOptions.include_voices;
+
+  const handleSelectTab = (nextTab: ExportFormatTab) => {
+    if (isExporting || nextTab === formatTab) {
+      return;
+    }
+    setFormatTab(nextTab);
+    setExportError(null);
+    setDemoDirNotice(null);
+    setDemoCursorNotice(null);
+    if (!desktopHost) {
+      const trimmedOut = outputDir.trim();
+      const isDefaultDemoDir = Object.values(DEMO_DEFAULT_OUTPUT_DIRS).includes(
+        trimmedOut,
+      );
+      if (!trimmedOut || isDefaultDemoDir) {
+        setOutputDir(DEMO_DEFAULT_OUTPUT_DIRS[nextTab]);
+      }
+    }
+  };
+
+  const handleToggleAccount = (accountId: string) => {
+    setSelectedAccountIds((prev) =>
+      prev.includes(accountId)
+        ? prev.filter((id) => id !== accountId)
+        : [...prev, accountId],
+    );
+  };
+
+  const handleSelectAllDecryptedAccounts = () => {
+    setSelectedAccountIds(decryptedAccounts.map((item) => item.account_id));
+  };
+
+  const handleSelectActiveOnly = () => {
+    const preferred =
+      (activeAccountId &&
+      decryptedAccounts.some((a) => a.account_id === activeAccountId)
+        ? activeAccountId
+        : decryptedAccounts.find((a) => a.is_active)?.account_id) ?? null;
+    if (preferred) {
+      setSelectedAccountIds([preferred]);
+    }
+  };
+
+  const handleClearAccounts = () => {
+    setSelectedAccountIds([]);
+  };
+
+  const handleToggleSession = (sessionId: string) => {
+    setSelectedSessionIds((prev) =>
+      prev.includes(sessionId)
+        ? prev.filter((id) => id !== sessionId)
+        : [...prev, sessionId],
+    );
+  };
+
+  const handleSelectVisibleSessions = () => {
+    setSelectedSessionIds((prev) => {
+      const merged = new Set(prev);
+      for (const item of filteredSessions) {
+        merged.add(item.session_id);
+      }
+      return Array.from(merged);
+    });
+  };
+
+  const handleClearSessions = () => {
+    setSelectedSessionIds([]);
+  };
+
+  const handleToggleTextOnlyMode = (enabled: boolean) => {
+    if (enabled) {
+      if (!isTextOnlyMode) {
+        lastNonEmptyMediaRef.current = { ...mediaOptions };
+      }
+      setMediaOptions({ ...TEXT_ONLY_MEDIA_OPTIONS });
+      return;
+    }
+    const previous = lastNonEmptyMediaRef.current;
+    const hasAny =
+      previous.include_images ||
+      previous.include_avatars ||
+      previous.include_emojis ||
+      previous.include_voices;
+    setMediaOptions(
+      hasAny ? { ...previous } : { ...DEFAULT_MEDIA_OPTIONS },
+    );
+  };
+
+  const handleUpdateMediaOption = (
+    key: keyof ExportMediaOptionsInput,
+    checked: boolean,
+  ) => {
+    setMediaOptions((prev) => {
+      const next = { ...prev, [key]: checked };
+      if (
+        next.include_images ||
+        next.include_avatars ||
+        next.include_emojis ||
+        next.include_voices
+      ) {
+        lastNonEmptyMediaRef.current = { ...next };
+      }
+      return next;
+    });
+  };
+
+  const handlePickOutputDir = async () => {
+    setExportError(null);
+    setDemoDirNotice(null);
+    if (!desktopHost) {
+      setOutputDir(DEMO_DEFAULT_OUTPUT_DIRS[formatTab]);
+      setDemoDirNotice(
+        "纯浏览器预览模式无法拉起系统文件夹对话框，已自动填入合成演示输出路径（可手动编辑测试路径校验）。",
+      );
+      return;
+    }
+
+    const dialogTitle =
+      formatTab === "html"
+        ? "选择离线 HTML 导出目标目录"
+        : formatTab === "markdown"
+          ? "选择 Markdown 归档导出目标目录"
+          : "选择增量游标 JSON 导出目标目录";
+
+    try {
+      const picked = await pickDirectory(
+        dialogTitle,
+        outputDir.trim() || null,
+      );
+      if (picked) {
+        setOutputDir(picked);
+      }
+    } catch (err) {
+      setExportError(parseAppError(err));
+    }
+  };
+
+  const handlePickCursorFileFromDir = async (target: "input" | "output") => {
+    setExportError(null);
+    setDemoCursorNotice(null);
+    if (!desktopHost) {
+      const fallbackDir = outputDir.trim() || DEMO_DEFAULT_OUTPUT_DIRS.json;
+      const filled =
+        target === "input" && lastJsonCursorOutPath
+          ? lastJsonCursorOutPath
+          : joinDirAndFilename(fallbackDir, "cursor.json");
+      if (target === "input") {
+        setCursorPath(filled);
+      } else {
+        setCursorOutPath(filled);
+      }
+      setDemoCursorNotice(
+        "纯浏览器预览模式已自动填充示例 cursor.json 路径（也可先完成一轮 JSON 导出后点击「沿用上次生成的游标文件」）。",
+      );
+      return;
+    }
+
+    const title =
+      target === "input"
+        ? "选择包含上次 cursor.json 的目录"
+        : "选择新游标文件的保存目录";
+    try {
+      const picked = await pickDirectory(
+        title,
+        outputDir.trim() || null,
+      );
+      if (picked) {
+        const joined = joinDirAndFilename(picked, "cursor.json");
+        if (target === "input") {
+          setCursorPath(joined);
+        } else {
+          setCursorOutPath(joined);
+        }
+      }
+    } catch (err) {
+      setExportError(parseAppError(err));
+    }
+  };
+
+  const handleRunExport = async () => {
+    const hasJsonValidationError =
+      formatTab === "json" &&
+      (Boolean(cursorPathError) ||
+        Boolean(cursorOutPathError) ||
+        Boolean(sinceParseResult.error));
+
+    if (
+      isExporting ||
+      validSelectedAccountIds.length === 0 ||
+      Boolean(dateRangeError) ||
+      Boolean(outputDirError) ||
+      hasJsonValidationError
+    ) {
+      return;
+    }
+
+    setIsExporting(true);
+    setIsCancelling(false);
+    setExportError(null);
+    setExportReport(null);
+    setExportProgress({
+      phase: "preparing",
+      account_id: validSelectedAccountIds[0] ?? "",
+      session_title: null,
+      processed_messages: 0,
+      exported_chunks: 0,
+      exported_assets: 0,
+    });
+
+    try {
+      const startTimestamp = parseLocalDateStartUnix(startDate);
+      const endTimestamp = parseLocalDateEndUnix(endDate);
+      const sessionFilterPayload =
+        singleSelectedAccountId && selectedSessionIds.length > 0
+          ? selectedSessionIds
+          : null;
+
+      if (formatTab === "html") {
+        const report = await runHtmlExport({
+          account_ids: validSelectedAccountIds,
+          session_ids: sessionFilterPayload,
+          output_dir: outputDir.trim(),
+          start_timestamp: startTimestamp,
+          end_timestamp: endTimestamp,
+          media: { ...mediaOptions },
+          theme_default: exportTheme,
+        });
+        setExportReport({ format: "html", report });
+      } else if (formatTab === "markdown") {
+        const report = await runMarkdownExport({
+          account_ids: validSelectedAccountIds,
+          session_ids: sessionFilterPayload,
+          output_dir: outputDir.trim(),
+          start_timestamp: startTimestamp,
+          end_timestamp: endTimestamp,
+          media: { ...mediaOptions },
+        });
+        setExportReport({ format: "markdown", report });
+      } else {
+        const report = await runJsonExport({
+          account_ids: validSelectedAccountIds,
+          session_ids: sessionFilterPayload,
+          output_dir: outputDir.trim(),
+          start_timestamp: startTimestamp,
+          end_timestamp: endTimestamp,
+          media: { ...mediaOptions },
+          cursor_path: cursorPath.trim() ? cursorPath.trim() : null,
+          cursor_out_path: cursorOutPath.trim() ? cursorOutPath.trim() : null,
+          since_timestamp: sinceParseResult.value,
+        });
+        setExportReport({ format: "json", report });
+        if (!report.cancelled) {
+          setLastJsonCursorOutPath(report.cursor_out_path);
+          setLastJsonNextSince(report.global_next_since);
+        }
+      }
+    } catch (err) {
+      setExportError(parseAppError(err));
+    } finally {
+      setIsExporting(false);
+      setIsCancelling(false);
+    }
+  };
+
+  const handleCancelExport = async () => {
+    if (!isExporting || isCancelling) {
+      return;
+    }
+    setIsCancelling(true);
+    try {
+      await cancelExport();
+    } catch (err) {
+      setExportError(parseAppError(err));
+      setIsCancelling(false);
+    }
+  };
+
+  const hasJsonError =
+    formatTab === "json" &&
+    (Boolean(cursorPathError) ||
+      Boolean(cursorOutPathError) ||
+      Boolean(sinceParseResult.error));
+
+  const canStartExport =
+    !isExporting &&
+    !loadingAccounts &&
+    validSelectedAccountIds.length > 0 &&
+    !dateRangeError &&
+    !outputDirError &&
+    !hasJsonError;
+
+  const progressChunkLabel =
+    formatTab === "html"
+      ? "已生成分片"
+      : formatTab === "markdown"
+        ? "已写入文档"
+        : "已写入会话";
+
+  const activeReport =
+    exportReport && exportReport.format === formatTab ? exportReport : null;
+
+  return (
+    <div className="space-y-5">
+      {/* 顶部格式切换 Tab 栏 */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Archive className="h-4 w-4 text-primary" />
+                <CardTitle>离线归档导出中心</CardTitle>
+                <Badge variant="success">全格式就绪</Badge>
+              </div>
+              <CardDescription>
+                所有导出产物严格隔离写入独立目标目录，严禁触碰微信源目录与解密库；支持{" "}
+                <code className="font-mono">file://</code>{" "}
+                分片 HTML、Markdown 笔记归档与确定性增量游标 JSON 导出。
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              <span>零外部请求 · 剥离敏感密钥</span>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="pt-0">
+          <div
+            role="tablist"
+            aria-label="导出格式选择"
+            className="grid gap-2 sm:grid-cols-3"
+          >
+            {FORMAT_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const active = formatTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={isExporting}
+                  onClick={() => handleSelectTab(tab.id)}
+                  className={cn(
+                    "flex cursor-pointer items-center justify-between rounded-md border px-3 py-2.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                    active
+                      ? "border-primary bg-accent font-medium text-accent-foreground"
+                      : "bg-background/60 text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                  )}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{tab.label}</span>
+                  </span>
+                  <Badge
+                    variant={active ? "default" : "success"}
+                    className="ml-2 shrink-0 px-1.5 py-0 text-[10px]"
+                  >
+                    {tab.badge}
+                  </Badge>
+                </button>
+              );
+            })}
+          </div>
+        </CardContent>
+      </Card>
+
+      {accountsError && (
+        <div className="flex items-start justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="space-y-0.5">
+              <div className="font-medium">
+                [{accountsError.code}] {accountsError.message}
+              </div>
+              {accountsError.hint && (
+                <div className="opacity-90">{accountsError.hint}</div>
+              )}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={loadingAccounts}
+            onClick={() => void loadAccounts()}
+          >
+            重试
+          </Button>
+        </div>
+      )}
+
+      {/* 无可导出已解密账号时的引导空态 */}
+      {!loadingAccounts && !accountsError && decryptedAccounts.length === 0 ? (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center gap-2.5">
+              <KeyRound className="h-5 w-5 text-primary" />
+              <CardTitle>暂无已完成解密的可导出账号</CardTitle>
+            </div>
+            <CardDescription>
+              离线导出仅只读访问工作区{" "}
+              <code className="font-mono">accounts/&lt;id&gt;/db/</code>{" "}
+              中的已解密副本，请先在「引导与账号」绑定密钥并完成首次并行解密。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {accounts.length > 0
+              ? `当前共发现 ${accounts.length} 个账号，但均尚未完成首次解密初始化。`
+              : "当前工作区尚未发现任何账号记录。"}
+          </CardContent>
+          <CardFooter className="justify-between border-t pt-4">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loadingAccounts}
+              onClick={() => void loadAccounts()}
+            >
+              <RefreshCw
+                className={cn(
+                  "h-3.5 w-3.5",
+                  loadingAccounts && "animate-spin",
+                )}
+              />
+              <span>重新检查</span>
+            </Button>
+            <Button type="button" size="sm" onClick={onNavigateToWizard}>
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>前往引导与账号</span>
+            </Button>
+          </CardFooter>
+        </Card>
+      ) : (
+        <div className="space-y-5">
+          {/* 1. 账号范围与单账号会话选择 */}
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1">
+                  <CardTitle className="text-sm">
+                    1. 选择导出账号与会话范围
+                  </CardTitle>
+                  <CardDescription>
+                    支持单选、多选或全选已解密账号；当仅选中 1
+                    个账号时可进一步勾选特定会话（留空表示导出全部会话）。
+                  </CardDescription>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={
+                      isExporting ||
+                      loadingAccounts ||
+                      decryptedAccounts.length === 0
+                    }
+                    onClick={handleSelectAllDecryptedAccounts}
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    <span>全选已解密 ({decryptedAccounts.length})</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={
+                      isExporting ||
+                      loadingAccounts ||
+                      decryptedAccounts.length === 0
+                    }
+                    onClick={handleSelectActiveOnly}
+                  >
+                    <span>仅选当前账号</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={
+                      isExporting || validSelectedAccountIds.length === 0
+                    }
+                    onClick={handleClearAccounts}
+                  >
+                    <span>清空</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={isExporting || loadingAccounts}
+                    onClick={() => void loadAccounts()}
+                    title="刷新可导出账号列表"
+                  >
+                    <RefreshCw
+                      className={cn(
+                        "h-3.5 w-3.5",
+                        loadingAccounts && "animate-spin",
+                      )}
+                    />
+                  </Button>
+                </div>
+              </div>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              {loadingAccounts && accounts.length === 0 ? (
+                <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>正在扫描工作区可导出账号...</span>
+                </div>
+              ) : (
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {accounts.map((acc) => {
+                    const checked = validSelectedAccountIds.includes(
+                      acc.account_id,
+                    );
+                    const disabled = isExporting || !acc.has_decrypted_db;
+                    return (
+                      <label
+                        key={acc.account_id}
+                        className={cn(
+                          "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
+                          checked
+                            ? "border-primary bg-accent/40"
+                            : "bg-background/60 hover:bg-accent/30",
+                          disabled && "cursor-not-allowed opacity-60",
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          className="mt-0.5 h-4 w-4 rounded border-input accent-primary"
+                          checked={checked}
+                          disabled={disabled}
+                          onChange={() => handleToggleAccount(acc.account_id)}
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-xs font-medium text-foreground">
+                              {acc.display_name}
+                            </span>
+                            {acc.is_active && (
+                              <Badge
+                                variant="default"
+                                className="px-1.5 py-0 text-[10px]"
+                              >
+                                当前激活
+                              </Badge>
+                            )}
+                            <Badge
+                              variant={
+                                acc.has_decrypted_db ? "success" : "secondary"
+                              }
+                              className="px-1.5 py-0 text-[10px]"
+                            >
+                              {acc.has_decrypted_db ? "已解密" : "未初始化"}
+                            </Badge>
+                            {acc.has_decrypted_db && (
+                              <Badge
+                                variant={
+                                  acc.source_available ? "outline" : "warning"
+                                }
+                                className="px-1.5 py-0 text-[10px]"
+                              >
+                                {acc.source_available
+                                  ? "源目录在线"
+                                  : "离线仅副本"}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-muted-foreground">
+                            {acc.account_id}
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {acc.has_decrypted_db
+                              ? acc.last_synced_unix
+                                ? `最近同步：${formatMessageTime(acc.last_synced_unix)}`
+                                : "已完成首次解密"
+                              : "请先前往「引导与账号」完成首次解密后才可导出"}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 单账号会话精细勾选区域 */}
+              <Separator />
+
+              {validSelectedAccountIds.length === 0 && (
+                <div className="rounded-md border border-dashed bg-background/40 px-3.5 py-2.5 text-xs text-muted-foreground">
+                  请至少勾选 1 个已完成解密的账号以继续配置导出。
+                </div>
+              )}
+
+              {validSelectedAccountIds.length > 1 && (
+                <div className="rounded-md border bg-background/50 px-3.5 py-2.5 text-xs text-muted-foreground">
+                  当前已选中{" "}
+                  <span className="font-medium text-foreground">
+                    {validSelectedAccountIds.length}
+                  </span>{" "}
+                  个账号：多账号合并导出将导出各账号全部会话，且跨账号自动通过内容{" "}
+                  <code className="font-mono">SHA-256</code>{" "}
+                  去重共享头像、图片与表情资产。
+                </div>
+              )}
+
+              {singleSelectedAccountId && (
+                <div className="space-y-2.5 rounded-md border bg-background/40 p-3">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-center gap-2 text-xs font-medium">
+                      <MessageSquare className="h-3.5 w-3.5 text-primary" />
+                      <span>
+                        单账号会话范围（
+                        <code className="font-mono">
+                          {singleSelectedAccountId}
+                        </code>
+                        ）
+                      </span>
+                      <Badge
+                        variant={
+                          selectedSessionIds.length > 0
+                            ? "default"
+                            : "secondary"
+                        }
+                        className="px-1.5 py-0 text-[10px]"
+                      >
+                        {selectedSessionIds.length > 0
+                          ? `已限定 ${selectedSessionIds.length} / ${sessions.length} 个会话`
+                          : `未勾选，默认全部 ${sessions.length} 个会话`}
+                      </Badge>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={
+                          isExporting ||
+                          loadingSessions ||
+                          filteredSessions.length === 0
+                        }
+                        onClick={handleSelectVisibleSessions}
+                      >
+                        全选当前筛选
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={
+                          isExporting || selectedSessionIds.length === 0
+                        }
+                        onClick={handleClearSessions}
+                      >
+                        清空（导出全部）
+                      </Button>
+                    </div>
+                  </div>
+
+                  {sessionsError ? (
+                    <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div>
+                        [{sessionsError.code}] {sessionsError.message}
+                        {sessionsError.hint ? ` — ${sessionsError.hint}` : ""}
+                      </div>
+                    </div>
+                  ) : loadingSessions ? (
+                    <div className="flex items-center gap-2 py-3 text-xs text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>正在只读加载该账号会话目录...</span>
+                    </div>
+                  ) : sessions.length === 0 ? (
+                    <div className="py-2 text-xs text-muted-foreground">
+                      该账号本地会话库暂无会话记录。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          aria-label="筛选导出会话"
+                          className="h-8 pl-8 text-xs"
+                          placeholder="按会话标题或 session_id 过滤..."
+                          value={sessionFilter}
+                          disabled={isExporting}
+                          onChange={(e) => setSessionFilter(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
+                        {filteredSessions.length === 0 ? (
+                          <div className="py-3 text-center text-xs text-muted-foreground">
+                            无匹配的会话记录
+                          </div>
+                        ) : (
+                          filteredSessions.map((session) => {
+                            const checked = selectedSessionIds.includes(
+                              session.session_id,
+                            );
+                            const title = formatSessionDisplayTitle(session);
+                            return (
+                              <label
+                                key={session.session_id}
+                                className={cn(
+                                  "flex cursor-pointer items-center justify-between gap-3 rounded border px-2.5 py-1.5 text-xs transition-colors",
+                                  checked
+                                    ? "border-primary/60 bg-accent/50"
+                                    : "bg-background/70 hover:bg-accent/30",
+                                  isExporting &&
+                                    "cursor-not-allowed opacity-60",
+                                )}
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    className="h-3.5 w-3.5 shrink-0 rounded border-input accent-primary"
+                                    checked={checked}
+                                    disabled={isExporting}
+                                    onChange={() =>
+                                      handleToggleSession(session.session_id)
+                                    }
+                                  />
+                                  <span className="truncate font-medium text-foreground">
+                                    {title}
+                                  </span>
+                                  <Badge
+                                    variant="outline"
+                                    className="shrink-0 px-1 py-0 text-[10px]"
+                                  >
+                                    {session.is_group ? "群聊" : "私聊"}
+                                  </Badge>
+                                </span>
+                                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                                  {formatSessionTime(session.last_timestamp)}
+                                </span>
+                              </label>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* 2. 时间区间与媒体携带开关 */}
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm">
+                {formatTab === "html"
+                  ? "2. 时间区间筛选、媒体选项与默认外观"
+                  : "2. 时间区间筛选与媒体选项"}
+              </CardTitle>
+              <CardDescription>
+                可按起止日期限定导出消息范围；关闭不需要的媒体类别或开启纯文本模式可显著缩小输出归档体积。
+              </CardDescription>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              {/* 时间区间 */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-xs font-medium">
+                    <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>时间区间（可选，留空表示不限时间）</span>
+                  </span>
+                  {(startDate || endDate) && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={isExporting}
+                      onClick={() => {
+                        setStartDate("");
+                        setEndDate("");
+                      }}
+                    >
+                      清空日期
+                    </Button>
+                  )}
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="export-start-date"
+                      className="text-[11px] text-muted-foreground"
+                    >
+                      起始日期（含当天 00:00:00）
+                    </label>
+                    <Input
+                      id="export-start-date"
+                      type="date"
+                      value={startDate}
+                      disabled={isExporting}
+                      onChange={(e) => setStartDate(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="export-end-date"
+                      className="text-[11px] text-muted-foreground"
+                    >
+                      结束日期（含当天 23:59:59）
+                    </label>
+                    <Input
+                      id="export-end-date"
+                      type="date"
+                      value={endDate}
+                      disabled={isExporting}
+                      onChange={(e) => setEndDate(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                </div>
+                {dateRangeError && (
+                  <p className="text-xs text-destructive">{dateRangeError}</p>
+                )}
+              </div>
+
+              <Separator />
+
+              {/* 一键纯文本轻量导出 + 4 项媒体开关 */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/60 p-3">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 text-xs font-medium">
+                      <span>纯文本轻量导出</span>
+                      {isTextOnlyMode && (
+                        <Badge
+                          variant="secondary"
+                          className="px-1.5 py-0 text-[10px]"
+                        >
+                          已启用
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      一键关闭全部图片、头像、表情与语音资产解码，仅生成轻量级文本与卡片结构。
+                    </div>
+                  </div>
+                  <Switch
+                    aria-label="纯文本轻量导出"
+                    checked={isTextOnlyMode}
+                    disabled={isExporting}
+                    onCheckedChange={handleToggleTextOnlyMode}
+                  />
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium">
+                        <ImageIcon className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>聊天图片</span>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        V1/V2/WxAM 与缩略图
+                      </div>
+                    </div>
+                    <Switch
+                      aria-label="包含聊天图片"
+                      checked={mediaOptions.include_images}
+                      disabled={isExporting}
+                      onCheckedChange={(checked) =>
+                        handleUpdateMediaOption("include_images", checked)
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium">
+                        <UserCircle2 className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>联系人头像</span>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        head_image.db 去重提取
+                      </div>
+                    </div>
+                    <Switch
+                      aria-label="包含联系人头像"
+                      checked={mediaOptions.include_avatars}
+                      disabled={isExporting}
+                      onCheckedChange={(checked) =>
+                        handleUpdateMediaOption("include_avatars", checked)
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium">
+                        <Smile className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>本地表情</span>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        4.x 加密表情与缓存
+                      </div>
+                    </div>
+                    <Switch
+                      aria-label="包含本地表情"
+                      checked={mediaOptions.include_emojis}
+                      disabled={isExporting}
+                      onCheckedChange={(checked) =>
+                        handleUpdateMediaOption("include_emojis", checked)
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium">
+                        <Volume2 className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>语音 WAV</span>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        SILK v3 转 24kHz WAV
+                      </div>
+                    </div>
+                    <Switch
+                      aria-label="包含语音 WAV"
+                      checked={mediaOptions.include_voices}
+                      disabled={isExporting}
+                      onCheckedChange={(checked) =>
+                        handleUpdateMediaOption("include_voices", checked)
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 导出 HTML 默认主题（仅 HTML Tab 显示） */}
+              {formatTab === "html" && (
+                <>
+                  <Separator />
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-medium">
+                        导出 HTML 默认外观主题
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        生成的{" "}
+                        <code className="font-mono">index.html</code>{" "}
+                        内建深浅色 CSS 变量，打开后仍可随时手动切换。
+                      </div>
+                    </div>
+                    <div className="inline-flex rounded-md border bg-background p-0.5">
+                      {EXPORT_THEME_OPTIONS.map((option) => {
+                        const Icon = option.icon;
+                        const selected = exportTheme === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            disabled={isExporting}
+                            onClick={() => setExportTheme(option.value)}
+                            className={cn(
+                              "inline-flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                              selected
+                                ? "bg-accent font-medium text-accent-foreground"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            <Icon className="h-3.5 w-3.5" />
+                            <span>{option.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* 增量游标配置卡片（仅 JSON Tab 显示） */}
+          {formatTab === "json" && (
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <CardTitle className="flex items-center gap-2 text-sm">
+                      <History className="h-4 w-4 text-primary" />
+                      <span>3. 增量游标配置（cursor.json / since）</span>
+                    </CardTitle>
+                    <CardDescription>
+                      按{" "}
+                      <code className="font-mono">
+                        (timestamp, local_id, shard)
+                      </code>{" "}
+                      三元组全序过滤已导消息，保障同秒多条消息两轮续导不重不漏；全部留空则执行首轮全量导出并生成新游标。
+                    </CardDescription>
+                  </div>
+                  {lastJsonCursorOutPath && (
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      本会话已记录上轮游标
+                    </Badge>
+                  )}
+                </div>
+              </CardHeader>
+
+              <CardContent className="space-y-4">
+                {/* 上次导出的 cursor.json 路径 */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="export-json-cursor-path"
+                      className="text-xs font-medium"
+                    >
+                      上次导出的游标文件（cursor_path，可选）
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {lastJsonCursorOutPath && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="h-6 px-2 text-[11px]"
+                          disabled={isExporting}
+                          onClick={() => {
+                            setDemoCursorNotice(null);
+                            setCursorPath(lastJsonCursorOutPath);
+                          }}
+                        >
+                          <History className="h-3 w-3" />
+                          <span>沿用上次生成的游标文件</span>
+                        </Button>
+                      )}
+                      {cursorPath.trim() && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-[11px]"
+                          disabled={isExporting}
+                          onClick={() => {
+                            setDemoCursorNotice(null);
+                            setCursorPath("");
+                          }}
+                        >
+                          清空
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input
+                      id="export-json-cursor-path"
+                      className={cn(
+                        "font-mono text-xs",
+                        cursorPathError &&
+                          "border-destructive focus-visible:ring-destructive",
+                      )}
+                      placeholder="留空从头导出；或填上次生成的 cursor.json 绝对路径"
+                      value={cursorPath}
+                      disabled={isExporting}
+                      onChange={(e) => {
+                        setDemoCursorNotice(null);
+                        setCursorPath(e.target.value);
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0"
+                      disabled={isExporting}
+                      onClick={() => void handlePickCursorFileFromDir("input")}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>从目录填充</span>
+                    </Button>
+                  </div>
+                  {cursorPathError ? (
+                    <p className="text-xs text-destructive">
+                      {cursorPathError}
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">
+                      显式指定不存在的游标路径时将被后端明确拦截，避免误填路径引发静默全量重导。
+                    </p>
+                  )}
+                </div>
+
+                <Separator />
+
+                {/* 游标输出路径 + since 时间戳 */}
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="export-json-cursor-out-path"
+                        className="text-xs font-medium"
+                      >
+                        新游标输出路径（cursor_out_path，可选）
+                      </label>
+                      {cursorOutPath.trim() && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-[11px]"
+                          disabled={isExporting}
+                          onClick={() => setCursorOutPath("")}
+                        >
+                          清空
+                        </Button>
+                      )}
+                    </div>
+                    <div className="flex gap-2">
+                      <Input
+                        id="export-json-cursor-out-path"
+                        className={cn(
+                          "font-mono text-xs",
+                          cursorOutPathError &&
+                            "border-destructive focus-visible:ring-destructive",
+                        )}
+                        placeholder="留空默认 <output_dir>\cursor.json"
+                        value={cursorOutPath}
+                        disabled={isExporting}
+                        onChange={(e) => {
+                          setDemoCursorNotice(null);
+                          setCursorOutPath(e.target.value);
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="shrink-0"
+                        disabled={isExporting}
+                        onClick={() =>
+                          void handlePickCursorFileFromDir("output")
+                        }
+                        title="选择目录并填充 cursor.json"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                    {cursorOutPathError ? (
+                      <p className="text-xs text-destructive">
+                        {cursorOutPathError}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-muted-foreground">
+                        留空时自动原子写入{" "}
+                        <code className="font-mono">&lt;output_dir&gt;/cursor.json</code>
+                        ；导出中止时不覆写该文件。
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="export-json-since"
+                        className="flex items-center gap-1.5 text-xs font-medium"
+                      >
+                        <Clock className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>起始时间戳 since（可选）</span>
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        {lastJsonNextSince !== null && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={isExporting}
+                            onClick={() =>
+                              setSinceInput(String(lastJsonNextSince))
+                            }
+                          >
+                            填入上次 next_since ({lastJsonNextSince})
+                          </Button>
+                        )}
+                        {sinceInput.trim() && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={isExporting}
+                            onClick={() => setSinceInput("")}
+                          >
+                            清空
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <Input
+                      id="export-json-since"
+                      className={cn(
+                        "font-mono text-xs",
+                        sinceParseResult.error &&
+                          "border-destructive focus-visible:ring-destructive",
+                      )}
+                      placeholder="例如 1764319600 或 2026-11-28 00:00:00"
+                      value={sinceInput}
+                      disabled={isExporting}
+                      onChange={(e) => setSinceInput(e.target.value)}
+                    />
+                    {sinceParseResult.error ? (
+                      <p className="text-xs text-destructive">
+                        {sinceParseResult.error}
+                      </p>
+                    ) : sinceParseResult.value !== null ? (
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                        将传入{" "}
+                        <code className="font-mono">
+                          since_timestamp = {sinceParseResult.value}
+                        </code>{" "}
+                        （{formatMessageTime(sinceParseResult.value)}）
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-muted-foreground">
+                        支持 Unix 秒级时间戳或本地日期时间；当{" "}
+                        <code className="font-mono">cursor_path</code>{" "}
+                        已存在会话水位时优先按水位三元组精确续导。
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {demoCursorNotice && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                    {demoCursorNotice}
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {/* 输出目录选择与执行控制 */}
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm">
+                {formatTab === "json"
+                  ? "4. 输出目录校验与导出执行"
+                  : "3. 输出目录校验与导出执行"}
+              </CardTitle>
+              <CardDescription>
+                输出目录必须为绝对路径，且严禁指向或落入微信源数据目录（
+                <code className="font-mono">xwechat_files</code> /{" "}
+                <code className="font-mono">db_storage</code>
+                ）或工作区解密库内。
+              </CardDescription>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <label
+                  htmlFor="export-output-dir"
+                  className="text-xs font-medium"
+                >
+                  目标输出目录（output_dir）
+                </label>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <Input
+                    id="export-output-dir"
+                    className={cn(
+                      "font-mono text-xs",
+                      outputDirError &&
+                        "border-destructive focus-visible:ring-destructive",
+                    )}
+                    placeholder={
+                      formatTab === "html"
+                        ? "例如 D:\\MemoTraceExports\\2026-html"
+                        : formatTab === "markdown"
+                          ? "例如 D:\\MemoTraceExports\\2026-markdown"
+                          : "例如 D:\\MemoTraceExports\\2026-json"
+                    }
+                    value={outputDir}
+                    disabled={isExporting}
+                    onChange={(e) => {
+                      setDemoDirNotice(null);
+                      setOutputDir(e.target.value);
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="shrink-0"
+                    disabled={isExporting}
+                    onClick={() => void handlePickOutputDir()}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span>选择目录</span>
+                  </Button>
+                </div>
+
+                {outputDirError ? (
+                  <p className="text-xs text-destructive">{outputDirError}</p>
+                ) : demoDirNotice ? (
+                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                    {demoDirNotice}
+                  </p>
+                ) : formatTab === "html" ? (
+                  <p className="text-xs text-muted-foreground">
+                    将生成 <code className="font-mono">index.html</code>、
+                    <code className="font-mono">data/manifest.js</code>、
+                    <code className="font-mono">data/accounts/...</code> 与{" "}
+                    <code className="font-mono">assets/</code>。
+                  </p>
+                ) : formatTab === "markdown" ? (
+                  <p className="text-xs text-muted-foreground">
+                    将生成 <code className="font-mono">README.md</code>、
+                    <code className="font-mono">
+                      accounts/&lt;acc&gt;/&lt;session&gt;.md
+                    </code>{" "}
+                    与去重相对引用{" "}
+                    <code className="font-mono">assets/</code>。
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    将生成 <code className="font-mono">manifest.json</code>、
+                    <code className="font-mono">
+                      accounts/&lt;acc&gt;/&lt;session&gt;.json
+                    </code>
+                    、游标文件（默认{" "}
+                    <code className="font-mono">cursor.json</code>）与{" "}
+                    <code className="font-mono">assets/</code>。
+                  </p>
+                )}
+              </div>
+
+              {/* 实时进度面板 */}
+              {isExporting && exportProgress && (
+                <div className="space-y-2.5 rounded-md border border-primary/35 bg-primary/5 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
+                    <span className="inline-flex items-center gap-1.5 text-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                      <span>
+                        {formatExportPhase(exportProgress.phase, formatTab)}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {exportProgress.account_id}
+                      {exportProgress.session_title
+                        ? ` · ${exportProgress.session_title}`
+                        : ""}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    <div className="rounded border bg-background/70 px-2.5 py-1.5">
+                      <div className="text-[11px] text-muted-foreground">
+                        已处理消息
+                      </div>
+                      <div className="font-mono font-semibold">
+                        {exportProgress.processed_messages.toLocaleString()} 条
+                      </div>
+                    </div>
+                    <div className="rounded border bg-background/70 px-2.5 py-1.5">
+                      <div className="text-[11px] text-muted-foreground">
+                        {progressChunkLabel}
+                      </div>
+                      <div className="font-mono font-semibold">
+                        {exportProgress.exported_chunks.toLocaleString()} 个
+                      </div>
+                    </div>
+                    <div className="rounded border bg-background/70 px-2.5 py-1.5">
+                      <div className="text-[11px] text-muted-foreground">
+                        已写入资产
+                      </div>
+                      <div className="font-mono font-semibold">
+                        {exportProgress.exported_assets.toLocaleString()} 个
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 错误提示 */}
+              {exportError && (
+                <div className="flex items-start gap-2.5 rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div className="space-y-0.5">
+                    <div className="font-medium">
+                      [{exportError.code}] {exportError.message}
+                    </div>
+                    {exportError.hint && (
+                      <div className="opacity-90">{exportError.hint}</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </CardContent>
+
+            <CardFooter className="flex-wrap justify-between gap-3 border-t pt-4">
+              <div className="text-xs text-muted-foreground">
+                已选{" "}
+                <span className="font-medium text-foreground">
+                  {validSelectedAccountIds.length}
+                </span>{" "}
+                个账号
+                {singleSelectedAccountId && selectedSessionIds.length > 0
+                  ? ` · 限定 ${selectedSessionIds.length} 个会话`
+                  : " · 全量会话"}
+                {isTextOnlyMode ? " · 纯文本模式" : " · 含本地媒体资产"}
+                {formatTab === "json" &&
+                  (cursorPath.trim()
+                    ? " · 游标续导"
+                    : sinceParseResult.value !== null
+                      ? ` · since=${sinceParseResult.value}`
+                      : " · 首轮全量")}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {isExporting && (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={isCancelling}
+                    onClick={() => void handleCancelExport()}
+                  >
+                    {isCancelling ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="h-3.5 w-3.5" />
+                    )}
+                    <span>{isCancelling ? "正在中止..." : "中止导出"}</span>
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={!canStartExport}
+                  onClick={() => void handleRunExport()}
+                >
+                  {isExporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <HardDriveDownload className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {isExporting
+                      ? "正在导出..."
+                      : formatTab === "html"
+                        ? "开始离线 HTML 导出"
+                        : formatTab === "markdown"
+                          ? "开始 Markdown 归档导出"
+                          : "开始增量游标 JSON 导出"}
+                  </span>
+                </Button>
+              </div>
+            </CardFooter>
+          </Card>
+
+          {/* 完成 / 取消报告 */}
+          {activeReport && (
+            <ExportReportCard
+              reportState={activeReport}
+              onReuseJsonCursor={(nextCursorPath) => {
+                setDemoCursorNotice(null);
+                setCursorPath(nextCursorPath);
+              }}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface ExportReportCardProps {
+  reportState: ExportReportState;
+  onReuseJsonCursor: (cursorOutPath: string) => void;
+}
+
+function ExportReportCard({
+  reportState,
+  onReuseJsonCursor,
+}: ExportReportCardProps) {
+  const { format, report } = reportState;
+
+  const title = report.cancelled
+    ? "离线导出已协作式中止"
+    : format === "html"
+      ? "离线分片 HTML 归档导出完成"
+      : format === "markdown"
+        ? "Markdown 离线归档导出完成"
+        : "增量游标 JSON 导出完成";
+
+  const description = report.cancelled
+    ? format === "json"
+      ? "已立即停止导出，目标游标文件保持原样未被覆写；以下为中止前已统计信息。"
+      : "已立即停止写入新文件；以下为中止前已落盘的统计信息。"
+    : format === "json"
+      ? "清单、脱敏会话 JSON、去重资产与增量游标文件已原子落盘。"
+      : "所有归档文件与去重媒体资产已原子落盘。";
+
+  return (
+    <Card
+      className={cn(
+        report.cancelled ? "border-amber-500/40" : "border-emerald-500/40",
+      )}
+    >
+      <CardHeader className="pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {report.cancelled ? (
+              <XCircle className="h-5 w-5 text-amber-600 dark:text-amber-400" />
+            ) : (
+              <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+            )}
+            <CardTitle className="text-sm">{title}</CardTitle>
+          </div>
+          <Badge variant={report.cancelled ? "warning" : "success"}>
+            耗时 {formatElapsedMs(report.elapsed_ms)}
+          </Badge>
+        </div>
+        <CardDescription>{description}</CardDescription>
+      </CardHeader>
+
+      <CardContent className="space-y-4">
+        {/* 完成提示横幅 */}
+        {!report.cancelled && format === "html" && (
+          <div className="flex items-start gap-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="space-y-1">
+              <div className="font-medium">
+                可直接双击生成的{" "}
+                <code className="font-mono">index.html</code> 在{" "}
+                <code className="font-mono">file://</code> 协议下离线浏览
+              </div>
+              <div className="opacity-90">
+                支持 Chrome / Edge / Firefox
+                直接打开，内置账号会话导航、本地搜索、合并转发展开、图片灯箱、语音播放与主题切换，无需启动任何本地服务。
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!report.cancelled && format === "markdown" && (
+          <div className="flex items-start gap-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="space-y-1">
+              <div className="font-medium">
+                已生成总览索引 <code className="font-mono">README.md</code>{" "}
+                与按日期分组会话归档
+              </div>
+              <div className="opacity-90">
+                可直接导入 Obsidian、Typora 或 Git 仓库阅读与检索；所有敏感{" "}
+                <code className="font-mono">aes_key</code> 与原始 XML
+                节点均已剥离，媒体通过相对路径引用全局去重{" "}
+                <code className="font-mono">assets/</code>。
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!report.cancelled && format === "json" && (
+          <div className="flex flex-col gap-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 sm:flex-row sm:items-center sm:justify-between dark:text-emerald-200">
+            <div className="flex items-start gap-2.5">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-1">
+                <div className="font-medium">
+                  已原子落盘新游标文件，支持下一轮确定性增量续导
+                </div>
+                <div className="opacity-90">
+                  游标按{" "}
+                  <code className="font-mono">
+                    (timestamp, local_id, shard)
+                  </code>{" "}
+                  记录各会话精确水位，同秒多条消息续导不重不漏。
+                </div>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0 border-emerald-600/40 bg-background/80 text-foreground hover:bg-background"
+              onClick={() => onReuseJsonCursor(report.cursor_out_path)}
+            >
+              <History className="h-3.5 w-3.5" />
+              <span>用此游标继续下一轮</span>
+            </Button>
+          </div>
+        )}
+
+        {/* 统计格 */}
+        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="rounded-md border bg-background/60 px-3 py-2">
+            <div className="text-[11px] text-muted-foreground">
+              导出账号 / 会话
+            </div>
+            <div className="mt-0.5 font-mono text-sm font-semibold">
+              {report.account_count} 账号 / {report.session_count} 会话
+            </div>
+          </div>
+
+          {format === "html" && (
+            <div className="rounded-md border bg-background/60 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                JSONP 分片 / 总消息数
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold">
+                {report.chunk_count.toLocaleString()} 分片 /{" "}
+                {report.total_messages.toLocaleString()} 条
+              </div>
+            </div>
+          )}
+
+          {format === "markdown" && (
+            <div className="rounded-md border bg-background/60 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                导出消息总数
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold">
+                {report.total_messages.toLocaleString()} 条
+              </div>
+            </div>
+          )}
+
+          {format === "json" && (
+            <>
+              <div className="rounded-md border bg-background/60 px-3 py-2">
+                <div className="text-[11px] text-muted-foreground">
+                  本轮导出 / 游标跳过条数
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold">
+                  {report.total_messages.toLocaleString()} 导出 /{" "}
+                  {report.skipped_by_cursor.toLocaleString()} 跳过
+                </div>
+              </div>
+
+              <div className="rounded-md border bg-background/60 px-3 py-2">
+                <div className="text-[11px] text-muted-foreground">
+                  全局推进水位（global_next_since）
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold">
+                  {report.global_next_since !== null
+                    ? `${report.global_next_since}`
+                    : "null（尚无消息水位）"}
+                </div>
+                {report.global_next_since !== null && (
+                  <div className="text-[11px] text-muted-foreground">
+                    {formatMessageTime(report.global_next_since)}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          <div className="rounded-md border bg-background/60 px-3 py-2">
+            <div className="text-[11px] text-muted-foreground">
+              资产写入 / 去重节约
+            </div>
+            <div className="mt-0.5 font-mono text-sm font-semibold">
+              {report.assets_written.toLocaleString()} 写入 /{" "}
+              {report.assets_deduplicated.toLocaleString()} 去重节约
+            </div>
+          </div>
+
+          <div className="rounded-md border bg-background/60 px-3 py-2">
+            <div className="text-[11px] text-muted-foreground">
+              写入资产总体积
+            </div>
+            <div className="mt-0.5 font-mono text-sm font-semibold">
+              {formatByteSize(report.asset_bytes)}
+            </div>
+          </div>
+
+          <div
+            className={cn(
+              "rounded-md border bg-background/60 px-3 py-2",
+              format === "json" ? "sm:col-span-2 lg:col-span-3" : "sm:col-span-2",
+            )}
+          >
+            <div className="text-[11px] text-muted-foreground">
+              媒体解码与诚实降级明细
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-xs font-medium">
+              <span>成功解码 {report.decoded_media.toLocaleString()}</span>
+              <span className="text-muted-foreground">·</span>
+              <span
+                className={cn(
+                  report.fallback_media > 0 &&
+                    "text-amber-700 dark:text-amber-300",
+                )}
+              >
+                缩略图降级 {report.fallback_media.toLocaleString()}
+              </span>
+              <span className="text-muted-foreground">·</span>
+              <span
+                className={cn(
+                  report.missing_media > 0 && "text-muted-foreground",
+                )}
+              >
+                本地缺失 {report.missing_media.toLocaleString()}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 产物路径 */}
+        <div className="space-y-1.5 rounded-md border bg-background/50 p-3 font-mono text-xs">
+          <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+            <span className="shrink-0 text-muted-foreground">输出目录：</span>
+            <span className="break-all text-foreground">
+              {report.output_dir}
+            </span>
+          </div>
+
+          {format === "html" && (
+            <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+              <span className="shrink-0 text-muted-foreground">
+                入口文件：
+              </span>
+              <span className="break-all text-foreground">
+                {report.index_html_path}
+              </span>
+            </div>
+          )}
+
+          {format === "markdown" && (
+            <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+              <span className="shrink-0 text-muted-foreground">
+                总览索引（readme_path）：
+              </span>
+              <span className="break-all text-foreground">
+                {report.readme_path}
+              </span>
+            </div>
+          )}
+
+          {format === "json" && (
+            <>
+              <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+                <span className="shrink-0 text-muted-foreground">
+                  清单文件（manifest_path）：
+                </span>
+                <span className="break-all text-foreground">
+                  {report.manifest_path}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+                <span className="shrink-0 text-muted-foreground">
+                  输出游标（cursor_out_path）：
+                </span>
+                <span className="break-all text-foreground">
+                  {report.cursor_out_path}
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* 注意事项 / 降级列表 */}
+        {report.warnings.length > 0 && (
+          <div className="space-y-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+            <div className="flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>注意事项与降级说明（{report.warnings.length}）</span>
+            </div>
+            <ul className="list-disc space-y-1 pl-5 opacity-95">
+              {report.warnings.map((warning, idx) => (
+                <li key={`${idx}-${warning}`}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}

@@ -179,7 +179,7 @@ fn cli_doctor_and_help_report_all_crates_and_redlines() {
     let help = run_cli(&["--help"]);
     assert!(help.status.success());
     let help_text = combined_output(&help);
-    for sub in ["doctor", "decrypt", "scan-key", "inspect-db", "decode-media"] {
+    for sub in ["doctor", "decrypt", "scan-key", "inspect-db", "decode-media", "export"] {
         assert!(help_text.contains(sub), "help 缺少子命令 {sub}");
     }
 }
@@ -872,4 +872,249 @@ fn cli_decode_media_cache_stats_and_clean() {
     assert!(fresh_png.exists());
     assert!(wav.exists());
     assert!(cache_dir.join("keep_subdir").join("nested.jpg").exists());
+}
+
+#[test]
+fn cli_export_demo_html_ephemeral_and_persisted() {
+    let demo_ephemeral = run_cli(&["export", "demo-html"]);
+    assert!(
+        demo_ephemeral.status.success(),
+        "{}",
+        combined_output(&demo_ephemeral)
+    );
+    let demo_eph_text = combined_output(&demo_ephemeral);
+    assert!(demo_eph_text.contains("[export demo-html] 完成:"));
+    assert!(demo_eph_text.contains("assets_written=1"));
+    assert!(demo_eph_text.contains("临时目录已清理完成"));
+
+    let tmp = must_ok(TempDir::new(), "创建 CLI export demo 测试目录");
+    let demo_out = tmp.path().join("demo_out");
+    let demo_out_s = demo_out.to_string_lossy().into_owned();
+    let demo_persisted = run_cli(&["export", "demo-html", "--out", &demo_out_s, "--theme", "dark"]);
+    assert!(
+        demo_persisted.status.success(),
+        "{}",
+        combined_output(&demo_persisted)
+    );
+    assert!(demo_out.join("index.html").is_file());
+    assert!(demo_out.join("data").join("manifest.js").is_file());
+    assert!(demo_out.join("assets").is_dir());
+}
+
+#[test]
+fn cli_export_html_workspace_filters_and_overlap_guard() {
+    use memotrace_core_db::synthetic::generate_synthetic_account;
+
+    let tmp = must_ok(TempDir::new(), "创建 CLI export 工作区测试目录");
+    let synth_root = tmp.path().join("synth_root");
+    let synth = must_ok(generate_synthetic_account(&synth_root), "生成工作区合成账号");
+    let ws_dir = synth_root.join("workspace");
+    let ws_s = ws_dir.to_string_lossy().into_owned();
+    let ws_out = tmp.path().join("ws_html_out");
+    let ws_out_s = ws_out.to_string_lossy().into_owned();
+
+    let export_all = run_cli(&[
+        "export",
+        "html",
+        "--workspace",
+        &ws_s,
+        "--account",
+        "all",
+        "--out",
+        &ws_out_s,
+        "--no-media",
+    ]);
+    assert!(
+        export_all.status.success(),
+        "{}",
+        combined_output(&export_all)
+    );
+    let export_all_text = combined_output(&export_all);
+    assert!(export_all_text.contains("accounts=1, sessions=2"));
+    assert!(export_all_text.contains("assets_written=0"));
+    assert!(!ws_out.join("assets").exists());
+    assert!(
+        !ws_dir
+            .join("accounts")
+            .join(&synth.account_id)
+            .join("media-cache")
+            .exists(),
+        "严格只读导出不应在工作区创建 media-cache 目录"
+    );
+
+    let filtered_out = tmp.path().join("filtered_out");
+    let filtered_out_s = filtered_out.to_string_lossy().into_owned();
+    let export_filtered = run_cli(&[
+        "export",
+        "html",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        &filtered_out_s,
+        "--session",
+        &synth.direct_session_id,
+        "--since",
+        "1764316800",
+        "--until",
+        "1764316900",
+        "--no-media",
+    ]);
+    assert!(
+        export_filtered.status.success(),
+        "{}",
+        combined_output(&export_filtered)
+    );
+    assert!(combined_output(&export_filtered).contains("sessions=1, chunks=1, messages=3"));
+
+    let db_overlap_s = synth.decrypted_db_dir.to_string_lossy().into_owned();
+    let bad_db_out = run_cli(&[
+        "export",
+        "html",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        &db_overlap_s,
+        "--no-media",
+    ]);
+    assert!(!bad_db_out.status.success());
+    assert!(combined_output(&bad_db_out).contains("冲突"));
+
+    let src_overlap_s = synth.source_account_dir.to_string_lossy().into_owned();
+    let bad_src_out = run_cli(&[
+        "export",
+        "html",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--source-dir",
+        &src_overlap_s,
+        "--out",
+        &src_overlap_s,
+        "--no-media",
+    ]);
+    assert!(!bad_src_out.status.success());
+    assert!(combined_output(&bad_src_out).contains("冲突"));
+}
+
+#[test]
+fn cli_export_demo_full_pipeline() {
+    let demo_eph = run_cli(&["export", "demo"]);
+    assert!(demo_eph.status.success(), "{}", combined_output(&demo_eph));
+    let demo_eph_text = combined_output(&demo_eph);
+    assert!(demo_eph_text.contains("[export demo:html] 完成:"));
+    assert!(demo_eph_text.contains("[export demo:markdown] 完成:"));
+    assert!(demo_eph_text.contains("[export demo:json-round1] 完成:"));
+    assert!(demo_eph_text.contains("[export demo:json-round2] 完成:"));
+    assert!(demo_eph_text.contains("[export demo:json-round3] 完成:"));
+    assert!(demo_eph_text.contains("临时目录已清理完成"));
+}
+
+#[test]
+fn cli_export_markdown_and_incremental_json_cursor() {
+    use memotrace_core_db::synthetic::generate_synthetic_account;
+
+    let tmp = must_ok(TempDir::new(), "创建 CLI Markdown/JSON 测试目录");
+    let synth_root = tmp.path().join("synth_root");
+    let synth = must_ok(generate_synthetic_account(&synth_root), "生成工作区合成账号");
+    let ws_dir = synth_root.join("workspace");
+    let ws_s = ws_dir.to_string_lossy().into_owned();
+
+    let md_out = tmp.path().join("md_out");
+    let md_out_s = md_out.to_string_lossy().into_owned();
+    let md_res = run_cli(&[
+        "export",
+        "markdown",
+        "--workspace",
+        &ws_s,
+        "--account",
+        "all",
+        "--out",
+        &md_out_s,
+        "--no-media",
+    ]);
+    assert!(md_res.status.success(), "{}", combined_output(&md_res));
+    assert!(combined_output(&md_res).contains("accounts=1, sessions=2"));
+    assert!(md_out.join("README.md").is_file());
+    assert!(!md_out.join("assets").exists());
+
+    let json_r1 = tmp.path().join("json_r1");
+    let r1_res = run_cli(&[
+        "export",
+        "json",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        json_r1.to_string_lossy().as_ref(),
+        "--until",
+        "1764317200",
+        "--no-media",
+    ]);
+    assert!(r1_res.status.success(), "{}", combined_output(&r1_res));
+    let r1_text = combined_output(&r1_res);
+    assert!(r1_text.contains("messages=10"));
+    assert!(r1_text.contains("next_since=1764317200"));
+    let cursor_r1 = json_r1.join("cursor.json");
+    assert!(cursor_r1.is_file());
+
+    let json_r2 = tmp.path().join("json_r2");
+    let cursor_r2 = tmp.path().join("custom_r2_cursor.json");
+    let r2_res = run_cli(&[
+        "export",
+        "json",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        json_r2.to_string_lossy().as_ref(),
+        "--cursor",
+        cursor_r1.to_string_lossy().as_ref(),
+        "--cursor-out",
+        cursor_r2.to_string_lossy().as_ref(),
+        "--no-media",
+    ]);
+    assert!(r2_res.status.success(), "{}", combined_output(&r2_res));
+    assert!(combined_output(&r2_res).contains("messages=9, skipped_by_cursor=10, next_since=1764317500"));
+    assert!(cursor_r2.is_file());
+
+    let missing_cursor = tmp.path().join("missing.json");
+    let bad_cursor_res = run_cli(&[
+        "export",
+        "json",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        tmp.path().join("json_bad").to_string_lossy().as_ref(),
+        "--cursor",
+        missing_cursor.to_string_lossy().as_ref(),
+        "--no-media",
+    ]);
+    assert!(!bad_cursor_res.status.success());
+
+    let overlap_cursor = synth.decrypted_db_dir.join("cursor.json");
+    let bad_overlap_res = run_cli(&[
+        "export",
+        "json",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        tmp.path().join("json_safe").to_string_lossy().as_ref(),
+        "--cursor-out",
+        overlap_cursor.to_string_lossy().as_ref(),
+        "--no-media",
+    ]);
+    assert!(!bad_overlap_res.status.success());
+    assert!(combined_output(&bad_overlap_res).contains("冲突"));
+    assert!(!overlap_cursor.exists());
 }

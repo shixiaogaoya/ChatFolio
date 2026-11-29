@@ -20,6 +20,7 @@ import {
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
+import { ExportWorkspace } from "@/components/export/ExportWorkspace";
 import { FtsSearchWorkspace } from "@/components/search/FtsSearchWorkspace";
 import { SyncManagerWorkspace } from "@/components/sync/SyncManagerWorkspace";
 import {
@@ -107,6 +108,12 @@ const PRIMARY_NAV: NavItem[] = [
     stage: "M2 已就绪",
   },
   {
+    id: "export",
+    label: "离线导出",
+    icon: Archive,
+    stage: "M3 已就绪",
+  },
+  {
     id: "capabilities",
     label: "M0 核心底座状态",
     icon: Cpu,
@@ -114,21 +121,7 @@ const PRIMARY_NAV: NavItem[] = [
   },
 ];
 
-const PLANNED_NAV: NavItem[] = [
-  {
-    id: "export",
-    label: "离线导出",
-    icon: Archive,
-    stage: "M3 规划中",
-    slice: "add-html-export / add-data-export",
-    placeholderSummary:
-      "纯 file:// 双击直开分片 HTML（内容哈希去重 assets/）、Markdown 归档与游标 JSON 导出。",
-    placeholderScope: [
-      "支持单账号/多账号/全账号与时间区间筛选",
-      "所有导出产物完全离线自包含，不依赖本地 HTTP 服务",
-    ],
-  },
-];
+const PLANNED_NAV: NavItem[] = [];
 
 const THEME_OPTIONS: {
   value: ThemePreference;
@@ -536,36 +529,38 @@ export default function App() {
             })}
           </div>
 
-          <div className="space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-              规划切片占位
+          {PLANNED_NAV.length > 0 && (
+            <div className="space-y-1">
+              <div className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                规划切片占位
+              </div>
+              {PLANNED_NAV.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeNav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveNav(item.id)}
+                    className={cn(
+                      "flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition-colors",
+                      isActive
+                        ? "bg-accent font-medium text-accent-foreground"
+                        : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                    )}
+                  >
+                    <span className="flex items-center gap-2.5 truncate">
+                      <Icon className="h-4 w-4 shrink-0 opacity-75" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    <span className="ml-2 shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      {item.stage.split(" ")[0]}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-            {PLANNED_NAV.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeNav === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveNav(item.id)}
-                  className={cn(
-                    "flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition-colors",
-                    isActive
-                      ? "bg-accent font-medium text-accent-foreground"
-                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-                  )}
-                >
-                  <span className="flex items-center gap-2.5 truncate">
-                    <Icon className="h-4 w-4 shrink-0 opacity-75" />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  <span className="ml-2 shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                    {item.stage.split(" ")[0]}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          )}
         </nav>
 
         <Separator />
@@ -1070,6 +1065,19 @@ export default function App() {
                 onSyncCompleted={() =>
                   setWorkspaceRefreshNonce((prev) => prev + 1)
                 }
+              />
+            )}
+
+            {activeNav === "export" && (
+              <ExportWorkspace
+                activeAccountId={
+                  savedConfig?.active_account_id ??
+                  draftConfig?.active_account_id ??
+                  null
+                }
+                defaultTheme={activeTheme}
+                refreshNonce={workspaceRefreshNonce}
+                onNavigateToWizard={() => setActiveNav("wizard")}
               />
             )}
 

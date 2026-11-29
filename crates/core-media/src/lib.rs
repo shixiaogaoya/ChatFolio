@@ -1,6 +1,7 @@
 //! 微信 4.x 离线媒体容器识别、`V1`/`V2` 解密、`WxAM` 拆包、`SILK v3` 转 `WAV` 与账号缓存隔离。
 
 mod cache;
+mod emoji;
 mod error;
 mod image;
 mod silk;
@@ -10,6 +11,10 @@ mod wxam;
 pub use cache::{
     AccountMediaCache, MediaCacheCleanOptions, MediaCacheCleanReport, MediaCacheCleanScope,
     MediaCacheStats,
+};
+pub use emoji::{
+    EmoticonKeySpec, decrypt_emoticon_bytes, derive_and_verify_emoticon_key_from_kvcomm,
+    resolve_and_verify_emoticon_key, verify_emoticon_key_with_sample,
 };
 pub use error::MediaError;
 pub use image::{
@@ -959,5 +964,268 @@ mod tests {
         for path in protected {
             assert!(path.exists(), "受保护文件不得被清理: {}", path.display());
         }
+    }
+
+    fn encrypt_synthetic_emoticon_cbc(plain: &[u8], aes_key: &[u8; 16]) -> Vec<u8> {
+        use cbc::cipher::KeyIvInit as _;
+
+        let encryptor = must_ok(
+            cbc::Encryptor::<Aes128>::new_from_slices(aes_key, aes_key),
+            "构造测试用 AES-128-CBC 加密器",
+        );
+        let mut buf = vec![0_u8; plain.len() + 16];
+        buf[..plain.len()].copy_from_slice(plain);
+        let cipher_len = must_ok(
+            encryptor.encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()),
+            "PKCS7 填充加密表情样本",
+        )
+        .len();
+        buf.truncate(cipher_len);
+        buf
+    }
+
+    #[test]
+    fn emoticon_kvcomm_derivation_verifies_raw_and_ascii_hex_keys_and_rejects_unverified_or_wrong() {
+        let dir = must_ok(TempDir::new(), "创建表情 kvcomm 测试目录");
+        let kv_dir = dir.path().join("kvcomm");
+        must_ok(fs::create_dir_all(&kv_dir), "创建 kvcomm 目录");
+
+        let code = 2_468_135_790_u64;
+        let bare_wxid = "wxid_synthetic_emoji";
+        let acct_wxid = "wxid_synthetic_emoji_a1b2";
+        must_ok(
+            fs::write(kv_dir.join(format!("key_{code}_emoji.statistic")), [0x01, 0x02]),
+            "写入合成 kvcomm 文件",
+        );
+
+        // 1. 原始 16 字节 MD5 摘要密钥（bare_wxid）
+        let raw_digest = Md5::digest(format!("{code}{bare_wxid}EMOTICON").as_bytes());
+        let mut raw_key = [0_u8; 16];
+        raw_key.copy_from_slice(&raw_digest);
+        let gif_plain = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF!".to_vec();
+        let gif_cipher = encrypt_synthetic_emoticon_cbc(&gif_plain, &raw_key);
+
+        let verified_raw = must_ok(
+            derive_and_verify_emoticon_key_from_kvcomm(&kv_dir, acct_wxid, &gif_cipher),
+            "kvcomm 原始 16B 摘要表情密钥验真",
+        );
+        assert!(verified_raw.is_sample_verified());
+        assert_eq!(
+            must_ok(decrypt_emoticon_bytes(&gif_cipher, &verified_raw), "CBC 解密 GIF"),
+            gif_plain
+        );
+
+        // 2. 32 位小写 hex 前 16 ASCII 字节密钥（acct_wxid）
+        let hex_full = format!(
+            "{:x}",
+            Md5::digest(format!("{code}{acct_wxid}EMOTICON").as_bytes())
+        );
+        let mut ascii_hex_key = [0_u8; 16];
+        ascii_hex_key.copy_from_slice(&hex_full.as_bytes()[..16]);
+        let webp_plain = synthetic_webp_bytes();
+        let webp_cipher = encrypt_synthetic_emoticon_cbc(&webp_plain, &ascii_hex_key);
+
+        let verified_hex = must_ok(
+            derive_and_verify_emoticon_key_from_kvcomm(&kv_dir, acct_wxid, &webp_cipher),
+            "kvcomm 前 16 ASCII hex 表情密钥验真",
+        );
+        assert!(verified_hex.is_sample_verified());
+        assert_eq!(
+            must_ok(decrypt_emoticon_bytes(&webp_cipher, &verified_hex), "CBC 解密 WebP"),
+            webp_plain
+        );
+
+        // 3. Debug 脱敏与 8 位指纹检查
+        let debug_str = format!("{verified_hex:?}");
+        assert!(debug_str.contains("REDACTED"));
+        assert!(debug_str.contains(&verified_hex.redacted_tag()));
+        assert!(!debug_str.contains(&hex_full[..16]));
+
+        // 4. 未验真密钥、错误密钥与非图像密文拒绝
+        let unverified = EmoticonKeySpec::from_raw(raw_key);
+        assert!(matches!(
+            decrypt_emoticon_bytes(&gif_cipher, &unverified),
+            Err(MediaError::SampleVerificationFailed(_))
+        ));
+
+        let mut wrong = EmoticonKeySpec::from_raw([0x5C_u8; 16]);
+        assert!(matches!(
+            verify_emoticon_key_with_sample(&mut wrong, &gif_cipher),
+            Err(MediaError::SampleVerificationFailed(_))
+        ));
+        assert!(!wrong.is_sample_verified());
+
+        let non_image_cipher = encrypt_synthetic_emoticon_cbc(b"NOT_AN_IMAGE_PAYLOAD_1234", &raw_key);
+        assert!(matches!(
+            decrypt_emoticon_bytes(&non_image_cipher, &verified_raw),
+            Err(MediaError::SampleVerificationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn decode_emoji_bytes_cached_handles_plaintext_wxam_and_v2() {
+        let ws = must_ok(TempDir::new(), "创建表情分层缓存测试工作区");
+        let cache = must_ok(
+            AccountMediaCache::open(ws.path(), "wxid_synthetic_emoji_plain_v2"),
+            "打开表情测试缓存",
+        );
+        let no_ffmpeg = WxamDecodeOptions::default();
+
+        // 1. 明文 GIF / WebP / PNG 直存与 SHA-256 缓存命中
+        let gif_plain = b"GIF89a\x01\x00\x01\x00\x80\x00\x00!".to_vec();
+        let webp_plain = synthetic_webp_bytes();
+        let png_plain = synthetic_png_bytes();
+        for (plain, expected_ext) in [
+            (gif_plain.as_slice(), "gif"),
+            (webp_plain.as_slice(), "webp"),
+            (png_plain.as_slice(), "png"),
+        ] {
+            let first = must_ok(
+                cache.decode_emoji_bytes_cached(plain, None, None, &no_ffmpeg),
+                "明文表情直存",
+            );
+            let second = must_ok(
+                cache.decode_emoji_bytes_cached(plain, None, None, &no_ffmpeg),
+                "明文表情命中缓存",
+            );
+            assert_eq!(first, second);
+            let DecodeOutcome::Decoded { output_path, .. } = first else {
+                panic!("明文表情应返回 Decoded");
+            };
+            assert_eq!(
+                Path::new(&output_path).extension().and_then(|e| e.to_str()),
+                Some(expected_ext)
+            );
+            assert_eq!(must_ok(fs::read(&output_path), "读回直存表情"), plain);
+        }
+
+        // 2. 裸 WxAM (wxgf) 无 ffmpeg 诚实降级
+        let thumb_path = ws.path().join("thumb_fallback.bin");
+        let wxam_opts = WxamDecodeOptions::fallback_only(Some(thumb_path));
+        let wxam_plain = synthetic_wxam_bytes();
+        let wxam_outcome = must_ok(
+            cache.decode_emoji_bytes_cached(&wxam_plain, None, None, &wxam_opts),
+            "裸 WxAM 表情降级",
+        );
+        assert!(matches!(
+            wxam_outcome,
+            DecodeOutcome::FallbackThumbnail {
+                thumbnail_path: Some(_),
+                ..
+            }
+        ));
+
+        // 3. 动态 V2 容器表情（PNG 直存 + 内嵌 wxgf 降级）
+        let v2_aes = [0x2A_u8; 16];
+        let v2_xor = 0x4E;
+        let v2_png = build_synthetic_v2_container(&png_plain, 16, 4, &v2_aes, v2_xor);
+        let mut v2_spec = V2ImageKeySpec::from_raw(v2_aes, v2_xor);
+        must_ok(verify_v2_key_with_sample(&mut v2_spec, &v2_png), "校验 V2 表情样本");
+        let v2_outcome = must_ok(
+            cache.decode_emoji_bytes_cached(&v2_png, Some(&v2_spec), None, &no_ffmpeg),
+            "V2 表情解码",
+        );
+        assert!(matches!(
+            v2_outcome,
+            DecodeOutcome::Decoded {
+                kind: MediaKind::V2AesImage,
+                ..
+            }
+        ));
+
+        let v2_wxam = build_synthetic_v2_container(&wxam_plain, 16, 8, &v2_aes, v2_xor);
+        let v2_wxam_outcome = must_ok(
+            cache.decode_emoji_bytes_cached(&v2_wxam, Some(&v2_spec), None, &wxam_opts),
+            "V2 内嵌 wxgf 表情降级",
+        );
+        assert!(matches!(
+            v2_wxam_outcome,
+            DecodeOutcome::FallbackThumbnail {
+                thumbnail_path: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_emoji_bytes_cached_handles_cbc_v1_and_errors() {
+        let ws = must_ok(TempDir::new(), "创建 CBC 表情缓存测试工作区");
+        let cache = must_ok(
+            AccountMediaCache::open(ws.path(), "wxid_synthetic_emoji_cbc_v1"),
+            "打开表情测试缓存",
+        );
+        let no_ffmpeg = WxamDecodeOptions::default();
+        let thumb_path = ws.path().join("thumb_cbc_fallback.bin");
+        let wxam_opts = WxamDecodeOptions::fallback_only(Some(thumb_path.clone()));
+
+        let gif_plain = b"GIF89a\x01\x00\x01\x00\x80\x00\x00!".to_vec();
+        let png_plain = synthetic_png_bytes();
+        let wxam_plain = synthetic_wxam_bytes();
+
+        // 4. 微信 4.x AES-128-CBC 表情（GIF 解码去重 + 加密 wxgf 降级缩略图）
+        let cbc_key_raw = [0x7B_u8; 16];
+        let cbc_gif = encrypt_synthetic_emoticon_cbc(&gif_plain, &cbc_key_raw);
+        let mut emoticon_spec = EmoticonKeySpec::from_raw(cbc_key_raw);
+        must_ok(
+            verify_emoticon_key_with_sample(&mut emoticon_spec, &cbc_gif),
+            "验真 CBC 表情样本",
+        );
+
+        let cbc_first = must_ok(
+            cache.decode_emoji_bytes_cached(&cbc_gif, None, Some(&emoticon_spec), &no_ffmpeg),
+            "CBC 表情首次解码",
+        );
+        let cbc_second = must_ok(
+            cache.decode_emoji_bytes_cached(&cbc_gif, None, Some(&emoticon_spec), &no_ffmpeg),
+            "CBC 表情命中缓存",
+        );
+        assert_eq!(cbc_first, cbc_second);
+        let DecodeOutcome::Decoded { output_path, .. } = cbc_first else {
+            panic!("CBC GIF 表情应返回 Decoded");
+        };
+        assert_eq!(
+            Path::new(&output_path).extension().and_then(|e| e.to_str()),
+            Some("gif")
+        );
+        assert_eq!(must_ok(fs::read(&output_path), "读回 CBC GIF"), gif_plain);
+
+        let cbc_wxgf = encrypt_synthetic_emoticon_cbc(&wxam_plain, &cbc_key_raw);
+        let cbc_wxgf_outcome = must_ok(
+            cache.decode_emoji_bytes_cached(&cbc_wxgf, None, Some(&emoticon_spec), &wxam_opts),
+            "CBC 加密 wxgf 表情降级",
+        );
+        assert!(matches!(
+            cbc_wxgf_outcome,
+            DecodeOutcome::FallbackThumbnail {
+                thumbnail_path: Some(ref p),
+                ..
+            } if p == &thumb_path.to_string_lossy()
+        ));
+
+        // 5. V1 XOR 兜底解密（即便同时提供 emoticon_spec 也应回退成功）
+        let v1_png: Vec<u8> = png_plain.iter().map(|&b| b ^ 0x55).collect();
+        let v1_outcome = must_ok(
+            cache.decode_emoji_bytes_cached(&v1_png, None, Some(&emoticon_spec), &no_ffmpeg),
+            "V1 XOR 兜底解码表情",
+        );
+        assert!(matches!(
+            v1_outcome,
+            DecodeOutcome::Decoded {
+                kind: MediaKind::LegacyXorImage,
+                ..
+            }
+        ));
+
+        // 6. 损坏载荷与未验真密钥均返回明确错误，不写出损坏缓存文件
+        let before_count = must_ok(fs::read_dir(cache.cache_dir()), "读取缓存目录").count();
+        let unverified_spec = EmoticonKeySpec::from_raw(cbc_key_raw);
+        let corrupt = [0x11_u8, 0x22, 0x33, 0x44, 0x55];
+        assert!(
+            cache
+                .decode_emoji_bytes_cached(&corrupt, None, Some(&unverified_spec), &no_ffmpeg)
+                .is_err()
+        );
+        let after_count = must_ok(fs::read_dir(cache.cache_dir()), "再次读取缓存目录").count();
+        assert_eq!(before_count, after_count);
     }
 }

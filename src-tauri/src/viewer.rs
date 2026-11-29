@@ -14,8 +14,9 @@ use memotrace_core_key::{
     VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
 };
 use memotrace_core_media::{
-    AccountMediaCache, DecodeOutcome, V2_HEADER_PREFIX, V2ImageKeySpec, WXAM_HEADER_PREFIX,
-    WxamDecodeOptions, WxamOutputFormat, find_kvcomm_statistic_files, resolve_and_verify_v2_key,
+    AccountMediaCache, DecodeOutcome, EmoticonKeySpec, V2_HEADER_PREFIX, V2ImageKeySpec,
+    WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat, detect_plaintext_image_format,
+    find_kvcomm_statistic_files, resolve_and_verify_emoticon_key, resolve_and_verify_v2_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,8 +33,10 @@ pub const MIN_MESSAGE_PAGE_LIMIT: usize = 1;
 pub const MAX_MESSAGE_PAGE_LIMIT: usize = 200;
 
 const IMAGE_CACHE_EXTENSIONS: &[&str] = &["jpg", "png", "gif", "webp", "bmp"];
+const MAX_EMOJI_CACHE_MONTH_SCAN: usize = 24;
 const EMOJI_LOCAL_SUBDIRS: &[&str] = &[
     "FileStorage/CustomEmotion",
+    "msg/emoticon",
     "msg/emoji",
     "FileStorage/Cache",
 ];
@@ -147,6 +150,7 @@ struct ViewerSession {
     ffmpeg_path: Option<PathBuf>,
     system_kvcomm_roots: Vec<PathBuf>,
     verified_v2_key: Option<V2ImageKeySpec>,
+    verified_emoticon_key: Option<EmoticonKeySpec>,
     has_vault_v2_key: bool,
     has_kvcomm_files: bool,
 }
@@ -162,6 +166,7 @@ struct SessionHandle {
     ffmpeg_path: Option<PathBuf>,
     system_kvcomm_roots: Vec<PathBuf>,
     verified_v2_key: Option<V2ImageKeySpec>,
+    verified_emoticon_key: Option<EmoticonKeySpec>,
     has_vault_v2_key: bool,
     has_kvcomm_files: bool,
 }
@@ -178,6 +183,7 @@ impl ViewerSession {
             ffmpeg_path: self.ffmpeg_path.clone(),
             system_kvcomm_roots: self.system_kvcomm_roots.clone(),
             verified_v2_key: self.verified_v2_key.clone(),
+            verified_emoticon_key: self.verified_emoticon_key.clone(),
             has_vault_v2_key: self.has_vault_v2_key,
             has_kvcomm_files: self.has_kvcomm_files,
         }
@@ -304,7 +310,7 @@ impl ViewerState {
 
     #[cfg(test)]
     #[must_use]
-    fn with_system_kvcomm_roots(roots: Vec<PathBuf>) -> Self {
+    pub(crate) fn with_system_kvcomm_roots(roots: Vec<PathBuf>) -> Self {
         Self {
             shared: Arc::new(ViewerStateShared {
                 mutex: Mutex::new(ViewerStateInner::default()),
@@ -315,7 +321,7 @@ impl ViewerState {
         }
     }
 
-    fn resolve_system_kvcomm_roots(&self, allow_system_env: bool) -> Vec<PathBuf> {
+    pub(crate) fn resolve_system_kvcomm_roots(&self, allow_system_env: bool) -> Vec<PathBuf> {
         if let Some(roots) = &self.custom_system_kvcomm_roots {
             return roots.clone();
         }
@@ -452,6 +458,43 @@ impl ViewerState {
             && session.workspace_dir == workspace_dir
         {
             session.verified_v2_key = Some(verified_key);
+        }
+    }
+
+    /// 短持锁读取当前会话内存中已验真的 `EmoticonKeySpec`（供同请求链路复用，避免重复扫描 `kvcomm`）。
+    fn cached_verified_emoticon_key(
+        &self,
+        account_id: &str,
+        workspace_dir: &Path,
+    ) -> Option<EmoticonKeySpec> {
+        let guard = self.lock_inner();
+        guard
+            .session
+            .as_ref()
+            .filter(|session| {
+                session.account_id == account_id && session.workspace_dir == workspace_dir
+            })
+            .and_then(|session| session.verified_emoticon_key.as_ref())
+            .filter(|spec| spec.is_sample_verified())
+            .cloned()
+    }
+
+    /// 短持锁回写通过真实样本验真的 `EmoticonKeySpec` 至当前会话内存缓存。
+    fn cache_verified_emoticon_key(
+        &self,
+        account_id: &str,
+        workspace_dir: &Path,
+        verified_key: EmoticonKeySpec,
+    ) {
+        if !verified_key.is_sample_verified() {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        if let Some(session) = guard.session.as_mut()
+            && session.account_id == account_id
+            && session.workspace_dir == workspace_dir
+        {
+            session.verified_emoticon_key = Some(verified_key);
         }
     }
 
@@ -1450,10 +1493,22 @@ fn resolve_viewer_image_in_handle(
     match req.variant {
         ViewerImageVariant::Thumb => {
             if let Some(thumb_path) = thumb_candidate {
-                return decode_image_file_into_dto(state, handle, &thumb_path, None);
+                return decode_image_file_into_dto(
+                    state,
+                    handle,
+                    req.kind,
+                    &thumb_path,
+                    None,
+                );
             }
             if let Some(orig_path) = original_candidate {
-                return decode_image_file_into_dto(state, handle, &orig_path, None);
+                return decode_image_file_into_dto(
+                    state,
+                    handle,
+                    req.kind,
+                    &orig_path,
+                    None,
+                );
             }
             Ok(not_found_image_dto(req.kind))
         }
@@ -1462,6 +1517,7 @@ fn resolve_viewer_image_in_handle(
                 return decode_image_file_into_dto(
                     state,
                     handle,
+                    req.kind,
                     &orig_path,
                     thumb_candidate.as_deref(),
                 );
@@ -1470,6 +1526,7 @@ fn resolve_viewer_image_in_handle(
                 return Ok(decode_fallback_thumbnail_file(
                     state,
                     handle,
+                    req.kind,
                     &thumb_path,
                     "本地原图文件缺失或已被微信清理，已诚实回退展示本地缩略图。".to_owned(),
                 ));
@@ -1557,20 +1614,101 @@ fn locate_image_candidates(
         }
     }
 
-    if original_path.is_none()
-        && kind == ViewerImageKind::Emoji
+    if kind == ViewerImageKind::Emoji
+        && (original_path.is_none() || thumb_path.is_none())
         && let Some(source_root) = handle.source_account_dir.as_deref()
-        && let Some(emoji_key) = md5.or(local_file_stem)
     {
-        original_path = probe_local_emoji_by_md5(source_root, emoji_key);
+        let mut keys: Vec<&str> = Vec::with_capacity(2);
+        if let Some(md5_hex) = md5 {
+            keys.push(md5_hex);
+        }
+        if let Some(stem) = local_file_stem
+            && !keys.contains(&stem)
+        {
+            keys.push(stem);
+        }
+        for emoji_key in keys {
+            if original_path.is_some() && thumb_path.is_some() {
+                break;
+            }
+            let (probed_orig, probed_thumb) =
+                probe_local_emoji_candidates(source_root, emoji_key, timestamp);
+            if original_path.is_none() {
+                original_path = probed_orig;
+            }
+            if thumb_path.is_none() {
+                thumb_path = probed_thumb;
+            }
+        }
     }
 
     Ok((original_path, thumb_path))
 }
 
+fn decode_media_bytes_with_keys(
+    state: &ViewerState,
+    handle: &SessionHandle,
+    kind: ViewerImageKind,
+    raw: &[u8],
+    wxam_options: &WxamDecodeOptions,
+) -> Result<(DecodeOutcome, bool), AppError> {
+    let raw_hash = AccountMediaCache::sha256_hex(raw);
+    let cache_hit =
+        is_image_already_cached(&handle.media_cache, kind, raw, &raw_hash, wxam_options);
+
+    let v2_key = if raw.starts_with(V2_HEADER_PREFIX) && !cache_hit {
+        Some(resolve_or_verify_session_v2_key(state, handle, raw)?)
+    } else {
+        handle.verified_v2_key.clone()
+    };
+
+    let mut emoticon_key_err: Option<AppError> = None;
+    let emoticon_key = if kind == ViewerImageKind::Emoji
+        && !cache_hit
+        && !raw.starts_with(V2_HEADER_PREFIX)
+        && detect_plaintext_image_format(raw).is_none()
+        && !raw.is_empty()
+        && raw.len().is_multiple_of(16)
+    {
+        match resolve_or_verify_session_emoticon_key(state, handle, raw) {
+            Ok(spec) => Some(spec),
+            Err(err) => {
+                emoticon_key_err = Some(err);
+                None
+            }
+        }
+    } else {
+        handle.verified_emoticon_key.clone()
+    };
+
+    let outcome = match kind {
+        ViewerImageKind::Emoji => {
+            match handle.media_cache.decode_emoji_bytes_cached(
+                raw,
+                v2_key.as_ref(),
+                emoticon_key.as_ref(),
+                wxam_options,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    return Err(emoticon_key_err.unwrap_or_else(|| err.into()));
+                }
+            }
+        }
+        ViewerImageKind::Image => handle.media_cache.decode_image_bytes_cached(
+            raw,
+            v2_key.as_ref(),
+            wxam_options,
+        )?,
+    };
+
+    Ok((outcome, cache_hit))
+}
+
 fn decode_image_file_into_dto(
     state: &ViewerState,
     handle: &SessionHandle,
+    kind: ViewerImageKind,
     target_path: &Path,
     fallback_thumb: Option<&Path>,
 ) -> Result<ResolvedMediaDto, AppError> {
@@ -1582,7 +1720,9 @@ fn decode_image_file_into_dto(
                 .map_or_else(|| "unknown".to_owned(), |n| n.to_string_lossy().into_owned())
         );
         return match fallback_thumb {
-            Some(thumb) => Ok(decode_fallback_thumbnail_file(state, handle, thumb, reason)),
+            Some(thumb) => Ok(decode_fallback_thumbnail_file(
+                state, handle, kind, thumb, reason,
+            )),
             None => Ok(ResolvedMediaDto {
                 status: ResolvedMediaStatus::FallbackThumbnail,
                 cache_key: None,
@@ -1606,19 +1746,8 @@ fn decode_image_file_into_dto(
         output_format: WxamOutputFormat::Jpeg,
     };
 
-    let raw_hash = AccountMediaCache::sha256_hex(&raw);
-    let cache_hit = is_image_already_cached(&handle.media_cache, &raw, &raw_hash, &wxam_options);
-
-    let v2_key = if raw.starts_with(V2_HEADER_PREFIX) && !cache_hit {
-        Some(resolve_or_verify_session_v2_key(state, handle, &raw)?)
-    } else {
-        handle.verified_v2_key.clone()
-    };
-
-    let outcome =
-        handle
-            .media_cache
-            .decode_image_bytes_cached(&raw, v2_key.as_ref(), &wxam_options)?;
+    let (outcome, cache_hit) =
+        decode_media_bytes_with_keys(state, handle, kind, &raw, &wxam_options)?;
 
     match outcome {
         DecodeOutcome::Decoded { output_path, .. } => {
@@ -1639,6 +1768,7 @@ fn decode_image_file_into_dto(
                 Ok(decode_fallback_thumbnail_file(
                     state,
                     handle,
+                    kind,
                     Path::new(&thumb_str),
                     reason,
                 ))
@@ -1659,6 +1789,7 @@ fn decode_image_file_into_dto(
 fn decode_fallback_thumbnail_file(
     state: &ViewerState,
     handle: &SessionHandle,
+    kind: ViewerImageKind,
     thumb_path: &Path,
     reason: String,
 ) -> ResolvedMediaDto {
@@ -1684,23 +1815,8 @@ fn decode_fallback_thumbnail_file(
         output_format: WxamOutputFormat::Jpeg,
     };
 
-    let raw_hash = AccountMediaCache::sha256_hex(&raw);
-    let cache_hit = is_image_already_cached(&handle.media_cache, &raw, &raw_hash, &no_recurse_opts);
-
-    let v2_key = if raw.starts_with(V2_HEADER_PREFIX) && !cache_hit {
-        match resolve_or_verify_session_v2_key(state, handle, &raw) {
-            Ok(spec) => Some(spec),
-            Err(_) => return fallback_none(reason),
-        }
-    } else {
-        handle.verified_v2_key.clone()
-    };
-
-    match handle
-        .media_cache
-        .decode_image_bytes_cached(&raw, v2_key.as_ref(), &no_recurse_opts)
-    {
-        Ok(DecodeOutcome::Decoded { output_path, .. }) => {
+    match decode_media_bytes_with_keys(state, handle, kind, &raw, &no_recurse_opts) {
+        Ok((DecodeOutcome::Decoded { output_path, .. }, cache_hit)) => {
             if let Ok((cache_key, mime_type)) = extract_cache_key_and_mime(&output_path) {
                 ResolvedMediaDto {
                     status: ResolvedMediaStatus::FallbackThumbnail,
@@ -1713,12 +1829,13 @@ fn decode_fallback_thumbnail_file(
                 fallback_none(reason)
             }
         }
-        Ok(DecodeOutcome::FallbackThumbnail { .. }) | Err(_) => fallback_none(reason),
+        Ok((DecodeOutcome::FallbackThumbnail { .. }, _)) | Err(_) => fallback_none(reason),
     }
 }
 
 fn is_image_already_cached(
     cache: &AccountMediaCache,
+    kind: ViewerImageKind,
     raw: &[u8],
     raw_hash: &str,
     wxam_options: &WxamDecodeOptions,
@@ -1728,9 +1845,44 @@ fn is_image_already_cached(
             .lookup_cached(raw_hash, wxam_options.output_format.extension())
             .is_some();
     }
+    if kind == ViewerImageKind::Emoji
+        && let Some(fmt) = detect_plaintext_image_format(raw)
+    {
+        return cache.lookup_cached(raw_hash, fmt.extension()).is_some();
+    }
     IMAGE_CACHE_EXTENSIONS
         .iter()
         .any(|ext| cache.lookup_cached(raw_hash, ext).is_some())
+}
+
+fn resolve_or_verify_session_emoticon_key(
+    state: &ViewerState,
+    handle: &SessionHandle,
+    sample_cipher: &[u8],
+) -> Result<EmoticonKeySpec, AppError> {
+    if let Some(existing) = handle.verified_emoticon_key.as_ref()
+        && existing.is_sample_verified()
+    {
+        return Ok(existing.clone());
+    }
+    if let Some(cached) =
+        state.cached_verified_emoticon_key(&handle.account_id, &handle.workspace_dir)
+    {
+        return Ok(cached);
+    }
+
+    let kvcomm_dir = find_candidate_kvcomm_dir_with_roots(
+        handle.source_account_dir.as_deref(),
+        &handle.system_kvcomm_roots,
+    );
+    let verified = resolve_and_verify_emoticon_key(
+        kvcomm_dir.as_deref(),
+        Some(&handle.wxid),
+        sample_cipher,
+    )?;
+
+    state.cache_verified_emoticon_key(&handle.account_id, &handle.workspace_dir, verified.clone());
+    Ok(verified)
 }
 
 fn resolve_or_verify_session_v2_key(
@@ -2196,6 +2348,7 @@ fn open_viewer_session(
         ffmpeg_path,
         system_kvcomm_roots,
         verified_v2_key: None,
+        verified_emoticon_key: None,
         has_vault_v2_key,
         has_kvcomm_files,
     })
@@ -2214,7 +2367,7 @@ fn looks_like_account_dir(path: &Path) -> bool {
             || path.join("FileStorage").is_dir())
 }
 
-fn resolve_source_account_dir_from_vault(
+pub(crate) fn resolve_source_account_dir_from_vault(
     meta: &VaultMetadata,
     account_id: &str,
 ) -> Option<PathBuf> {
@@ -2284,7 +2437,7 @@ fn collect_system_xwechat_roots_from_envs(
     roots
 }
 
-fn find_candidate_kvcomm_dir_with_roots(
+pub(crate) fn find_candidate_kvcomm_dir_with_roots(
     source_account_dir: Option<&Path>,
     system_xwechat_roots: &[PathBuf],
 ) -> Option<PathBuf> {
@@ -2313,7 +2466,7 @@ fn find_candidate_kvcomm_dir_with_roots(
     })
 }
 
-fn dir_contains_sqlite_db(dir: &Path) -> bool {
+pub(crate) fn dir_contains_sqlite_db(dir: &Path) -> bool {
     dir_contains_sqlite_db_recursive(dir, 0)
 }
 
@@ -2351,7 +2504,7 @@ fn is_sqlite_main_db(path: &Path) -> bool {
     !lower.ends_with("-wal") && !lower.ends_with("-shm") && !lower.ends_with("-journal")
 }
 
-fn extract_wxid_from_account_id(account_id: &str) -> String {
+pub(crate) fn extract_wxid_from_account_id(account_id: &str) -> String {
     if account_id.starts_with("wxid_")
         && let Some((head, tail)) = account_id.rsplit_once('_')
         && tail.len() == 4
@@ -2451,33 +2604,252 @@ fn mime_for_cache_key(cache_key: &str) -> Option<&'static str> {
     }
 }
 
-fn probe_local_emoji_by_md5(source_root: &Path, md5: &str) -> Option<PathBuf> {
-    let canonical_root = fs::canonicalize(source_root).ok()?;
-    let file_names = [
-        md5.to_owned(),
-        format!("{md5}.gif"),
-        format!("{md5}.png"),
-        format!("{md5}.jpg"),
-        format!("{md5}.webp"),
-        format!("{md5}.dat"),
-        format!("{md5}_t.dat"),
-    ];
-    for rel_dir in EMOJI_LOCAL_SUBDIRS {
-        let mut dir = canonical_root.clone();
-        for seg in rel_dir.split('/') {
-            dir.push(seg);
-        }
-        if !dir.is_dir() {
-            continue;
-        }
-        for name in &file_names {
-            let candidate = dir.join(name);
-            if let Some(verified) = verify_existing_file_within_root(&canonical_root, &candidate) {
-                return Some(verified);
+fn normalize_safe_emoji_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn is_valid_year_month_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 7 || bytes[4] != b'-' {
+        return false;
+    }
+    if !bytes[..4].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    matches!((bytes[5], bytes[6]), (b'0', b'1'..=b'9') | (b'1', b'0'..=b'2'))
+}
+
+fn civil_year_month_from_days(days_since_epoch: i64) -> (i64, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let month = u32::try_from(m).unwrap_or(1);
+    (year, month)
+}
+
+fn year_month_from_timestamp(timestamp: i64) -> Option<String> {
+    if timestamp < 0 {
+        return None;
+    }
+    let secs = if timestamp > 100_000_000_000 {
+        timestamp / 1000
+    } else {
+        timestamp
+    };
+    let local_secs = secs.saturating_add(8 * 3600);
+    let days = local_secs.div_euclid(86_400);
+    let (year, month) = civil_year_month_from_days(days);
+    (0..=9999)
+        .contains(&year)
+        .then(|| format!("{year:04}-{month:02}"))
+}
+
+fn collect_emoji_cache_month_dirs(canonical_root: &Path, timestamp: Option<i64>) -> Vec<PathBuf> {
+    let cache_dir = canonical_root.join("cache");
+    let Ok(cache_meta) = fs::symlink_metadata(&cache_dir) else {
+        return Vec::new();
+    };
+    if cache_meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let Ok(canonical_cache) = fs::canonicalize(&cache_dir) else {
+        return Vec::new();
+    };
+    if !canonical_cache.starts_with(canonical_root) || !canonical_cache.is_dir() {
+        return Vec::new();
+    }
+
+    let mut ordered_months: Vec<String> = Vec::new();
+    if let Some(ym) = timestamp.and_then(year_month_from_timestamp) {
+        ordered_months.push(ym);
+    }
+
+    let mut scanned_months: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&canonical_cache) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if is_valid_year_month_dir_name(&name) {
+                scanned_months.push(name);
             }
         }
     }
+    scanned_months.sort_unstable_by(|a, b| b.cmp(a));
+    for ym in scanned_months.into_iter().take(MAX_EMOJI_CACHE_MONTH_SCAN) {
+        if !ordered_months.contains(&ym) {
+            ordered_months.push(ym);
+        }
+    }
+
+    ordered_months
+        .into_iter()
+        .map(|ym| canonical_cache.join(ym).join("Emoticon"))
+        .collect()
+}
+
+fn join_rel_subpath(root: &Path, rel_dir: &str) -> PathBuf {
+    let mut dir = root.to_path_buf();
+    for seg in rel_dir.split('/') {
+        dir.push(seg);
+    }
+    dir
+}
+
+fn probe_first_verified_in_dir(
+    canonical_root: &Path,
+    base_dir: &Path,
+    bucket: Option<&str>,
+    file_names: &[String],
+) -> Option<PathBuf> {
+    if !base_dir.is_dir() {
+        return None;
+    }
+    if let Some(b) = bucket {
+        let bucket_dir = base_dir.join(b);
+        if bucket_dir.is_dir() {
+            for name in file_names {
+                let candidate = bucket_dir.join(name);
+                if let Some(verified) =
+                    verify_existing_file_within_root(canonical_root, &candidate)
+                {
+                    return Some(verified);
+                }
+            }
+        }
+    }
+    for name in file_names {
+        let candidate = base_dir.join(name);
+        if let Some(verified) = verify_existing_file_within_root(canonical_root, &candidate) {
+            return Some(verified);
+        }
+    }
     None
+}
+
+fn probe_first_verified_across_dirs(
+    canonical_root: &Path,
+    dirs: &[PathBuf],
+    bucket: Option<&str>,
+    file_names: &[String],
+) -> Option<PathBuf> {
+    dirs.iter()
+        .find_map(|dir| probe_first_verified_in_dir(canonical_root, dir, bucket, file_names))
+}
+
+/// 探测微信 4.x 分桶与兼容 3.x 本地自定义表情原图与缩略图路径：`(original_path, thumb_path)`。
+fn probe_local_emoji_candidates(
+    source_root: &Path,
+    md5: &str,
+    timestamp: Option<i64>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(clean_md5) = normalize_safe_emoji_hex(md5) else {
+        return (None, None);
+    };
+    let Ok(canonical_root) = fs::canonicalize(source_root) else {
+        return (None, None);
+    };
+    let bucket = (clean_md5.len() >= 2).then(|| &clean_md5[..2]);
+    let cache_month_dirs = collect_emoji_cache_month_dirs(&canonical_root, timestamp);
+    let cache_flat_dir = canonical_root.join("cache").join("Emoticon");
+    let legacy_dirs: Vec<PathBuf> = EMOJI_LOCAL_SUBDIRS
+        .iter()
+        .map(|rel| join_rel_subpath(&canonical_root, rel))
+        .collect();
+
+    let orig_names = [
+        clean_md5.clone(),
+        format!("{clean_md5}.gif"),
+        format!("{clean_md5}.png"),
+        format!("{clean_md5}.jpg"),
+        format!("{clean_md5}.webp"),
+        format!("{clean_md5}.dat"),
+    ];
+    let mut orig_dirs = vec![
+        canonical_root
+            .join("business")
+            .join("emoticon")
+            .join("Persist"),
+        canonical_root.join("emoticon").join("Persist"),
+    ];
+    orig_dirs.extend(cache_month_dirs.iter().cloned());
+    orig_dirs.push(cache_flat_dir.clone());
+    orig_dirs.extend(legacy_dirs.iter().cloned());
+
+    let original_path =
+        probe_first_verified_across_dirs(&canonical_root, &orig_dirs, bucket, &orig_names);
+
+    let thumb_dir_names = [
+        clean_md5.clone(),
+        format!("{clean_md5}.thumb"),
+        format!("{clean_md5}_thumb"),
+        format!("{clean_md5}_t"),
+        format!("{clean_md5}_t.dat"),
+        format!("{clean_md5}_thumb.dat"),
+        format!("{clean_md5}.png"),
+        format!("{clean_md5}.jpg"),
+        format!("{clean_md5}.gif"),
+        format!("{clean_md5}.webp"),
+        format!("{clean_md5}.dat"),
+    ];
+    let thumb_dedicated_dirs = [
+        canonical_root
+            .join("business")
+            .join("emoticon")
+            .join("Thumb"),
+        canonical_root.join("emoticon").join("Thumb"),
+    ];
+
+    let cache_and_legacy_thumb_names = [
+        format!("{clean_md5}_t"),
+        format!("{clean_md5}.thumb"),
+        format!("{clean_md5}_thumb"),
+        format!("{clean_md5}_t.dat"),
+        format!("{clean_md5}_thumb.dat"),
+        format!("{clean_md5}_t.jpg"),
+        format!("{clean_md5}_t.png"),
+        format!("{clean_md5}_t.gif"),
+        format!("{clean_md5}_t.webp"),
+    ];
+    let mut cache_and_legacy_thumb_dirs = cache_month_dirs;
+    cache_and_legacy_thumb_dirs.push(cache_flat_dir);
+    cache_and_legacy_thumb_dirs.extend(legacy_dirs);
+
+    let thumb_path = probe_first_verified_across_dirs(
+        &canonical_root,
+        &thumb_dedicated_dirs,
+        bucket,
+        &thumb_dir_names,
+    )
+    .or_else(|| {
+        probe_first_verified_across_dirs(
+            &canonical_root,
+            &cache_and_legacy_thumb_dirs,
+            bucket,
+            &cache_and_legacy_thumb_names,
+        )
+    });
+
+    (original_path, thumb_path)
 }
 
 fn probe_local_voice_file(
@@ -2528,7 +2900,7 @@ fn probe_local_voice_file(
     None
 }
 
-fn verify_existing_file_within_root(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+pub(crate) fn verify_existing_file_within_root(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
     let meta = fs::symlink_metadata(candidate).ok()?;
     if meta.file_type().is_symlink() {
         return None;
@@ -4048,5 +4420,581 @@ mod tests {
             "带模拟系统 xwechat 目录加载上下文",
         );
         assert!(ctx_with_kvcomm.has_v2_media_key);
+    }
+
+    fn aes128_cbc_encrypt_pkcs7(key: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        let pad_len = 16 - (plain.len() % 16);
+        let pad_byte = u8::try_from(pad_len).unwrap_or(16);
+        let mut padded = Vec::with_capacity(plain.len() + pad_len);
+        padded.extend_from_slice(plain);
+        padded.resize(plain.len() + pad_len, pad_byte);
+
+        let mut prev = *key;
+        let mut out = Vec::with_capacity(padded.len());
+        let (chunks, _) = padded.as_chunks::<16>();
+        for chunk in chunks {
+            let mut block = [0_u8; 16];
+            for (dst, (&p, &iv)) in block.iter_mut().zip(chunk.iter().zip(prev.iter())) {
+                *dst = p ^ iv;
+            }
+            let cipher = aes128_encrypt_block(key, &block);
+            out.extend_from_slice(&cipher);
+            prev = cipher;
+        }
+        out
+    }
+
+    #[allow(clippy::many_single_char_names, clippy::unreadable_literal)]
+    fn test_md5_digest(input: &[u8]) -> [u8; 16] {
+        const SHIFTS: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+            5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+            0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+            0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+            0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+            0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+            0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+            0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+            0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+            0xeb86d391,
+        ];
+
+        let bit_len = u64::try_from(input.len()).unwrap_or(0).saturating_mul(8);
+        let mut msg = input.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_le_bytes());
+
+        let (mut a0, mut b0, mut c0, mut d0) =
+            (0x6745_2301_u32, 0xefcd_ab89_u32, 0x98ba_dcfe_u32, 0x1032_5476_u32);
+
+        let (chunks, _) = msg.as_chunks::<64>();
+        for chunk in chunks {
+            let mut m = [0_u32; 16];
+            let (words, _) = chunk.as_chunks::<4>();
+            for (idx, word) in words.iter().enumerate() {
+                m[idx] = u32::from_le_bytes(*word);
+            }
+            let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+            for i in 0..64 {
+                let (f, g) = match i {
+                    0..=15 => ((b & c) | ((!b) & d), i),
+                    16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                    32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | (!d)), (7 * i) % 16),
+                };
+                let temp = d;
+                d = c;
+                c = b;
+                let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+                b = b.wrapping_add(sum.rotate_left(SHIFTS[i]));
+                a = temp;
+            }
+            a0 = a0.wrapping_add(a);
+            b0 = b0.wrapping_add(b);
+            c0 = c0.wrapping_add(c);
+            d0 = d0.wrapping_add(d);
+        }
+
+        let mut out = [0_u8; 16];
+        out[0..4].copy_from_slice(&a0.to_le_bytes());
+        out[4..8].copy_from_slice(&b0.to_le_bytes());
+        out[8..12].copy_from_slice(&c0.to_le_bytes());
+        out[12..16].copy_from_slice(&d0.to_le_bytes());
+        out
+    }
+
+    fn derive_synthetic_emoticon_keys(code: u64, wxid: &str) -> ([u8; 16], [u8; 16]) {
+        use core::fmt::Write as _;
+
+        let digest = test_md5_digest(format!("{code}{wxid}EMOTICON").as_bytes());
+        let mut hex = String::with_capacity(32);
+        for b in digest {
+            let _ = write!(hex, "{b:02x}");
+        }
+        let mut ascii_hex_key = [0_u8; 16];
+        ascii_hex_key.copy_from_slice(&hex.as_bytes()[..16]);
+        (digest, ascii_hex_key)
+    }
+
+    fn synthetic_gif_bytes() -> Vec<u8> {
+        vec![
+            b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0xFF,
+            0xFF, 0xFF, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+            0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+        ]
+    }
+
+    fn resolve_emoji_for_test(
+        paths: &ConfigPaths,
+        state: &ViewerState,
+        session_id: &str,
+        md5: &str,
+        timestamp: Option<i64>,
+        variant: ViewerImageVariant,
+        ctx: &str,
+    ) -> ResolvedMediaDto {
+        must_ok(
+            resolve_viewer_image_with_paths(
+                paths,
+                state,
+                &ResolveViewerImageInput {
+                    md5: Some(md5.to_owned()),
+                    local_file_stem: None,
+                    timestamp,
+                    session_id: session_id.to_owned(),
+                    kind: ViewerImageKind::Emoji,
+                    variant,
+                },
+            ),
+            ctx,
+        )
+    }
+
+    #[test]
+    fn emoji_4x_business_persist_cbc_kvcomm_decrypt_and_session_cache() {
+        assert_eq!(
+            test_md5_digest(b"abc"),
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72,
+            ]
+        );
+
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        save_vault_for_synthetic_account(&temp.path().join("workspace"), &synth, None);
+        let state = ViewerState::default();
+
+        // 1. 打开会话时不强求预验证表情密钥
+        let ctx = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "加载浏览上下文",
+        );
+        assert_ne!(ctx.wxid, "");
+        {
+            let guard = state.lock_inner();
+            let session = must_ok(
+                guard.session.as_ref().ok_or("missing session"),
+                "获取活跃会话",
+            );
+            assert!(session.verified_emoticon_key.is_none());
+        }
+
+        // 2. 构造 kvcomm 统计文件与微信 4.x business/emoticon/Persist/<2hex>/<md5>（原始 16B 密钥 CBC 加密 GIF）
+        let code: u64 = 987_654_321;
+        let kvcomm_dir = synth.source_account_dir.join("kvcomm");
+        must_ok(fs::create_dir_all(&kvcomm_dir), "创建 kvcomm 目录");
+        must_ok(
+            fs::write(kvcomm_dir.join(format!("key_{code}_0.statistic")), b"synthetic"),
+            "写入合成 kvcomm 统计文件",
+        );
+
+        let (raw_key, _) = derive_synthetic_emoticon_keys(code, &synth.wxid);
+        let gif_plain = synthetic_gif_bytes();
+        let gif_cipher = aes128_cbc_encrypt_pkcs7(&raw_key, &gif_plain);
+        let md5_gif = "ab12cd34ef5600112233445566778899";
+        let persist_dir = synth
+            .source_account_dir
+            .join("business")
+            .join("emoticon")
+            .join("Persist")
+            .join("ab");
+        must_ok(fs::create_dir_all(&persist_dir), "创建 Persist 分桶目录");
+        must_ok(
+            fs::write(persist_dir.join(md5_gif), &gif_cipher),
+            "写入 CBC 加密 GIF",
+        );
+
+        let first = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            md5_gif,
+            None,
+            ViewerImageVariant::Original,
+            "首次懒加载解密 4.x CBC 表情",
+        );
+        assert_eq!(first.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(first.mime_type.as_deref(), Some("image/gif"));
+        assert!(!first.cache_hit);
+        let cache_key = must_ok(first.cache_key.ok_or("missing cache_key"), "读取缓存键");
+        let cached_bytes = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, &cache_key),
+            "读取已解码 GIF 缓存",
+        );
+        assert_eq!(cached_bytes, gif_plain);
+
+        {
+            let guard = state.lock_inner();
+            let session = must_ok(
+                guard.session.as_ref().ok_or("missing session"),
+                "检查已缓存表情密钥",
+            );
+            assert!(
+                session
+                    .verified_emoticon_key
+                    .as_ref()
+                    .is_some_and(EmoticonKeySpec::is_sample_verified)
+            );
+        }
+
+        let second = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            md5_gif,
+            None,
+            ViewerImageVariant::Original,
+            "二次请求应命中 media-cache",
+        );
+        assert_eq!(second.status, ResolvedMediaStatus::Decoded);
+        assert!(second.cache_hit);
+        assert_eq!(second.cache_key.as_deref(), Some(cache_key.as_str()));
+    }
+
+    #[test]
+    fn emoji_4x_business_persist_cbc_ascii_hex_candidate_decrypt() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        save_vault_for_synthetic_account(&temp.path().join("workspace"), &synth, None);
+        let state = ViewerState::default();
+        let code: u64 = 246_813_579;
+        let kvcomm_dir = synth.source_account_dir.join("kvcomm");
+        must_ok(fs::create_dir_all(&kvcomm_dir), "创建 kvcomm 目录");
+        must_ok(
+            fs::write(kvcomm_dir.join(format!("key_{code}_0.statistic")), b"synthetic"),
+            "写入合成 kvcomm 统计文件",
+        );
+
+        let (_, ascii_hex_key) = derive_synthetic_emoticon_keys(code, &synth.wxid);
+        let png_plain = synthetic_png_bytes();
+        let png_cipher = aes128_cbc_encrypt_pkcs7(&ascii_hex_key, &png_plain);
+        let md5_png = "cd9900112233445566778899aabbccdd";
+        let persist_png_dir = synth
+            .source_account_dir
+            .join("business")
+            .join("emoticon")
+            .join("Persist")
+            .join("cd");
+        must_ok(fs::create_dir_all(&persist_png_dir), "创建 PNG 分桶目录");
+        must_ok(
+            fs::write(persist_png_dir.join(md5_png), &png_cipher),
+            "写入 ASCII-Hex CBC 加密 PNG",
+        );
+
+        let png_res = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            md5_png,
+            None,
+            ViewerImageVariant::Original,
+            "使用前 16 位 hex 候选密钥解密 PNG 表情",
+        );
+        assert_eq!(png_res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(png_res.mime_type.as_deref(), Some("image/png"));
+        let png_key = must_ok(png_res.cache_key.ok_or("missing png key"), "获取 PNG 缓存键");
+        let cached_png = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, &png_key),
+            "读取已解码 PNG 缓存",
+        );
+        assert_eq!(cached_png, png_plain);
+    }
+
+    #[test]
+    fn emoji_cache_year_month_plaintext_and_24_month_cap() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        save_vault_for_synthetic_account(&temp.path().join("workspace"), &synth, None);
+        let state = ViewerState::default();
+
+        // 1. cache/2025-11/Emoticon/<bucket>/<md5> 明文 GIF
+        let md5_nov = "11223344556677889900aabbccddeeff";
+        let gif_plain = synthetic_gif_bytes();
+        let nov_dir = synth
+            .source_account_dir
+            .join("cache")
+            .join("2025-11")
+            .join("Emoticon")
+            .join("11");
+        must_ok(fs::create_dir_all(&nov_dir), "创建 cache/2025-11/Emoticon/11");
+        must_ok(fs::write(nov_dir.join(md5_nov), &gif_plain), "写入明文缓存表情");
+
+        let res_nov = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(md5_nov.to_owned()),
+                    local_file_stem: None,
+                    timestamp: Some(1_764_319_000),
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Emoji,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "探测 cache/YYYY-MM/Emoticon 明文表情",
+        );
+        assert_eq!(res_nov.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(res_nov.mime_type.as_deref(), Some("image/gif"));
+
+        // 2. 验证超过 24 个月时：无 timestamp 倒序仅扫描最近 24 个月；传入对应 timestamp 则优先命中该月
+        for month in 1..=12 {
+            for year in [2023_u32, 2024_u32] {
+                let d = synth
+                    .source_account_dir
+                    .join("cache")
+                    .join(format!("{year:04}-{month:02}"))
+                    .join("Emoticon");
+                must_ok(fs::create_dir_all(&d), "创建历史月份目录");
+            }
+        }
+        let d2025_03 = synth
+            .source_account_dir
+            .join("cache")
+            .join("2025-03")
+            .join("Emoticon");
+        must_ok(fs::create_dir_all(&d2025_03), "创建 2025-03 目录");
+
+        let md5_old = "ff00112233445566778899aabbccddee";
+        let old_bucket = synth
+            .source_account_dir
+            .join("cache")
+            .join("2023-01")
+            .join("Emoticon")
+            .join("ff");
+        must_ok(fs::create_dir_all(&old_bucket), "创建 2023-01 分桶");
+        let old_file = old_bucket.join(md5_old);
+        must_ok(fs::write(&old_file, &gif_plain), "写入 2023-01 表情");
+
+        let (no_ts_orig, _) = probe_local_emoji_candidates(&synth.source_account_dir, md5_old, None);
+        assert!(
+            no_ts_orig.is_none(),
+            "超过 24 个月上限的最旧目录在无 timestamp 时不应无限扫描"
+        );
+
+        // 2023-01-15 00:00:00 UTC = 1_673_740_800
+        let (with_ts_orig, _) = probe_local_emoji_candidates(
+            &synth.source_account_dir,
+            md5_old,
+            Some(1_673_740_800),
+        );
+        assert!(
+            with_ts_orig.is_some(),
+            "传入 2023-01 timestamp 时应优先探测当月目录"
+        );
+
+        // 3. 验证扁平 emoticon/Persist 与 3.x 兼容目录探测
+        let md5_flat = "22334455667788990011223344556677";
+        let flat_persist = synth.source_account_dir.join("emoticon").join("Persist");
+        must_ok(fs::create_dir_all(&flat_persist), "创建扁平 emoticon/Persist");
+        must_ok(fs::write(flat_persist.join(md5_flat), &gif_plain), "写入扁平表情");
+        let (flat_hit, _) =
+            probe_local_emoji_candidates(&synth.source_account_dir, md5_flat, None);
+        assert!(flat_hit.is_some());
+
+        let md5_legacy = "33445566778899001122334455667788";
+        let legacy_dir = synth.source_account_dir.join("msg").join("emoticon").join("33");
+        must_ok(fs::create_dir_all(&legacy_dir), "创建 msg/emoticon 分桶");
+        must_ok(
+            fs::write(legacy_dir.join(format!("{md5_legacy}.png")), synthetic_png_bytes()),
+            "写入 msg/emoticon PNG",
+        );
+        let (legacy_hit, _) =
+            probe_local_emoji_candidates(&synth.source_account_dir, md5_legacy, None);
+        assert!(legacy_hit.is_some());
+    }
+
+    #[test]
+    fn emoji_wxgf_persist_without_ffmpeg_falls_back_to_encrypted_thumb() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        save_vault_for_synthetic_account(&temp.path().join("workspace"), &synth, None);
+        let state = ViewerState::default();
+
+        let code: u64 = 135_792_468;
+        let kvcomm_dir = synth.source_account_dir.join("kvcomm");
+        must_ok(fs::create_dir_all(&kvcomm_dir), "创建 kvcomm 目录");
+        must_ok(
+            fs::write(kvcomm_dir.join(format!("key_{code}_0.statistic")), b"synthetic"),
+            "写入合成 kvcomm 统计文件",
+        );
+
+        let (raw_key, _) = derive_synthetic_emoticon_keys(code, &synth.wxid);
+        let plain_thumb_png = synthetic_png_bytes();
+        let enc_thumb_png = aes128_cbc_encrypt_pkcs7(&raw_key, &plain_thumb_png);
+        let enc_wxgf = aes128_cbc_encrypt_pkcs7(&raw_key, &synthetic_wxam_bytes());
+
+        // 1. 加密 Persist(wxgf) + 加密 Thumb(PNG)，未配置 ffmpeg -> 诚实降级并解码出加密 Thumb
+        let md5_enc = "44556677889900112233445566778899";
+        let persist_dir = synth
+            .source_account_dir
+            .join("business")
+            .join("emoticon")
+            .join("Persist")
+            .join("44");
+        let thumb_dir = synth
+            .source_account_dir
+            .join("business")
+            .join("emoticon")
+            .join("Thumb")
+            .join("44");
+        must_ok(fs::create_dir_all(&persist_dir), "创建 Persist 目录");
+        must_ok(fs::create_dir_all(&thumb_dir), "创建 Thumb 目录");
+        must_ok(fs::write(persist_dir.join(md5_enc), &enc_wxgf), "写入加密 wxgf Persist");
+        must_ok(
+            fs::write(thumb_dir.join(format!("{md5_enc}.thumb")), &enc_thumb_png),
+            "写入加密 Thumb PNG",
+        );
+
+        let orig_fallback = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            md5_enc,
+            None,
+            ViewerImageVariant::Original,
+            "无 ffmpeg 时加密 wxgf 应诚实降级并解码加密 Thumb",
+        );
+        assert_eq!(orig_fallback.status, ResolvedMediaStatus::FallbackThumbnail);
+        assert_eq!(orig_fallback.mime_type.as_deref(), Some("image/png"));
+        assert!(
+            orig_fallback
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("ffmpeg"))
+        );
+        let thumb_key = must_ok(
+            orig_fallback.cache_key.ok_or("missing fallback thumb key"),
+            "提取降级 Thumb 缓存键",
+        );
+        let decoded_thumb = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, &thumb_key),
+            "读取已解码加密 Thumb 缓存",
+        );
+        assert_eq!(decoded_thumb, plain_thumb_png);
+
+        let direct_thumb = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            md5_enc,
+            None,
+            ViewerImageVariant::Thumb,
+            "直接请求加密 Thumb 应返回 Decoded",
+        );
+        assert_eq!(direct_thumb.status, ResolvedMediaStatus::Decoded);
+        assert!(direct_thumb.cache_hit);
+        assert_eq!(direct_thumb.cache_key.as_deref(), Some(thumb_key.as_str()));
+
+        // 2. 缺失 Persist、仅存在 cache/<YYYY-MM>/Emoticon/<bucket>/<md5>_t 加密缩略图时，Original 请求也能回退解码
+        let md5_only_thumb = "55667788990011223344556677889900";
+        let cache_thumb_dir = synth
+            .source_account_dir
+            .join("cache")
+            .join("2025-11")
+            .join("Emoticon")
+            .join("55");
+        must_ok(fs::create_dir_all(&cache_thumb_dir), "创建 cache Thumb 分桶");
+        must_ok(
+            fs::write(
+                cache_thumb_dir.join(format!("{md5_only_thumb}_t")),
+                &enc_thumb_png,
+            ),
+            "写入 cache 加密 _t 缩略图",
+        );
+        let only_thumb_res = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            md5_only_thumb,
+            Some(1_764_319_000),
+            ViewerImageVariant::Original,
+            "仅存在加密 _t 缩略图时 Original 请求应回退解码",
+        );
+        assert_eq!(only_thumb_res.status, ResolvedMediaStatus::FallbackThumbnail);
+        assert_eq!(only_thumb_res.mime_type.as_deref(), Some("image/png"));
+        assert!(only_thumb_res.cache_key.is_some());
+    }
+
+    #[test]
+    fn emoji_probe_blocks_path_traversal_and_symlink_escape() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let state = ViewerState::default();
+
+        // 1. 路径穿越与非法字符拦截
+        for bad_md5 in [
+            "",
+            "   ",
+            "../secret",
+            "..\\secret",
+            "ab/cd1234",
+            "not_hex_zzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let (orig, thumb) =
+                probe_local_emoji_candidates(&synth.source_account_dir, bad_md5, None);
+            assert!(orig.is_none(), "非法 md5 `{bad_md5}` 不应返回原图路径");
+            assert!(thumb.is_none(), "非法 md5 `{bad_md5}` 不应返回缩略图路径");
+        }
+
+        let err = must_err(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some("../secret".to_owned()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id,
+                    kind: ViewerImageKind::Emoji,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "对外接口必须拒绝路径穿越 MD5",
+        );
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+
+        // 2. 越界文件与符号链接逃逸拦截
+        let outside_secret = temp.path().join("outside_secret.png");
+        must_ok(
+            fs::write(&outside_secret, synthetic_png_bytes()),
+            "写入源根目录外的敏感样本",
+        );
+        let canonical_root = must_ok(
+            fs::canonicalize(&synth.source_account_dir),
+            "规范化源账号根目录",
+        );
+        assert!(
+            verify_existing_file_within_root(&canonical_root, &outside_secret).is_none(),
+            "根目录外文件必须被 verify_existing_file_within_root 拦截"
+        );
+
+        let escape_md5 = "667788990011223344556677889900aa";
+        let persist_dir = synth
+            .source_account_dir
+            .join("business")
+            .join("emoticon")
+            .join("Persist")
+            .join("66");
+        must_ok(fs::create_dir_all(&persist_dir), "创建 Persist 逃逸测试目录");
+        let link_path = persist_dir.join(escape_md5);
+
+        #[cfg(windows)]
+        let symlink_created = std::os::windows::fs::symlink_file(&outside_secret, &link_path).is_ok();
+        #[cfg(unix)]
+        let symlink_created = std::os::unix::fs::symlink(&outside_secret, &link_path).is_ok();
+
+        if symlink_created {
+            let (orig, thumb) =
+                probe_local_emoji_candidates(&synth.source_account_dir, escape_md5, None);
+            assert!(
+                orig.is_none() && thumb.is_none(),
+                "指向源目录外的符号链接文件必须被安全过滤"
+            );
+        }
     }
 }
