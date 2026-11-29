@@ -110,6 +110,9 @@ impl ManifestEntry {
 pub struct DecryptManifest {
     /// 清单格式版本。
     pub schema_version: u32,
+    /// 最近一次全量/增量解密成功落盘的 Unix 秒级时间戳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_unix: Option<u64>,
     /// 按归一化相对路径索引的源库元数据条目。
     pub entries: BTreeMap<String, ManifestEntry>,
 }
@@ -120,6 +123,7 @@ impl DecryptManifest {
     pub fn new() -> Self {
         Self {
             schema_version: 1,
+            last_synced_unix: None,
             entries: BTreeMap::new(),
         }
     }
@@ -199,6 +203,52 @@ pub struct DecryptSummary {
     pub skipped: usize,
     /// 各数据库处理详情（按相对路径有序）。
     pub entries: Vec<DbDecryptOutcome>,
+}
+
+/// 增量同步预检中单个源数据库的变更原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDbChangeReason {
+    /// 清单中尚无记录的新数据库。
+    NewDb,
+    /// 清单有记录但目标明文库缺失或 `SQLite` 文件头无效。
+    TargetMissing,
+    /// 仅源 `.db` 文件大小或修改时间发生变化。
+    DbModified,
+    /// 仅同名 `-wal` 文件大小或修改时间发生变化。
+    WalModified,
+    /// 源 `.db` 与同名 `-wal` 均发生变化。
+    DbAndWalModified,
+}
+
+/// 增量同步预检中单个待更新数据库条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDbDiffItem {
+    /// 相对于 `db_storage` 的归一化路径（使用 `/`）。
+    pub relative_path: String,
+    /// 判定需要重新解密/合并的原因。
+    pub reason: SyncDbChangeReason,
+    /// 当前源 `.db` 字节数。
+    pub source_db_bytes: u64,
+    /// 当前同名 `-wal` 字节数（不存在时为 `0`）。
+    pub source_wal_bytes: u64,
+}
+
+/// 纯只读账号增量同步差异预检结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDiffPreview {
+    /// 源 `db_storage` 下扫描发现的 `.db` 总数。
+    pub total_source_dbs: usize,
+    /// 与清单元数据完全一致且目标明文库有效的数量。
+    pub unchanged_dbs: usize,
+    /// 需要增量解密或重解的数据库列表（按相对路径升序）。
+    pub changed_dbs: Vec<SyncDbDiffItem>,
+    /// 待变更库中包含 `-wal` 变更或非空 `-wal` 待合并的数量。
+    pub pending_wal_dbs: usize,
+    /// `manifest.json` 是否已存在。
+    pub manifest_exists: bool,
+    /// `manifest.json` 中记录的最近一次成功同步 Unix 秒级时间戳。
+    pub last_synced_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +499,10 @@ pub fn decrypt_account(
         }
     }
 
+    if first_err.is_none() {
+        manifest.last_synced_unix = Some(current_unix_secs());
+    }
+
     // 即使某库失败，也持久化已成功解密的库清单，避免重复劳动；同时保留原有损坏库的旧副本。
     manifest.save_atomic(&manifest_path)?;
 
@@ -465,6 +519,93 @@ pub fn decrypt_account(
         skipped: skipped_count,
         entries: outcomes,
     })
+}
+
+/// 纯只读扫描源 `db_storage` 下 `.db` 与 `-wal` 元数据，对照 `manifest.json` 与目标明文库
+/// 输出增量同步差异预检结果。不创建目录、不写入磁盘、不加锁且不需要任何密钥。
+pub fn inspect_account_sync_diff(
+    options: &DecryptAccountOptions,
+) -> Result<SyncDiffPreview, CryptoError> {
+    if !options.source_db_storage.is_dir() {
+        return Err(CryptoError::Io {
+            context: format!(
+                "源 db_storage 目录不存在: {}",
+                options.source_db_storage.display()
+            ),
+            message: "not a directory".to_owned(),
+        });
+    }
+
+    let target_db_dir = options.target_db_dir();
+    let manifest_path = options.manifest_path();
+    let manifest_exists = manifest_path.is_file();
+    let manifest = if manifest_exists {
+        DecryptManifest::load_or_default(&manifest_path)?
+    } else {
+        DecryptManifest::new()
+    };
+
+    let tasks = scan_db_storage(&options.source_db_storage, &target_db_dir)?;
+    let total_source_dbs = tasks.len();
+    let mut unchanged_dbs = 0_usize;
+    let mut changed_dbs = Vec::new();
+    let mut pending_wal_dbs = 0_usize;
+
+    for task in tasks {
+        let target_valid = is_target_sqlite_header_valid(&task.target_db);
+        let reason = match manifest.entries.get(&task.rel_path) {
+            None => Some(SyncDbChangeReason::NewDb),
+            Some(_) if !target_valid => Some(SyncDbChangeReason::TargetMissing),
+            Some(entry) => {
+                let db_changed = entry.db_byte_len != task.snapshot.db_byte_len
+                    || entry.db_modified_secs != task.snapshot.db_modified_secs
+                    || entry.db_modified_nanos != task.snapshot.db_modified_nanos;
+                let wal_changed = entry.wal_byte_len != task.snapshot.wal_byte_len
+                    || entry.wal_modified_secs != task.snapshot.wal_modified_secs
+                    || entry.wal_modified_nanos != task.snapshot.wal_modified_nanos;
+                match (db_changed, wal_changed) {
+                    (false, false) => None,
+                    (true, false) => Some(SyncDbChangeReason::DbModified),
+                    (false, true) => Some(SyncDbChangeReason::WalModified),
+                    (true, true) => Some(SyncDbChangeReason::DbAndWalModified),
+                }
+            }
+        };
+
+        if let Some(reason) = reason {
+            let source_wal_bytes = task.snapshot.wal_byte_len;
+            if matches!(
+                reason,
+                SyncDbChangeReason::WalModified | SyncDbChangeReason::DbAndWalModified
+            ) || source_wal_bytes > 0
+            {
+                pending_wal_dbs += 1;
+            }
+            changed_dbs.push(SyncDbDiffItem {
+                relative_path: task.rel_path,
+                reason,
+                source_db_bytes: task.snapshot.db_byte_len,
+                source_wal_bytes,
+            });
+        } else {
+            unchanged_dbs += 1;
+        }
+    }
+
+    Ok(SyncDiffPreview {
+        total_source_dbs,
+        unchanged_dbs,
+        changed_dbs,
+        pending_wal_dbs,
+        manifest_exists,
+        last_synced_unix: manifest.last_synced_unix,
+    })
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn execute_parallel_decrypt_tasks(

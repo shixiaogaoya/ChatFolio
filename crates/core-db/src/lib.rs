@@ -2,6 +2,7 @@
 
 pub mod discovery;
 pub mod error;
+pub mod fts;
 pub mod model;
 pub mod parser;
 pub mod reader;
@@ -15,11 +16,19 @@ pub use discovery::{
     discover_accounts_in_root, open_offline_source,
 };
 pub use error::DbError;
+pub use fts::{
+    DEFAULT_FTS_BATCH_SIZE, DEFAULT_FTS_SEARCH_LIMIT, FTS_SCHEMA_VERSION, FTS_TOKENIZER_VERSION,
+    FtsIndex, FtsQuery, FtsSearchHit, FtsSearchResult, FtsSnippetSegment, FtsSortOrder, FtsStatus,
+    FtsSyncOptions, FtsSyncPhase, FtsSyncProgress, FtsSyncReport, MAX_MERGED_FORWARD_TEXT_BYTES,
+    build_fts_match_query, build_snippet_segments, compute_source_db_fingerprint,
+    extract_searchable_text, fts_db_path, is_cjk_char, message_kind_key, tokenize_for_fts,
+    validate_account_id,
+};
 pub use model::{
     AccountProfile, AttachmentCategory, CardCategory, ChatSession, ContactInfo, CursorBatch,
     ForwardedItem, HardlinkAttachment, HeadImageEntry, InfoCard, MessageCursor, MessageKind,
-    MessageRecord, ParsedContent, RichMessageRecord, SessionMessagePage, TimelineCursor,
-    VoiceBlobEntry,
+    MessageRecord, ParsedContent, RichMessageRecord, SessionMessagePage, SessionMessagesAround,
+    TimelineCursor, VoiceBlobEntry,
 };
 pub use parser::{
     DecodedMessagePayload, MAX_DECOMPRESSED_BYTES, MAX_FORWARD_DEPTH, PackedInfoHints, ZSTD_MAGIC,

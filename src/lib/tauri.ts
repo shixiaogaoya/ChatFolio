@@ -1,6 +1,21 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  cancelSyntheticFtsIndex,
+  getSyntheticFtsStatus,
+  getSyntheticSessionMessagesAround,
+  onSyntheticFtsIndexProgress,
+  searchSyntheticFtsMessages,
+  syncSyntheticFtsIndex,
+} from "@/lib/syntheticSearchDemo";
+import {
+  cleanSyntheticMediaCache,
+  getSyntheticMediaCacheStats,
+  getSyntheticSyncOverview,
+  onSyntheticSyncProgress,
+  runSyntheticIncrementalSync,
+} from "@/lib/syntheticSyncDemo";
+import {
   getSyntheticAttachmentMetadata,
   getSyntheticAvatarBytes,
   getSyntheticCachedMediaBytes,
@@ -1167,4 +1182,327 @@ export async function readCachedMedia(cacheKey: string): Promise<ArrayBuffer> {
     return getSyntheticCachedMediaBytes(cacheKey);
   }
   return invoke<ArrayBuffer>("read_cached_media", { cacheKey });
+}
+
+// ---------------------------------------------------------------------------
+// add-fts-search 独立 fts.db 全文检索与锚点上下文 IPC 契约（与冻结契约 1:1 对齐）
+// ---------------------------------------------------------------------------
+
+export interface FtsStatusDto {
+  account_id: string;
+  exists: boolean;
+  schema_version: string | null;
+  tokenizer_version: string | null;
+  indexed_messages: number;
+  scanned_messages: number;
+  table_watermark_count: number;
+  db_byte_len: number;
+  last_indexed_unix: number | null;
+  is_indexing: boolean;
+  needs_update: boolean;
+  has_decrypted_db: boolean;
+}
+
+export interface SyncFtsIndexInput {
+  account_id?: string | null;
+  rebuild?: boolean;
+  batch_size?: number;
+}
+
+export interface FtsSyncSummaryDto {
+  account_id: string;
+  rebuilt: boolean;
+  cancelled: boolean;
+  batches_processed: number;
+  scanned_messages: number;
+  newly_indexed_messages: number;
+  total_indexed_messages: number;
+  last_indexed_unix: number | null;
+}
+
+export interface FtsIndexProgressDto {
+  account_id: string;
+  phase: string;
+  scanned_messages: number;
+  indexed_messages: number;
+  batch_count: number;
+}
+
+export type FtsSortBy = "timestamp_desc" | "relevance";
+
+export interface SearchFtsMessagesInput {
+  account_id?: string | null;
+  query: string;
+  session_id?: string | null;
+  sender_query?: string | null;
+  kind?: string | null;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  sort_by?: FtsSortBy;
+  limit?: number;
+  offset?: number;
+}
+
+export interface FtsSnippetSegmentDto {
+  text: string;
+  highlighted: boolean;
+}
+
+export interface FtsSearchHitDto {
+  shard: string;
+  local_id: number;
+  server_id: number;
+  session_id: string;
+  session_title: string;
+  sender_id: string;
+  sender_name: string;
+  timestamp: number;
+  kind: string;
+  snippet_segments: FtsSnippetSegmentDto[];
+}
+
+export interface FtsSearchResponseDto {
+  total_hits: number;
+  has_more: boolean;
+  hits: FtsSearchHitDto[];
+}
+
+export interface GetSessionMessagesAroundInput {
+  session_id: string;
+  anchor: TimelineCursor;
+  before?: number;
+  after?: number;
+}
+
+export interface ViewerMessageAroundDto {
+  messages: ViewerMessageDto[];
+  older_cursor: TimelineCursor | null;
+  has_older: boolean;
+  has_newer: boolean;
+  anchor_found: boolean;
+}
+
+export async function getFtsStatus(
+  accountId: string | null = null,
+): Promise<FtsStatusDto> {
+  const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
+  if (!isTauri()) {
+    return getSyntheticFtsStatus(normalizedAccountId);
+  }
+  return invoke<FtsStatusDto>("get_fts_status", {
+    accountId: normalizedAccountId,
+  });
+}
+
+export async function syncFtsIndex(
+  input: SyncFtsIndexInput = {},
+): Promise<FtsSyncSummaryDto> {
+  if (!isTauri()) {
+    return syncSyntheticFtsIndex(input);
+  }
+  return invoke<FtsSyncSummaryDto>("sync_fts_index", { input });
+}
+
+export async function cancelFtsIndex(
+  accountId: string | null = null,
+): Promise<boolean> {
+  const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
+  if (!isTauri()) {
+    return cancelSyntheticFtsIndex(normalizedAccountId);
+  }
+  return invoke<boolean>("cancel_fts_index", {
+    accountId: normalizedAccountId,
+  });
+}
+
+export async function onFtsIndexProgress(
+  handler: (progress: FtsIndexProgressDto) => void,
+): Promise<() => void> {
+  if (!isTauri()) {
+    return onSyntheticFtsIndexProgress(handler);
+  }
+  return listen<FtsIndexProgressDto>("fts:index-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function searchFtsMessages(
+  input: SearchFtsMessagesInput,
+): Promise<FtsSearchResponseDto> {
+  if (!isTauri()) {
+    return searchSyntheticFtsMessages(input);
+  }
+  return invoke<FtsSearchResponseDto>("search_fts_messages", { input });
+}
+
+export async function getSessionMessagesAround(
+  input: GetSessionMessagesAroundInput,
+): Promise<ViewerMessageAroundDto> {
+  if (!isTauri()) {
+    return getSyntheticSessionMessagesAround(input);
+  }
+  return invoke<ViewerMessageAroundDto>("get_session_messages_around", {
+    input,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// add-sync-manager 增量同步与媒体缓存管理 IPC 契约（与冻结契约 1:1 对齐）
+// ---------------------------------------------------------------------------
+
+export type SyncDiffReason =
+  | "new_db"
+  | "target_missing"
+  | "db_modified"
+  | "wal_modified"
+  | "db_and_wal_modified";
+
+export interface SyncDbDiffItemDto {
+  relative_path: string;
+  reason: SyncDiffReason;
+  source_db_bytes: number;
+  source_wal_bytes: number;
+}
+
+export interface SyncDiffPreviewDto {
+  total_source_dbs: number;
+  unchanged_dbs: number;
+  changed_dbs: SyncDbDiffItemDto[];
+  pending_wal_dbs: number;
+  manifest_exists: boolean;
+  last_synced_unix: number | null;
+}
+
+export interface MediaCacheStatsDto {
+  account_id: string;
+  total_files: number;
+  total_bytes: number;
+  image_files: number;
+  image_bytes: number;
+  audio_files: number;
+  audio_bytes: number;
+  other_files: number;
+  other_bytes: number;
+  oldest_modified_unix: number | null;
+  newest_modified_unix: number | null;
+}
+
+export interface SyncOverviewDto {
+  account_id: string;
+  wxid: string;
+  source_kind: string;
+  db_storage_dir: string;
+  source_available: boolean;
+  has_decrypted_db: boolean;
+  last_synced_unix: number | null;
+  diff_preview: SyncDiffPreviewDto | null;
+  fts_status: FtsStatusDto;
+  media_cache: MediaCacheStatsDto;
+}
+
+export interface RunIncrementalSyncInput {
+  account_id?: string | null;
+  force_full_decrypt?: boolean;
+  update_fts?: boolean;
+  rebuild_fts?: boolean;
+}
+
+export interface IncrementalSyncReportDto {
+  account_id: string;
+  source_available: boolean;
+  last_synced_unix: number | null;
+  total_found: number;
+  decrypted: number;
+  skipped: number;
+  wal_dbs_merged: number;
+  wal_frames_applied: number;
+  entries: DecryptEntryDto[];
+  fts_report: FtsSyncSummaryDto | null;
+  media_cache: MediaCacheStatsDto;
+}
+
+export type SyncProgressStage =
+  | "verifying_vault"
+  | "decrypting_dbs"
+  | "updating_fts"
+  | "completed";
+
+export interface SyncProgressDto {
+  account_id: string;
+  stage: SyncProgressStage;
+  message: string;
+}
+
+export type MediaCacheCleanScope =
+  | "all"
+  | "images_only"
+  | "audio_only"
+  | "temp_files_only";
+
+export interface CleanMediaCacheInput {
+  account_id?: string | null;
+  scope: MediaCacheCleanScope;
+  older_than_days?: number | null;
+  dry_run?: boolean;
+}
+
+export interface MediaCacheCleanReportDto {
+  deleted_files: number;
+  freed_bytes: number;
+  skipped_files: number;
+  remaining_files: number;
+  remaining_bytes: number;
+}
+
+export async function getSyncOverview(
+  accountId: string | null = null,
+): Promise<SyncOverviewDto> {
+  const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
+  if (!isTauri()) {
+    return getSyntheticSyncOverview(normalizedAccountId);
+  }
+  return invoke<SyncOverviewDto>("get_sync_overview", {
+    accountId: normalizedAccountId,
+  });
+}
+
+export async function runIncrementalSync(
+  input: RunIncrementalSyncInput = {},
+): Promise<IncrementalSyncReportDto> {
+  if (!isTauri()) {
+    return runSyntheticIncrementalSync(input);
+  }
+  return invoke<IncrementalSyncReportDto>("run_incremental_sync", { input });
+}
+
+export async function onSyncProgress(
+  handler: (progress: SyncProgressDto) => void,
+): Promise<() => void> {
+  if (!isTauri()) {
+    return onSyntheticSyncProgress(handler);
+  }
+  return listen<SyncProgressDto>("sync:progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function getMediaCacheStats(
+  accountId: string | null = null,
+): Promise<MediaCacheStatsDto> {
+  const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
+  if (!isTauri()) {
+    return getSyntheticMediaCacheStats(normalizedAccountId);
+  }
+  return invoke<MediaCacheStatsDto>("get_media_cache_stats", {
+    accountId: normalizedAccountId,
+  });
+}
+
+export async function cleanMediaCache(
+  input: CleanMediaCacheInput,
+): Promise<MediaCacheCleanReportDto> {
+  if (!isTauri()) {
+    return cleanSyntheticMediaCache(input);
+  }
+  return invoke<MediaCacheCleanReportDto>("clean_media_cache", { input });
 }

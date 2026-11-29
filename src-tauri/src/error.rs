@@ -74,6 +74,26 @@ impl AppError {
         )
     }
 
+    /// 目标账号正在执行全文索引构建或原子重建（`FTS_INDEX_BUSY`）。
+    #[must_use]
+    pub fn fts_index_busy() -> Self {
+        Self::new(
+            "FTS_INDEX_BUSY",
+            "当前账号正在构建或重建全文检索索引，暂不可重入启动新任务。",
+            "请等待当前索引任务完成，或先点击「中止」后再重新触发同步。",
+        )
+    }
+
+    /// 当前账号尚未建立独立全文检索索引库 `fts.db`（`FTS_NOT_READY`）。
+    #[must_use]
+    pub fn fts_not_ready() -> Self {
+        Self::new(
+            "FTS_NOT_READY",
+            "当前账号尚未建立独立全文检索索引库（fts.db）。",
+            "请先在「全文检索」页面点击「建立全文索引」，完成后再发起检索。",
+        )
+    }
+
     /// 本地媒体缓存或离线文件缺失（`MEDIA_NOT_FOUND`）。
     #[must_use]
     pub fn media_not_found(message: impl Into<String>, hint: impl Into<String>) -> Self {

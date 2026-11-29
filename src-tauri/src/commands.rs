@@ -19,10 +19,19 @@ use tauri::Emitter;
 
 use crate::config::{self, GlobalConfig};
 use crate::error::AppError;
+use crate::fts::{
+    self, FtsSearchResponseDto, FtsState, FtsStatusDto, FtsSyncSummaryDto,
+    GetSessionMessagesAroundInput, SearchFtsMessagesInput, SyncFtsIndexInput,
+    ViewerMessageAroundDto,
+};
 use crate::setup::{
     self, DecryptRunSummaryDto, ExternalProviderItem, ImportManualKeyInput,
     RunExternalProviderInput, RunInitialDecryptInput, ScanAccountKeyInput, ScanProgressDto,
     SetupAccountItem, SetupErrorDto, VaultSummaryDto,
+};
+use crate::sync::{
+    self, CleanMediaCacheInput, IncrementalSyncReportDto, MediaCacheCleanReportDto,
+    MediaCacheStatsDto, RunIncrementalSyncInput, SyncOverviewDto,
 };
 use crate::viewer::{
     self, AttachmentMetaDto, GetSessionMessagesInput, ResolveViewerImageInput,
@@ -300,15 +309,20 @@ pub async fn inspect_account_vault(
 }
 
 /// 基于 `vault.dpapi` 复验执行首次（或全量）并行增量解密并原子激活当前账号；
-/// 执行前先获取目标账号 `AccountWriteGuard` 排空在途只读请求并释放 `ViewerSession` 句柄。
+/// 执行前先获取目标账号 `FtsDecryptGuard` 与 `AccountWriteGuard` 排空在途只读/检索请求并释放句柄。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn run_initial_decrypt(
     viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
     input: RunInitialDecryptInput,
 ) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
     let viewer = viewer_state.inner().clone();
-    run_blocking_setup(move || setup::run_initial_decrypt_with_viewer(&input, &viewer)).await
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || {
+        setup::run_initial_decrypt_with_viewer_and_fts(&input, &viewer, &fts)
+    })
+    .await
 }
 
 /// 校验并原子切换 `GlobalConfig.active_account_id`，同时释放旧 `ViewerSession` 只读句柄。
@@ -426,6 +440,123 @@ pub async fn read_cached_media(
     let bytes =
         run_blocking_setup(move || viewer::read_cached_media_bytes(&viewer, &cache_key)).await?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// add-fts-search 5 个独立 fts.db 全文检索与锚点上下文 IPC 命令
+// ---------------------------------------------------------------------------
+
+/// 只读探测指定账号（或当前激活账号）`fts.db` 索引状态。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_fts_status(
+    viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
+    account_id: Option<String>,
+) -> Result<FtsStatusDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || fts::get_fts_status(&viewer, &fts, account_id.as_deref())).await
+}
+
+/// 增量同步或原子全量重建 `fts.db`，并经 `fts:index-progress` 实时推送进度事件。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn sync_fts_index(
+    app_handle: tauri::AppHandle,
+    viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
+    input: SyncFtsIndexInput,
+) -> Result<FtsSyncSummaryDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || fts::sync_fts_index(&app_handle, &viewer, &fts, &input)).await
+}
+
+/// 协作式中止指定账号（或当前激活账号）正在执行的 `fts.db` 索引构建任务。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn cancel_fts_index(
+    fts_state: tauri::State<'_, FtsState>,
+    account_id: Option<String>,
+) -> Result<bool, AppError> {
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || fts::cancel_fts_index(&fts, account_id.as_deref())).await
+}
+
+/// 只读执行独立 `fts.db` 全文检索并返回脱敏高亮分段与会话标题。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn search_fts_messages(
+    viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
+    input: SearchFtsMessagesInput,
+) -> Result<FtsSearchResponseDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || fts::search_fts_messages(&viewer, &fts, &input)).await
+}
+
+/// 围绕锚点拉取同会话上下文窗口并映射为剥离 `aes_key` 的脱敏消息列表。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_session_messages_around(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: GetSessionMessagesAroundInput,
+) -> Result<ViewerMessageAroundDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || fts::get_session_messages_around(&viewer, &input)).await
+}
+
+// ---------------------------------------------------------------------------
+// add-sync-manager 4 个增量同步与媒体缓存管理 IPC 命令
+// ---------------------------------------------------------------------------
+
+/// 只读聚合查询当前账号增量同步状态、源库差异预检、`fts.db` 状态与媒体缓存统计。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_sync_overview(
+    viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
+    account_id: Option<String>,
+) -> Result<SyncOverviewDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || sync::get_sync_overview(&viewer, &fts, account_id.as_deref())).await
+}
+
+/// 按固定无环锁序（先 `FtsState` 排他锁，再 `ViewerState::acquire_write_guard`）执行增量同步并可选联动更新 `fts.db`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_incremental_sync(
+    app_handle: tauri::AppHandle,
+    viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
+    input: RunIncrementalSyncInput,
+) -> Result<IncrementalSyncReportDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || sync::run_incremental_sync(&app_handle, &viewer, &fts, &input))
+        .await
+}
+
+/// 纯只读统计指定账号（或当前激活账号）`media-cache/` 占用情况。
+#[tauri::command]
+pub async fn get_media_cache_stats(
+    account_id: Option<String>,
+) -> Result<MediaCacheStatsDto, AppError> {
+    run_blocking_setup(move || sync::get_media_cache_stats(account_id.as_deref())).await
+}
+
+/// 获取 `ViewerState::acquire_write_guard` 防竞争后按范围安全清理账号 `media-cache/`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn clean_media_cache(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: CleanMediaCacheInput,
+) -> Result<MediaCacheCleanReportDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || sync::clean_media_cache(&viewer, &input)).await
 }
 
 #[cfg(test)]

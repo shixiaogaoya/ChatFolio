@@ -13,15 +13,25 @@ use memotrace_core_key::{
     load_and_verify_vault, read_secret_all_from_stdin, validate_account_id,
 };
 use memotrace_core_media::{
-    AccountMediaCache, DecodeOutcome, V2_HEADER_PREFIX, V2ImageKeySpec, WXAM_HEADER_PREFIX,
-    WxamDecodeOptions, WxamOutputFormat, decode_silk_bytes_to_wav_bytes,
-    decode_silk_file_to_wav_file, decode_wxam_bytes_to_file, decode_wxam_file,
-    decrypt_v1_xor_bytes, decrypt_v2_bytes, resolve_and_verify_v2_key,
+    AccountMediaCache, DecodeOutcome, MediaCacheCleanOptions, MediaCacheCleanScope,
+    V2_HEADER_PREFIX, V2ImageKeySpec, WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat,
+    decode_silk_bytes_to_wav_bytes, decode_silk_file_to_wav_file, decode_wxam_bytes_to_file,
+    decode_wxam_file, decrypt_v1_xor_bytes, decrypt_v2_bytes, resolve_and_verify_v2_key,
 };
 
 use crate::parse_flag_value;
 
 static DECODE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+enum CacheCliAction {
+    Stats,
+    Clean {
+        scope: MediaCacheCleanScope,
+        older_than_days: Option<u32>,
+        dry_run: bool,
+    },
+}
 
 #[derive(Default)]
 struct DecodeMediaArgs {
@@ -40,6 +50,7 @@ struct DecodeMediaArgs {
     out_path: Option<PathBuf>,
     workspace: Option<PathBuf>,
     account: Option<String>,
+    cache_action: Option<CacheCliAction>,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -68,30 +79,25 @@ pub fn run(args: &[String]) -> ExitCode {
 
 fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
     let mut out = DecodeMediaArgs::default();
+    let mut cache_stats = false;
+    let mut cache_clean: Option<MediaCacheCleanScope> = None;
+    let mut older_than_days: Option<u32> = None;
+    let mut dry_run = false;
     let mut idx = 0_usize;
 
     while idx < args.len() {
         match args[idx].as_str() {
-            "--image" => {
-                let val = parse_flag_value(args, &mut idx, "--image")?;
-                out.image = Some(PathBuf::from(val));
-            }
+            "--image" => out.image = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--image")?)),
             "--silk-file" => {
-                let val = parse_flag_value(args, &mut idx, "--silk-file")?;
-                out.silk_file = Some(PathBuf::from(val));
+                out.silk_file = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--silk-file")?));
             }
             "--voice-db" => {
-                let val = parse_flag_value(args, &mut idx, "--voice-db")?;
-                out.voice_db = Some(PathBuf::from(val));
+                out.voice_db = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--voice-db")?));
             }
             "--voice-blobs" => out.voice_blobs = true,
-            "--wxid" => {
-                let val = parse_flag_value(args, &mut idx, "--wxid")?;
-                out.wxid = Some(val);
-            }
+            "--wxid" => out.wxid = Some(parse_flag_value(args, &mut idx, "--wxid")?),
             "--kvcomm-dir" => {
-                let val = parse_flag_value(args, &mut idx, "--kvcomm-dir")?;
-                out.kvcomm_dir = Some(PathBuf::from(val));
+                out.kvcomm_dir = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--kvcomm-dir")?));
             }
             "--keyset" => {
                 return Err(
@@ -102,16 +108,13 @@ fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
             "--keyset-stdin" => out.keyset_stdin = true,
             "--use-vault" => out.use_vault = true,
             "--sample" => {
-                let val = parse_flag_value(args, &mut idx, "--sample")?;
-                out.sample_path = Some(PathBuf::from(val));
+                out.sample_path = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--sample")?));
             }
             "--ffmpeg" => {
-                let val = parse_flag_value(args, &mut idx, "--ffmpeg")?;
-                out.ffmpeg_path = Some(PathBuf::from(val));
+                out.ffmpeg_path = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--ffmpeg")?));
             }
             "--thumb" => {
-                let val = parse_flag_value(args, &mut idx, "--thumb")?;
-                out.thumb_path = Some(PathBuf::from(val));
+                out.thumb_path = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--thumb")?));
             }
             "--wxam-format" => {
                 let val = parse_flag_value(args, &mut idx, "--wxam-format")?;
@@ -121,31 +124,63 @@ fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
                     _ => return Err(format!("不支持的 --wxam-format 值 `{val}`（仅支持 jpg/png）")),
                 };
             }
-            "--out" => {
-                let val = parse_flag_value(args, &mut idx, "--out")?;
-                out.out_path = Some(PathBuf::from(val));
-            }
+            "--out" => out.out_path = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--out")?)),
             "--workspace" => {
-                let val = parse_flag_value(args, &mut idx, "--workspace")?;
-                out.workspace = Some(PathBuf::from(val));
+                out.workspace = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--workspace")?));
             }
-            "--account" => {
-                let val = parse_flag_value(args, &mut idx, "--account")?;
-                out.account = Some(val);
+            "--account" => out.account = Some(parse_flag_value(args, &mut idx, "--account")?),
+            "--cache-stats" => cache_stats = true,
+            "--cache-clean" => {
+                let val = parse_flag_value(args, &mut idx, "--cache-clean")?;
+                cache_clean = Some(parse_clean_scope(&val)?);
             }
+            "--older-than-days" => {
+                let val = parse_flag_value(args, &mut idx, "--older-than-days")?;
+                older_than_days = Some(val.parse::<u32>().map_err(|_| {
+                    format!("--older-than-days 必须为非负整数天数，收到 `{val}`")
+                })?);
+            }
+            "--dry-run" => dry_run = true,
             other => return Err(format!("未知参数 `{other}`")),
         }
         idx += 1;
     }
 
+    finalize_decode_media_args(&mut out, cache_stats, cache_clean, older_than_days, dry_run)?;
+    Ok(out)
+}
+
+fn finalize_decode_media_args(
+    out: &mut DecodeMediaArgs,
+    cache_stats: bool,
+    cache_clean: Option<MediaCacheCleanScope>,
+    older_than_days: Option<u32>,
+    dry_run: bool,
+) -> Result<(), String> {
     let voice_mode = out.voice_db.is_some() || out.voice_blobs;
-    let mode_count =
-        usize::from(out.image.is_some()) + usize::from(out.silk_file.is_some()) + usize::from(voice_mode);
+    let cache_mode = cache_stats || cache_clean.is_some();
+    let mode_count = usize::from(out.image.is_some())
+        + usize::from(out.silk_file.is_some())
+        + usize::from(voice_mode)
+        + usize::from(cache_stats)
+        + usize::from(cache_clean.is_some());
     if mode_count != 1 {
         return Err(
-            "请明确选择一种媒体解码模式: --image / --silk-file / (--voice-db 或 --voice-blobs)"
+            "请明确选择一种媒体操作模式: --image / --silk-file / (--voice-db 或 --voice-blobs) / --cache-stats / --cache-clean"
                 .to_owned(),
         );
+    }
+
+    if (older_than_days.is_some() || dry_run) && cache_clean.is_none() {
+        return Err("--older-than-days 与 --dry-run 仅可配合 --cache-clean 使用".to_owned());
+    }
+
+    if cache_mode && (out.workspace.is_none() || out.account.is_none()) {
+        return Err("--cache-stats 与 --cache-clean 必须配合 --workspace <dir> --account <id> 使用".to_owned());
+    }
+
+    if cache_mode && (out.out_path.is_some() || out.keyset_stdin || out.use_vault) {
+        return Err("--cache-stats 与 --cache-clean 不支持与 --out / --keyset-stdin / --use-vault 混用".to_owned());
     }
 
     if out.keyset_stdin && out.use_vault {
@@ -164,11 +199,36 @@ fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
         return Err("使用账号缓存时必须同时提供 --workspace <dir> 与 --account <id>".to_owned());
     }
 
-    if !voice_mode && out.out_path.is_none() && (out.workspace.is_none() || out.account.is_none()) {
+    if !voice_mode
+        && !cache_mode
+        && out.out_path.is_none()
+        && (out.workspace.is_none() || out.account.is_none())
+    {
         return Err("必须提供 --out <path> 或 --workspace <dir> --account <id>".to_owned());
     }
 
-    Ok(out)
+    out.cache_action = if cache_stats {
+        Some(CacheCliAction::Stats)
+    } else {
+        cache_clean.map(|scope| CacheCliAction::Clean {
+            scope,
+            older_than_days,
+            dry_run,
+        })
+    };
+    Ok(())
+}
+
+fn parse_clean_scope(raw: &str) -> Result<MediaCacheCleanScope, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "all" => Ok(MediaCacheCleanScope::All),
+        "images" | "images_only" => Ok(MediaCacheCleanScope::ImagesOnly),
+        "audio" | "audio_only" => Ok(MediaCacheCleanScope::AudioOnly),
+        "temp" | "temp_files_only" => Ok(MediaCacheCleanScope::TempFilesOnly),
+        _ => Err(format!(
+            "不支持的 --cache-clean 作用域 `{raw}`（仅支持 all/images/audio/temp）"
+        )),
+    }
 }
 
 fn execute(args: &DecodeMediaArgs) -> Result<(), String> {
@@ -176,6 +236,17 @@ fn execute(args: &DecodeMediaArgs) -> Result<(), String> {
         validate_account_id(account).map_err(|err| format!("账号标识非法: {err}"))?;
     }
     validate_safe_output_targets(args)?;
+
+    if let Some(action) = args.cache_action {
+        return match action {
+            CacheCliAction::Stats => run_cache_stats(args),
+            CacheCliAction::Clean {
+                scope,
+                older_than_days,
+                dry_run,
+            } => run_cache_clean(args, scope, older_than_days, dry_run),
+        };
+    }
 
     if let Some(image_path) = args.image.as_deref() {
         return run_image_decode(args, image_path);
@@ -186,6 +257,75 @@ fn execute(args: &DecodeMediaArgs) -> Result<(), String> {
     }
 
     run_voice_db_decode(args)
+}
+
+fn run_cache_stats(args: &DecodeMediaArgs) -> Result<(), String> {
+    let Some(ws) = args.workspace.as_deref() else {
+        return Err("缺少 --workspace 参数".to_owned());
+    };
+    let Some(acct) = args.account.as_deref() else {
+        return Err("缺少 --account 参数".to_owned());
+    };
+    let stats = AccountMediaCache::inspect_stats_in_workspace(ws, acct)
+        .map_err(|err| format!("统计媒体缓存失败: {err}"))?;
+    let oldest = stats
+        .oldest_modified_unix
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    let newest = stats
+        .newest_modified_unix
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    println!(
+        "[decode-media:cache-stats] account={}, total_files={}, total_bytes={}, image_files={}, image_bytes={}, audio_files={}, audio_bytes={}, other_files={}, other_bytes={}, oldest_modified_unix={oldest}, newest_modified_unix={newest}",
+        stats.account_id,
+        stats.total_files,
+        stats.total_bytes,
+        stats.image_files,
+        stats.image_bytes,
+        stats.audio_files,
+        stats.audio_bytes,
+        stats.other_files,
+        stats.other_bytes,
+    );
+    Ok(())
+}
+
+fn run_cache_clean(
+    args: &DecodeMediaArgs,
+    scope: MediaCacheCleanScope,
+    older_than_days: Option<u32>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let Some(ws) = args.workspace.as_deref() else {
+        return Err("缺少 --workspace 参数".to_owned());
+    };
+    let Some(acct) = args.account.as_deref() else {
+        return Err("缺少 --account 参数".to_owned());
+    };
+    let report = AccountMediaCache::clean_cache_in_workspace(
+        ws,
+        acct,
+        &MediaCacheCleanOptions {
+            scope,
+            older_than_days,
+            dry_run,
+        },
+    )
+    .map_err(|err| format!("清理媒体缓存失败: {err}"))?;
+    let scope_label = match scope {
+        MediaCacheCleanScope::All => "all",
+        MediaCacheCleanScope::ImagesOnly => "images_only",
+        MediaCacheCleanScope::AudioOnly => "audio_only",
+        MediaCacheCleanScope::TempFilesOnly => "temp_files_only",
+    };
+    println!(
+        "[decode-media:cache-clean] account={acct}, scope={scope_label}, dry_run={dry_run}, deleted_files={}, freed_bytes={}, skipped_files={}, remaining_files={}, remaining_bytes={}",
+        report.deleted_files,
+        report.freed_bytes,
+        report.skipped_files,
+        report.remaining_files,
+        report.remaining_bytes,
+    );
+    Ok(())
 }
 
 fn run_image_decode(args: &DecodeMediaArgs, image_path: &Path) -> Result<(), String> {
@@ -776,4 +916,9 @@ pub fn print_help() {
     println!("输出目标（二选一）:");
     println!("  --out <path>             显式输出文件（禁止覆盖源文件或写入微信源目录）");
     println!("  --workspace <dir> --account <id>  写入 accounts/<id>/media-cache/ 并哈希去重");
+    println!("缓存统计与安全清理模式（需配合 --workspace <dir> --account <id>）:");
+    println!("  --cache-stats            只读分类统计账号 media-cache/ 文件数与字节占用");
+    println!("  --cache-clean <all|images|audio|temp>  安全清理指定范围缓存文件");
+    println!("  --older-than-days <N>    仅清理修改时间早于或等于 N 天前的文件");
+    println!("  --dry-run                仅预演统计待删除文件与可释放空间，不执行实际删除");
 }

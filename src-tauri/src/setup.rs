@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use memotrace_core_crypto::{
-    DecryptAccountOptions, KeyHex, KeyMode, KeySet, OfflineV2MediaKey, decrypt_account,
+    DbDecryptOutcome, DecryptAccountOptions, KeyHex, KeyMode, KeySet, OfflineV2MediaKey,
+    decrypt_account,
 };
 use memotrace_core_db::{DiscoverConfig, SourceKind, discover_accounts};
 use memotrace_core_key::{
@@ -21,7 +22,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{self, ConfigPaths, GlobalConfig};
 pub use crate::error::{AppError, SetupErrorDto};
-use crate::viewer::ViewerState;
+use crate::fts::{FtsDecryptGuard, FtsState};
+use crate::viewer::{AccountWriteGuard, ViewerState};
 
 /// 候选账号聚合视图条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -668,14 +670,73 @@ pub fn run_initial_decrypt_with_viewer(
     run_initial_decrypt_with_paths_and_viewer(&paths, input, viewer)
 }
 
+/// 在持有目标账号 `FtsDecryptGuard` 与 `AccountWriteGuard` 双向协同写守卫下执行并行增量解密。
+pub fn run_initial_decrypt_with_viewer_and_fts(
+    input: &RunInitialDecryptInput,
+    viewer: &ViewerState,
+    fts: &FtsState,
+) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
+    let paths = config::resolve_config_paths().map_err(|msg| {
+        SetupErrorDto::new(
+            "CONFIG_ERROR",
+            msg,
+            "请检查 LOCALAPPDATA 或 USERPROFILE 环境变量配置。",
+        )
+    })?;
+    run_initial_decrypt_with_paths_and_viewer_and_fts(&paths, input, viewer, fts)
+}
+
 /// 使用指定 [`ConfigPaths`] 与 [`ViewerState`] 执行排他写锁保护下的并行增量解密。
 pub fn run_initial_decrypt_with_paths_and_viewer(
     paths: &ConfigPaths,
     input: &RunInitialDecryptInput,
     viewer: &ViewerState,
 ) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
-    validate_account_id(&input.account_id)?;
-    let _write_guard = viewer.acquire_write_guard(&input.account_id)?;
+    run_initial_decrypt_with_paths_and_states(paths, input, viewer, None)
+}
+
+/// 使用指定 [`ConfigPaths`]、[`ViewerState`] 与 [`FtsState`] 执行双向排他保护下的并行增量解密。
+pub fn run_initial_decrypt_with_paths_and_viewer_and_fts(
+    paths: &ConfigPaths,
+    input: &RunInitialDecryptInput,
+    viewer: &ViewerState,
+    fts: &FtsState,
+) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
+    run_initial_decrypt_with_paths_and_states(paths, input, viewer, Some(fts))
+}
+
+/// 固定无环锁序的账号级排他同步/解密守卫：
+/// 严格按 `FtsDecryptGuard` → `AccountWriteGuard` 顺序加锁，析构时按逆序自动释放。
+pub(crate) struct AccountExclusiveGuards {
+    // 字段声明顺序决定析构顺序：先释放 write_guard，再释放 fts_guard。
+    _write_guard: AccountWriteGuard,
+    _fts_guard: Option<FtsDecryptGuard>,
+}
+
+/// 按固定锁序获取目标账号排他守卫（先 `FtsState` 排他写守卫，再 `ViewerState` 写守卫）。
+pub(crate) fn acquire_account_exclusive_guards(
+    account_id: &str,
+    viewer: &ViewerState,
+    fts: Option<&FtsState>,
+) -> Result<AccountExclusiveGuards, AppError> {
+    validate_account_id(account_id)?;
+    let fts_guard = fts
+        .map(|state| state.acquire_decrypt_guard(account_id))
+        .transpose()?;
+    let write_guard = viewer.acquire_write_guard(account_id)?;
+    Ok(AccountExclusiveGuards {
+        _write_guard: write_guard,
+        _fts_guard: fts_guard,
+    })
+}
+
+fn run_initial_decrypt_with_paths_and_states(
+    paths: &ConfigPaths,
+    input: &RunInitialDecryptInput,
+    viewer: &ViewerState,
+    fts: Option<&FtsState>,
+) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
+    let _guards = acquire_account_exclusive_guards(&input.account_id, viewer, fts)?;
     let summary = run_initial_decrypt_with_paths(paths, input)?;
     // 解密成功后 active_account_id 已切至目标账号，确保释放可能残留的其他旧账号浏览会话。
     viewer.invalidate_all();
@@ -726,10 +787,27 @@ pub fn run_initial_decrypt_with_paths(
         )
     })?;
 
+    let (wal_dbs_merged, wal_frames_applied, entries) = summarize_decrypt_entries(summary.entries);
+
+    Ok(DecryptRunSummaryDto {
+        account_id: input.account_id.clone(),
+        target_db_dir,
+        manifest_path,
+        total_found: summary.total_found,
+        decrypted: summary.decrypted,
+        skipped: summary.skipped,
+        wal_dbs_merged,
+        wal_frames_applied,
+        entries,
+    })
+}
+
+pub(crate) fn summarize_decrypt_entries(
+    raw_entries: Vec<DbDecryptOutcome>,
+) -> (usize, usize, Vec<DecryptEntryDto>) {
     let mut wal_dbs_merged = 0_usize;
     let mut wal_frames_applied = 0_usize;
-    let entries = summary
-        .entries
+    let entries = raw_entries
         .into_iter()
         .map(|entry| {
             if !entry.skipped && entry.wal_frames_applied > 0 {
@@ -744,18 +822,7 @@ pub fn run_initial_decrypt_with_paths(
             }
         })
         .collect();
-
-    Ok(DecryptRunSummaryDto {
-        account_id: input.account_id.clone(),
-        target_db_dir,
-        manifest_path,
-        total_found: summary.total_found,
-        decrypted: summary.decrypted,
-        skipped: summary.skipped,
-        wal_dbs_merged,
-        wal_frames_applied,
-        entries,
-    })
+    (wal_dbs_merged, wal_frames_applied, entries)
 }
 
 /// 校验 `account_id` 并原子切换 `GlobalConfig.active_account_id`。
@@ -867,7 +934,7 @@ fn current_install_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
-fn validate_db_storage_dir(raw: &str) -> Result<&Path, SetupErrorDto> {
+pub(crate) fn validate_db_storage_dir(raw: &str) -> Result<&Path, SetupErrorDto> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(SetupErrorDto::new(
@@ -1054,7 +1121,7 @@ const fn db_source_kind_str(kind: SourceKind) -> &'static str {
     }
 }
 
-const fn account_source_kind_str(kind: AccountSourceKind) -> &'static str {
+pub(crate) const fn account_source_kind_str(kind: AccountSourceKind) -> &'static str {
     match kind {
         AccountSourceKind::LocalProcess => "local_process",
         AccountSourceKind::OfflineDirectory => "offline_directory",
@@ -1063,7 +1130,7 @@ const fn account_source_kind_str(kind: AccountSourceKind) -> &'static str {
     }
 }
 
-fn extract_wxid_from_account_id(account_id: &str) -> String {
+pub(crate) fn extract_wxid_from_account_id(account_id: &str) -> String {
     if account_id.starts_with("wxid_")
         && let Some((head, tail)) = account_id.rsplit_once('_')
         && tail.len() == 4
@@ -1090,7 +1157,7 @@ fn is_sqlite_main_db(path: &Path) -> bool {
     !lower.ends_with("-wal") && !lower.ends_with("-shm") && !lower.ends_with("-journal")
 }
 
-fn count_sqlite_main_dbs(dir: &Path) -> usize {
+pub(crate) fn count_sqlite_main_dbs(dir: &Path) -> usize {
     if !dir.is_dir() {
         return 0;
     }

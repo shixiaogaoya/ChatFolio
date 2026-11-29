@@ -235,6 +235,16 @@ pub struct SessionMessagePage {
     pub has_more: bool,
 }
 
+/// 围绕指定锚点消息拉取的会话上下文窗口响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessagesAround {
+    pub messages: Vec<RichMessageRecord>,
+    pub older_cursor: Option<TimelineCursor>,
+    pub has_older: bool,
+    pub has_newer: bool,
+    pub anchor_found: bool,
+}
+
 /// `media_*.db` 中语音 `SILK` 条目索引。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceBlobEntry {

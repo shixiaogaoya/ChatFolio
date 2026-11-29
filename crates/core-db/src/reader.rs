@@ -16,7 +16,7 @@ use crate::md5::{md5_hex, msg_table_name_for_session};
 use crate::model::{
     AccountProfile, AttachmentCategory, ChatSession, ContactInfo, CursorBatch, HardlinkAttachment,
     HeadImageEntry, MessageCursor, MessageRecord, RichMessageRecord, SessionMessagePage,
-    TimelineCursor, VoiceBlobEntry,
+    SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
 };
 use crate::parser::parse_message_payload;
 use crate::schema::{
@@ -412,6 +412,143 @@ impl AccountDb {
         limit: usize,
     ) -> Result<SessionMessagePage, DbError> {
         self.read_session_messages_directed(session_id, before, limit, true)
+    }
+
+    /// 围绕指定锚点 `(timestamp, local_id, shard)` 拉取同会话前 `before` 条与后 `after` 条（含锚点）升序上下文窗口。
+    pub fn get_session_messages_around(
+        &self,
+        session_id: &str,
+        anchor: &TimelineCursor,
+        before: usize,
+        after: usize,
+    ) -> Result<SessionMessagesAround, DbError> {
+        let target_lower = msg_table_name_for_session(session_id).to_ascii_lowercase();
+        let anchor_shard = anchor
+            .shard
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (mut older_or_anchor, mut newer) =
+            self.collect_session_around_sides(session_id, &target_lower, anchor, anchor_shard, before, after)?;
+
+        older_or_anchor.sort_by(|a, b| {
+            b.record
+                .timestamp
+                .cmp(&a.record.timestamp)
+                .then_with(|| b.record.local_id.cmp(&a.record.local_id))
+                .then_with(|| b.shard.cmp(&a.shard))
+        });
+
+        let anchor_found = older_or_anchor.first().is_some_and(|m| {
+            m.record.timestamp == anchor.timestamp
+                && m.record.local_id == anchor.local_id
+                && anchor_shard.is_none_or(|cs| m.shard == cs)
+        });
+
+        let max_older_len = if anchor_found {
+            before.saturating_add(1)
+        } else {
+            before
+        };
+        let has_older = older_or_anchor.len() > max_older_len;
+        older_or_anchor.truncate(max_older_len);
+        older_or_anchor.reverse();
+
+        newer.sort_by(|a, b| {
+            a.record
+                .timestamp
+                .cmp(&b.record.timestamp)
+                .then_with(|| a.record.local_id.cmp(&b.record.local_id))
+                .then_with(|| a.shard.cmp(&b.shard))
+        });
+        let has_newer = newer.len() > after;
+        newer.truncate(after);
+
+        let mut messages = older_or_anchor;
+        messages.extend(newer);
+
+        let older_cursor = if has_older {
+            messages.first().map(|m| TimelineCursor {
+                timestamp: m.record.timestamp,
+                local_id: m.record.local_id,
+                shard: Some(m.shard.clone()),
+            })
+        } else {
+            None
+        };
+
+        Ok(SessionMessagesAround {
+            messages,
+            older_cursor,
+            has_older,
+            has_newer,
+            anchor_found,
+        })
+    }
+
+    fn collect_session_around_sides(
+        &self,
+        session_id: &str,
+        target_lower: &str,
+        anchor: &TimelineCursor,
+        anchor_shard: Option<&str>,
+        before: usize,
+        after: usize,
+    ) -> Result<(Vec<RichMessageRecord>, Vec<RichMessageRecord>), DbError> {
+        let older_limit = before.saturating_add(2);
+        let newer_limit = after.saturating_add(1);
+        let mut older_or_anchor = Vec::new();
+        let mut newer = Vec::new();
+        let empty_name2id = HashMap::new();
+
+        for (shard_file, shard_path) in &self.inventory.message_shards {
+            let (shard_older, shard_newer) = self.with_cached_db(shard_path, |handle| {
+                if !handle.schemas.contains_key(target_lower) {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                handle.populate_name2id()?;
+                let Some(schema) = handle.schemas.get(target_lower) else {
+                    return Ok((Vec::new(), Vec::new()));
+                };
+                let name2id = handle.name2id.as_ref().unwrap_or(&empty_name2id);
+                let shard_key = format!("{shard_file}::{}", schema.name);
+                let include_eq_in_older = anchor_shard.is_none_or(|cs| shard_key.as_str() <= cs);
+
+                let older_rows = query_session_around_side(
+                    &handle.conn,
+                    &shard_key,
+                    schema,
+                    session_id,
+                    anchor,
+                    include_eq_in_older,
+                    true,
+                    older_limit,
+                    name2id,
+                    &self.contacts,
+                    &self.binding.wxid,
+                    &self.binding.display_name,
+                )?;
+                let newer_rows = query_session_around_side(
+                    &handle.conn,
+                    &shard_key,
+                    schema,
+                    session_id,
+                    anchor,
+                    !include_eq_in_older,
+                    false,
+                    newer_limit,
+                    name2id,
+                    &self.contacts,
+                    &self.binding.wxid,
+                    &self.binding.display_name,
+                )?;
+                Ok((older_rows, newer_rows))
+            })?;
+            older_or_anchor.extend(shard_older);
+            newer.extend(shard_newer);
+        }
+
+        Ok((older_or_anchor, newer))
     }
 
     fn read_session_messages_directed(
@@ -1213,6 +1350,87 @@ fn query_session_rows(
         None => (String::new(), Vec::new()),
     };
 
+    execute_session_msg_query(
+        conn,
+        &shard_key,
+        schema,
+        &cols,
+        session_id,
+        &where_clause,
+        &params_vec,
+        limit,
+        descending,
+        name2id,
+        contacts,
+        self_wxid,
+        self_display_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_session_around_side(
+    conn: &Connection,
+    shard_key: &str,
+    schema: &TableSchema,
+    session_id: &str,
+    anchor: &TimelineCursor,
+    include_eq: bool,
+    descending: bool,
+    limit: usize,
+    name2id: &HashMap<i64, String>,
+    contacts: &BTreeMap<String, ContactInfo>,
+    self_wxid: &str,
+    self_display_name: &str,
+) -> Result<Vec<RichMessageRecord>, DbError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let cols = build_msg_select_columns(schema)?;
+    let (ts_cmp, lid_cmp) = match (descending, include_eq) {
+        (true, true) => ("<", "<="),
+        (true, false) => ("<", "<"),
+        (false, true) => (">", ">="),
+        (false, false) => (">", ">"),
+    };
+    let where_clause = format!(
+        "WHERE ({} {ts_cmp} ?1) OR ({} = ?1 AND {} {lid_cmp} ?2)",
+        cols.ts_col, cols.ts_col, cols.local_id_col
+    );
+    let params_vec = [anchor.timestamp, anchor.local_id];
+
+    execute_session_msg_query(
+        conn,
+        shard_key,
+        schema,
+        &cols,
+        session_id,
+        &where_clause,
+        &params_vec,
+        limit,
+        descending,
+        name2id,
+        contacts,
+        self_wxid,
+        self_display_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_session_msg_query(
+    conn: &Connection,
+    shard_key: &str,
+    schema: &TableSchema,
+    cols: &MsgSelectColumns,
+    session_id: &str,
+    where_clause: &str,
+    params_vec: &[i64],
+    limit: usize,
+    descending: bool,
+    name2id: &HashMap<i64, String>,
+    contacts: &BTreeMap<String, ContactInfo>,
+    self_wxid: &str,
+    self_display_name: &str,
+) -> Result<Vec<RichMessageRecord>, DbError> {
     let order_dir = if descending { "DESC" } else { "ASC" };
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let sql = format!(
@@ -1227,7 +1445,7 @@ fn query_session_rows(
     let rows = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
         parse_msg_row(
             row,
-            &shard_key,
+            shard_key,
             session_id,
             name2id,
             contacts,

@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::MediaError;
@@ -19,6 +20,91 @@ use crate::{DecodeOutcome, MediaKind, V2_HEADER_PREFIX, WXAM_HEADER_PREFIX};
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 账号媒体缓存目录（`accounts/<account_id>/media-cache/`）只读分类统计。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheStats {
+    /// 所属账号标识。
+    pub account_id: String,
+    /// 顶层常规缓存文件总数。
+    pub total_files: usize,
+    /// 顶层常规缓存文件总字节数。
+    pub total_bytes: u64,
+    /// 图片文件数（`jpg`/`png`/`gif`/`webp`/`bmp`）。
+    pub image_files: usize,
+    /// 图片文件总字节数。
+    pub image_bytes: u64,
+    /// 语音文件数（`wav`）。
+    pub audio_files: usize,
+    /// 语音文件总字节数。
+    pub audio_bytes: u64,
+    /// 其它文件数（含 `*.tmp` 临时残余文件与未知扩展名文件）。
+    pub other_files: usize,
+    /// 其它文件总字节数。
+    pub other_bytes: u64,
+    /// 最早修改时间（Unix 秒级时间戳）。
+    pub oldest_modified_unix: Option<u64>,
+    /// 最近修改时间（Unix 秒级时间戳）。
+    pub newest_modified_unix: Option<u64>,
+}
+
+impl MediaCacheStats {
+    fn empty(account_id: &str) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            total_files: 0,
+            total_bytes: 0,
+            image_files: 0,
+            image_bytes: 0,
+            audio_files: 0,
+            audio_bytes: 0,
+            other_files: 0,
+            other_bytes: 0,
+            oldest_modified_unix: None,
+            newest_modified_unix: None,
+        }
+    }
+}
+
+/// 账号媒体缓存清理作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaCacheCleanScope {
+    /// 清理顶层全部常规缓存文件。
+    All,
+    /// 仅清理图片文件（`jpg`/`png`/`gif`/`webp`/`bmp`）。
+    ImagesOnly,
+    /// 仅清理语音文件（`wav`）。
+    AudioOnly,
+    /// 仅清理临时文件（`*.tmp`）。
+    TempFilesOnly,
+}
+
+/// 账号媒体缓存安全清理参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheCleanOptions {
+    /// 目标清理范围。
+    pub scope: MediaCacheCleanScope,
+    /// 可选仅清理修改时间不晚于 `N` 天前的文件；`None` 表示不按时间过滤。
+    pub older_than_days: Option<u32>,
+    /// 为 `true` 时仅预演统计待删除文件与字节数，不执行实际删除。
+    pub dry_run: bool,
+}
+
+/// 账号媒体缓存清理报告。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheCleanReport {
+    /// 实际删除（或 `dry_run` 预演命中）的文件数。
+    pub deleted_files: usize,
+    /// 实际释放（或 `dry_run` 预演可释放）的字节数。
+    pub freed_bytes: u64,
+    /// 因属于符号链接、重解析点、子目录或越界路径而被安全跳过的条目数。
+    pub skipped_files: usize,
+    /// 清理后（或 `dry_run` 预演保留后）仍留在缓存目录中的常规文件数。
+    pub remaining_files: usize,
+    /// 清理后（或 `dry_run` 预演保留后）仍留在缓存目录中的常规文件总字节数。
+    pub remaining_bytes: u64,
+}
+
 /// 账号隔离的本地媒体解码缓存管理器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountMediaCache {
@@ -29,19 +115,49 @@ pub struct AccountMediaCache {
 impl AccountMediaCache {
     /// 在 `<workspace_root>/accounts/<account_id>/media-cache/` 初始化账号媒体缓存。
     pub fn open(workspace_root: impl AsRef<Path>, account_id: &str) -> Result<Self, MediaError> {
+        let manager = Self::open_existing(workspace_root, account_id)?;
+        fs::create_dir_all(&manager.cache_dir).map_err(|err| {
+            MediaError::io(
+                format!("创建账号缓存目录 {}", manager.cache_dir.display()),
+                &err,
+            )
+        })?;
+        Ok(manager)
+    }
+
+    /// 绑定 `<workspace_root>/accounts/<account_id>/media-cache/` 路径但不创建目录，
+    /// 供只读统计与安全清理复用。
+    pub fn open_existing(
+        workspace_root: impl AsRef<Path>,
+        account_id: &str,
+    ) -> Result<Self, MediaError> {
         validate_account_id(account_id)?;
         let cache_dir = workspace_root
             .as_ref()
             .join("accounts")
             .join(account_id)
             .join("media-cache");
-        fs::create_dir_all(&cache_dir).map_err(|err| {
-            MediaError::io(format!("创建账号缓存目录 {}", cache_dir.display()), &err)
-        })?;
         Ok(Self {
             account_id: account_id.to_owned(),
             cache_dir,
         })
+    }
+
+    /// 只读统计指定工作区与账号下的媒体缓存占用；若 `media-cache/` 不存在则安全返回全 0 且不创建目录。
+    pub fn inspect_stats_in_workspace(
+        workspace_root: impl AsRef<Path>,
+        account_id: &str,
+    ) -> Result<MediaCacheStats, MediaError> {
+        Self::open_existing(workspace_root, account_id)?.inspect_stats()
+    }
+
+    /// 在指定工作区与账号下安全清理媒体缓存；若 `media-cache/` 不存在则返回全 0 报告且不创建目录。
+    pub fn clean_cache_in_workspace(
+        workspace_root: impl AsRef<Path>,
+        account_id: &str,
+        options: &MediaCacheCleanOptions,
+    ) -> Result<MediaCacheCleanReport, MediaError> {
+        Self::open_existing(workspace_root, account_id)?.clean_cache(options)
     }
 
     /// 返回当前账号标识。
@@ -242,6 +358,247 @@ impl AccountMediaCache {
         })?;
         Ok((bytes, mime_type))
     }
+
+    /// 只读分类统计当前账号 `media-cache/` 顶层常规文件；目录不存在时返回全 0 统计且不创建目录。
+    pub fn inspect_stats(&self) -> Result<MediaCacheStats, MediaError> {
+        let mut stats = MediaCacheStats::empty(&self.account_id);
+        let Some(canon_cache_dir) = validate_cache_dir_for_scan(&self.cache_dir)? else {
+            return Ok(stats);
+        };
+
+        let entries = fs::read_dir(&self.cache_dir).map_err(|err| {
+            MediaError::io(format!("列举缓存目录 {}", self.cache_dir.display()), &err)
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                MediaError::io(format!("读取缓存目录项 {}", self.cache_dir.display()), &err)
+            })?;
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(MediaError::io(
+                        format!("检查缓存条目 {}", path.display()),
+                        &err,
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if canonical_child_inside(&path, &canon_cache_dir).is_none() {
+                continue;
+            }
+
+            let file_bytes = meta.len();
+            stats.total_files += 1;
+            stats.total_bytes = stats.total_bytes.saturating_add(file_bytes);
+
+            let ext_lower = lowercase_extension(&path);
+            match ext_lower.as_deref() {
+                Some(ext) if is_image_ext(ext) => {
+                    stats.image_files += 1;
+                    stats.image_bytes = stats.image_bytes.saturating_add(file_bytes);
+                }
+                Some(ext) if is_audio_ext(ext) => {
+                    stats.audio_files += 1;
+                    stats.audio_bytes = stats.audio_bytes.saturating_add(file_bytes);
+                }
+                _ => {
+                    stats.other_files += 1;
+                    stats.other_bytes = stats.other_bytes.saturating_add(file_bytes);
+                }
+            }
+
+            if let Some(mod_unix) = modified_unix_secs(&meta) {
+                stats.oldest_modified_unix = Some(
+                    stats
+                        .oldest_modified_unix
+                        .map_or(mod_unix, |prev| prev.min(mod_unix)),
+                );
+                stats.newest_modified_unix = Some(
+                    stats
+                        .newest_modified_unix
+                        .map_or(mod_unix, |prev| prev.max(mod_unix)),
+                );
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// 按范围与时间条件安全清理当前账号 `media-cache/` 顶层常规文件。
+    ///
+    /// 仅遍历顶层条目，使用 `fs::symlink_metadata` 严格跳过符号链接、重解析点与子目录
+    /// 并计入 `skipped_files`，删除前二次规范化校验目标严格落在 `cache_dir` 内部。
+    pub fn clean_cache(
+        &self,
+        options: &MediaCacheCleanOptions,
+    ) -> Result<MediaCacheCleanReport, MediaError> {
+        let mut report = MediaCacheCleanReport {
+            deleted_files: 0,
+            freed_bytes: 0,
+            skipped_files: 0,
+            remaining_files: 0,
+            remaining_bytes: 0,
+        };
+        let Some(canon_cache_dir) = validate_cache_dir_for_scan(&self.cache_dir)? else {
+            return Ok(report);
+        };
+
+        let cutoff_unix = options.older_than_days.map(|days| {
+            current_unix_secs().saturating_sub(u64::from(days).saturating_mul(86_400))
+        });
+
+        let entries = fs::read_dir(&self.cache_dir).map_err(|err| {
+            MediaError::io(format!("列举缓存目录 {}", self.cache_dir.display()), &err)
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                MediaError::io(format!("读取缓存目录项 {}", self.cache_dir.display()), &err)
+            })?;
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(MediaError::io(
+                        format!("检查缓存条目 {}", path.display()),
+                        &err,
+                    ));
+                }
+            };
+
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                report.skipped_files += 1;
+                continue;
+            }
+            let Some(canon_target) = canonical_child_inside(&path, &canon_cache_dir) else {
+                report.skipped_files += 1;
+                continue;
+            };
+
+            let file_bytes = meta.len();
+            let scope_matched = matches_clean_scope(&path, options.scope);
+            let age_matched = match cutoff_unix {
+                Some(cutoff) => modified_unix_secs(&meta).is_some_and(|ts| ts <= cutoff),
+                None => true,
+            };
+
+            if !(scope_matched && age_matched) {
+                report.remaining_files += 1;
+                report.remaining_bytes = report.remaining_bytes.saturating_add(file_bytes);
+                continue;
+            }
+
+            if !options.dry_run {
+                fs::remove_file(&canon_target).map_err(|err| {
+                    MediaError::io(
+                        format!("删除缓存文件 {}", canon_target.display()),
+                        &err,
+                    )
+                })?;
+            }
+            report.deleted_files += 1;
+            report.freed_bytes = report.freed_bytes.saturating_add(file_bytes);
+        }
+
+        Ok(report)
+    }
+}
+
+fn validate_cache_dir_for_scan(cache_dir: &Path) -> Result<Option<PathBuf>, MediaError> {
+    let meta = match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(MediaError::io(
+                format!("检查缓存目录 {}", cache_dir.display()),
+                &err,
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(MediaError::Io {
+            context: format!("校验缓存目录 {}", cache_dir.display()),
+            message: "media-cache 路径不是常规目录或存在符号链接".to_owned(),
+        });
+    }
+    let canon = fs::canonicalize(cache_dir)
+        .map_err(|err| MediaError::io(format!("规范化缓存目录 {}", cache_dir.display()), &err))?;
+    Ok(Some(strip_win_verbatim_prefix(canon)))
+}
+
+fn canonical_child_inside(path: &Path, canon_cache_dir: &Path) -> Option<PathBuf> {
+    let canon_target = strip_win_verbatim_prefix(fs::canonicalize(path).ok()?);
+    let parent = canon_target.parent()?;
+    if paths_equal_normalized(parent, canon_cache_dir) && canon_target.starts_with(canon_cache_dir) {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
+fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn lowercase_extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_image_ext(ext: &str) -> bool {
+    matches!(ext, "jpg" | "png" | "gif" | "webp" | "bmp")
+}
+
+fn is_audio_ext(ext: &str) -> bool {
+    ext == "wav"
+}
+
+fn is_temp_file(path: &Path) -> bool {
+    lowercase_extension(path).as_deref() == Some("tmp")
+        || path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(".tmp"))
+}
+
+fn matches_clean_scope(path: &Path, scope: MediaCacheCleanScope) -> bool {
+    match scope {
+        MediaCacheCleanScope::All => true,
+        MediaCacheCleanScope::ImagesOnly => {
+            lowercase_extension(path).as_deref().is_some_and(is_image_ext)
+        }
+        MediaCacheCleanScope::AudioOnly => {
+            lowercase_extension(path).as_deref().is_some_and(is_audio_ext)
+        }
+        MediaCacheCleanScope::TempFilesOnly => is_temp_file(path),
+    }
+}
+
+fn modified_unix_secs(meta: &fs::Metadata) -> Option<u64> {
+    let modified = meta.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(duration.as_secs())
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn validate_cache_key_mime(cache_key: &str) -> Result<&'static str, MediaError> {

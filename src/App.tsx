@@ -20,7 +20,12 @@ import {
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
-import { ChatViewerWorkspace } from "@/components/viewer/ChatViewerWorkspace";
+import { FtsSearchWorkspace } from "@/components/search/FtsSearchWorkspace";
+import { SyncManagerWorkspace } from "@/components/sync/SyncManagerWorkspace";
+import {
+  type ChatJumpTarget,
+  ChatViewerWorkspace,
+} from "@/components/viewer/ChatViewerWorkspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -90,6 +95,18 @@ const PRIMARY_NAV: NavItem[] = [
     stage: "M2 已就绪",
   },
   {
+    id: "search",
+    label: "全文检索",
+    icon: Search,
+    stage: "M2 已就绪",
+  },
+  {
+    id: "sync",
+    label: "增量同步",
+    icon: RefreshCw,
+    stage: "M2 已就绪",
+  },
+  {
     id: "capabilities",
     label: "M0 核心底座状态",
     icon: Cpu,
@@ -98,32 +115,6 @@ const PRIMARY_NAV: NavItem[] = [
 ];
 
 const PLANNED_NAV: NavItem[] = [
-  {
-    id: "search",
-    label: "全文检索",
-    icon: Search,
-    stage: "M2 规划中",
-    slice: "add-fts-search",
-    placeholderSummary:
-      "基于独立 fts.db 的 CJK 单字与英数原词预分词检索，支持 1–2 字短词与增量追加。",
-    placeholderScope: [
-      "检索库 fts.db 与解密业务库隔离存放于账号工作目录",
-      "按消息游标增量追加索引，避免全库重建卡顿",
-    ],
-  },
-  {
-    id: "sync",
-    label: "增量同步",
-    icon: RefreshCw,
-    stage: "M2 规划中",
-    slice: "add-sync-manager",
-    placeholderSummary:
-      "日常一键增量解密刷新（含 -wal 帧解密合并）、游标推进与媒体缓存统计清理。",
-    placeholderScope: [
-      "对比页变更与运行期 -wal 提交帧，原子替换本地副本",
-      "支持按账号查看 media-cache 占用并按需清理",
-    ],
-  },
   {
     id: "export",
     label: "离线导出",
@@ -212,6 +203,10 @@ export default function App() {
     message: string;
   } | null>(null);
   const themeSaveSeqRef = useRef<number>(0);
+  const jumpNonceRef = useRef<number>(0);
+  const [pendingJumpTarget, setPendingJumpTarget] =
+    useState<ChatJumpTarget | null>(null);
+  const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState<number>(0);
 
   const loadInitialState = useCallback(async () => {
     setIsLoading(true);
@@ -332,6 +327,8 @@ export default function App() {
               }
             : latestConfig,
         );
+        setPendingJumpTarget(null);
+        setWorkspaceRefreshNonce((prev) => prev + 1);
       } catch (err) {
         setLoadError(formatIpcError(err));
       }
@@ -468,6 +465,7 @@ export default function App() {
       setFfmpegInput(normalizeOptionalInput(persisted.ffmpeg_path));
       const updatedStatus = await getAppShellStatus();
       setShellStatus(updatedStatus);
+      setWorkspaceRefreshNonce((prev) => prev + 1);
       setSaveFeedback({
         type: "success",
         message: `配置已原子保存至 ${updatedStatus.active_config_path}`,
@@ -640,12 +638,15 @@ export default function App() {
                 draftConfig?.active_account_id ??
                 null
               }
+              jumpTarget={pendingJumpTarget}
+              onJumpTargetConsumed={() => setPendingJumpTarget(null)}
+              refreshNonce={workspaceRefreshNonce}
               onNavigateToWizard={() => setActiveNav("wizard")}
             />
           </main>
         ) : (
           <main className="flex-1 overflow-y-auto p-6">
-            <div className="mx-auto max-w-4xl space-y-5">
+            <div className="mx-auto max-w-5xl space-y-5">
             {!desktopHost && (
               <div className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1033,6 +1034,42 @@ export default function App() {
                   null
                 }
                 onAccountActivated={handleAccountActivated}
+              />
+            )}
+
+            {activeNav === "search" && (
+              <FtsSearchWorkspace
+                key={workspaceRefreshNonce}
+                activeAccountId={
+                  savedConfig?.active_account_id ??
+                  draftConfig?.active_account_id ??
+                  null
+                }
+                onNavigateToWizard={() => setActiveNav("wizard")}
+                onJumpToMessage={(target) => {
+                  const nonce = ++jumpNonceRef.current;
+                  setPendingJumpTarget({
+                    ...target,
+                    nonce,
+                  });
+                  setActiveNav("chat");
+                }}
+              />
+            )}
+
+            {activeNav === "sync" && (
+              <SyncManagerWorkspace
+                activeAccountId={
+                  savedConfig?.active_account_id ??
+                  draftConfig?.active_account_id ??
+                  null
+                }
+                onNavigateToWizard={() => setActiveNav("wizard")}
+                onNavigateToSearch={() => setActiveNav("search")}
+                onNavigateToChat={() => setActiveNav("chat")}
+                onSyncCompleted={() =>
+                  setWorkspaceRefreshNonce((prev) => prev + 1)
+                }
               />
             )}
 

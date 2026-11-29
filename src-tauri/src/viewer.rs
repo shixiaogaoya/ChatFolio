@@ -878,6 +878,12 @@ pub struct ResolvedMediaDto {
     pub fallback_reason: Option<String>,
 }
 
+/// 将 `core-db` 的 [`RichMessageRecord`] 转换为剥离 `aes_key` 的 [`ViewerMessageDto`]（模块内复用别名）。
+#[must_use]
+pub(crate) fn map_record_to_viewer_dto(rich: RichMessageRecord) -> ViewerMessageDto {
+    map_rich_message_to_dto(rich)
+}
+
 /// 将 `core-db` 的 [`RichMessageRecord`] 转换为剥离 `aes_key` 的 [`ViewerMessageDto`]。
 #[must_use]
 pub fn map_rich_message_to_dto(rich: RichMessageRecord) -> ViewerMessageDto {
@@ -1940,9 +1946,91 @@ pub fn read_cached_media_bytes_with_paths(
 // 5. 内部会话打开、路径边界校验与辅助函数
 // ---------------------------------------------------------------------------
 
-fn resolve_paths_or_err() -> Result<ConfigPaths, AppError> {
+pub(crate) struct ResolvedAccountDb {
+    pub(crate) account_id: String,
+    pub(crate) workspace_dir: PathBuf,
+    pub(crate) db: AccountDb,
+    close_on_drop: bool,
+    _read_guard: AccountReadGuard,
+}
+
+impl Drop for ResolvedAccountDb {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.db.close_connections();
+        }
+    }
+}
+
+pub(crate) fn resolve_paths_or_err() -> Result<ConfigPaths, AppError> {
     config::resolve_config_paths().map_err(|msg| {
         AppError::config_error(msg, "请检查 LOCALAPPDATA 或 USERPROFILE 环境变量配置。")
+    })
+}
+
+/// 解析目标账号（优先使用显式 `account_id_override`，为空时回退 `GlobalConfig.active_account_id`）
+/// 并获取 `ViewerState` 账号只读守卫与可用 `AccountDb` 句柄。
+pub(crate) fn resolve_active_account_and_db_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    account_id_override: Option<&str>,
+    allow_system_kvcomm: bool,
+) -> Result<ResolvedAccountDb, AppError> {
+    let cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
+        AppError::config_error(
+            msg,
+            "请检查工作区 config.json 与 bootstrap.json 是否格式正确且可读写。",
+        )
+    })?;
+
+    let active_trimmed = cfg
+        .active_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let account_id = if let Some(explicit) = account_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        explicit.to_owned()
+    } else if let Some(active) = active_trimmed {
+        active.to_owned()
+    } else {
+        return Err(AppError::account_not_active());
+    };
+
+    validate_account_id(&account_id)?;
+
+    if active_trimmed == Some(account_id.as_str()) {
+        let (read_guard, handle) =
+            acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+        return Ok(ResolvedAccountDb {
+            account_id: handle.account_id,
+            workspace_dir: handle.workspace_dir,
+            db: handle.db,
+            close_on_drop: false,
+            _read_guard: read_guard,
+        });
+    }
+
+    let read_guard = state.acquire_read_guard(&account_id)?;
+    let workspace_dir = PathBuf::from(&cfg.workspace_dir);
+    let ffmpeg_path = cfg.ffmpeg_path.as_deref().map(PathBuf::from);
+    let system_kvcomm_roots = state.resolve_system_kvcomm_roots(allow_system_kvcomm);
+    let session = open_viewer_session(
+        &workspace_dir,
+        &account_id,
+        ffmpeg_path,
+        None,
+        system_kvcomm_roots,
+    )?;
+    Ok(ResolvedAccountDb {
+        account_id: session.account_id,
+        workspace_dir: session.workspace_dir,
+        db: session.db,
+        close_on_drop: true,
+        _read_guard: read_guard,
     })
 }
 
@@ -2276,7 +2364,7 @@ fn extract_wxid_from_account_id(account_id: &str) -> String {
     account_id.to_owned()
 }
 
-fn validate_non_empty_identifier<'a>(raw: &'a str, label: &str) -> Result<&'a str, AppError> {
+pub(crate) fn validate_non_empty_identifier<'a>(raw: &'a str, label: &str) -> Result<&'a str, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(AppError::invalid_argument(
