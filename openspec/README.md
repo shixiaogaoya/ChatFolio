@@ -18,7 +18,7 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0 核心底座 5 个业务切片、`init-ci`、M1 桌面壳层 2 个切片及 M2 浏览检索全部 3 个切片均已归档，后续按 M3–M4 共 5 个规划切片按序演进。
+> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0–M3 全部切片及 `fix-emoji-cache` 均已归档，后续按 M4 共 3 个规划切片按序演进。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -33,8 +33,9 @@
 | [add-chat-viewer](./changes/archive/2026-11-29-add-chat-viewer/proposal.md) | M2 浏览检索 | `message-db`、`media-decode` | 三栏聊天浏览器、`@tanstack/react-virtual` 虚拟滚动、合并转发/只读卡片渲染与媒体懒加载 | 已归档（含未实测留痕） |
 | [add-fts-search](./changes/archive/2026-11-29-add-fts-search/proposal.md) | M2 浏览检索 | `message-db` | 独立 `fts.db` + Rust 轻量 CJK 单字与英数原词预分词写入 FTS5（1–2 字短词查询与游标增量追加） | 已归档（含未实测留痕） |
 | [add-sync-manager](./changes/archive/2026-11-29-add-sync-manager/proposal.md) | M2 浏览检索 | `sqlcipher-decrypt`、`message-db`、`media-decode` | 日常一键增量刷新（含 `-wal` 合并与游标同步）及媒体缓存统计与按需清理 | 已归档（含未实测留痕） |
-| `add-html-export` | M3 离线导出 | `exporter` | 纯 `file://` 双击直开按月/JSONP `<script>` 分片 HTML 导出、内容哈希去重 `assets/`、单/多/全账号与时间筛选及媒体携带开关 | 规划中 |
-| `add-data-export` | M3 离线导出 | `exporter` | 单/多选/全账号与时间区间筛选的 Markdown 归档及带 `next_since` 增量游标的结构化 JSON 导出 | 规划中 |
+| [fix-emoji-cache](./changes/archive/2026-11-29-fix-emoji-cache/proposal.md) | M2 浏览检索 | `media-decode`、`message-db` | 修复微信 4.x 分桶表情目录探测、`EmoticonKeySpec`/`AES-128-CBC` 离线解密、MD5 多大小写/`packed_hints` 兼容及 `Thumb` 诚实降级展示 | 已归档（含未实测留痕） |
+| [add-html-export](./changes/archive/2026-11-29-add-html-export/proposal.md) | M3 离线导出 | `exporter` | 纯 `file://` 双击直开按月/JSONP `<script>` 分片 HTML 导出、内容哈希去重 `assets/`、单/多/全账号与时间筛选及媒体携带开关 | 已归档（含未实测留痕） |
+| [add-data-export](./changes/archive/2026-11-29-add-data-export/proposal.md) | M3 离线导出 | `exporter` | 单/多选/全账号与时间区间筛选的 Markdown 归档及带 `next_since` 增量游标的结构化 JSON 导出 | 已归档（含未实测留痕） |
 | `add-ffmpeg-ci` | M4 构建更新 | `media-decode` | CI 构建期下载校验 LGPL 裁剪版 `ffmpeg` 并作为 Tauri sidecar 打包 | 规划中 |
 | `add-auto-updater` | M4 构建更新 | `updater` | 集成 `tauri-plugin-updater`、minisign 验签更新、代理与手动开关设置 | 规划中 |
 | `add-release-bundle` | M4 构建更新 | `updater` | Windows NSIS 安装版 + 免安装便携版（Portable ZIP）打包与公开首发脱敏核验 | 规划中 |
