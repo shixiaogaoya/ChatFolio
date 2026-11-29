@@ -18,15 +18,15 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0 阶段底层核心能力先通过 4 个进行中的小切片推进，并规划 `init-ci` 与 M1–M4 共 15 个小切片按序演进。
+> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0 核心底座 5 个小切片（`add-db-decrypt`、`add-key-provider`、`add-message-db`、`add-media-decode`、`fix-v42-key`）已全部合入 `openspec/specs/` 并归档，后续按 `init-ci` 与 M1–M4 共 11 个规划切片按序演进。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| [add-db-decrypt](./changes/add-db-decrypt/proposal.md) | M0 核心底座 | `sqlcipher-decrypt` | `core-crypto` SQLCipher 4 并行增量解密、运行期 `-wal` 帧解密合并、原子落盘与 `decrypt` 探针 | 进行中 |
-| [add-key-provider](./changes/add-key-provider/proposal.md) | M0 核心底座 | `key-provider` | `core-key` `KeySet` 模型（单主/Per-DB/离线 V2 兜底）、只读扫 Key、HMAC 自检、DPAPI 缓存与 `providers/` `stdin`/`stdout` JSON 协议 | 进行中 |
-| [add-message-db](./changes/add-message-db/proposal.md) | M0 核心底座 | `message-db` | `core-db` 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`、Zstd/XML 解码、`Emoji`/`MergedForward`/只读卡片与游标接口 | 进行中 |
-| [add-media-decode](./changes/add-media-decode/proposal.md) | M0 核心底座 | `media-decode` | `core-media` V1/动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包降级与内嵌 SILK v3 双入口转 WAV | 进行中 |
-| [fix-v42-key](./changes/fix-v42-key/proposal.md) | M0 核心底座 | `sqlcipher-decrypt`、`key-provider` | `core-crypto` 增加 `raw_enc_key` 直解与 `passphrase` 双模式兼容，`core-key` 增加纯 `0x0410` 只读微信 4.1.10+/4.2 `Config.Cipher` 对象链规则表 | 进行中 |
+| [add-db-decrypt](./changes/archive/2026-11-29-add-db-decrypt/proposal.md) | M0 核心底座 | `sqlcipher-decrypt` | `core-crypto` SQLCipher 4 并行增量解密、运行期 `-wal` 帧解密合并、原子落盘与 `decrypt` 探针 | 已归档（含未实测留痕） |
+| [add-key-provider](./changes/archive/2026-11-29-add-key-provider/proposal.md) | M0 核心底座 | `key-provider` | `core-key` `KeySet` 模型（单主/Per-DB/离线 V2 兜底）、只读扫 Key、HMAC 自检、DPAPI 缓存与 `providers/` `stdin`/`stdout` JSON 协议 | 已归档 |
+| [add-message-db](./changes/archive/2026-11-29-add-message-db/proposal.md) | M0 核心底座 | `message-db` | `core-db` 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`、Zstd/XML 解码、`Emoji`/`MergedForward`/只读卡片与游标接口 | 已归档 |
+| [add-media-decode](./changes/archive/2026-11-29-add-media-decode/proposal.md) | M0 核心底座 | `media-decode` | `core-media` V1/动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包降级与内嵌 SILK v3 双入口转 WAV | 已归档 |
+| [fix-v42-key](./changes/archive/2026-11-29-fix-v42-key/proposal.md) | M0 核心底座 | `sqlcipher-decrypt`、`key-provider` | `core-crypto` 增加 `raw_enc_key` 直解与 `passphrase` 双模式兼容，`core-key` 增加纯 `0x0410` 只读微信 4.1.10+/4.2 `Config.Cipher` 对象链规则表 | 已归档（含未实测留痕） |
 | `init-ci` | M0 核心底座 | — | CI 自动执行 OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 规划中 |
 | `init-tauri-shell` | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与 `config.json` 持久化 | 规划中 |
 | `add-setup-wizard` | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 引导初始化界面、本机多账号切换、手动指定离线 `xwechat_files` 目录+手填密钥导入与错误诊断 | 规划中 |

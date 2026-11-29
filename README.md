@@ -75,7 +75,7 @@ workspace/
 
 - **通信方式**：通过 `stdin` 传入账号上下文 JSON，并从 `stdout` 读取单行 JSON 响应；**严禁通过命令行参数传递任何密钥**。
 - **鉴权与验真**：返回候选密钥（兼容单主密钥、Per-DB Key 映射与可选离线 V2 图片密钥）后，必须由 `core-crypto` 对目标库首页执行 HMAC-SHA512 校验，通过后才写入 `KeySet` 与 `vault.dpapi`。
-- 完整协议约束、超时与错误诊断码见 [add-key-provider/design.md](./openspec/changes/add-key-provider/design.md)。
+- 完整协议约束、超时与错误诊断码见 [add-key-provider/design.md](./openspec/changes/archive/2026-11-29-add-key-provider/design.md)。
 
 ## 项目路线图（M0–M4）
 
@@ -83,10 +83,11 @@ workspace/
 
 | 阶段 | 小切片 | 核心目标 | 当前状态 |
 | :--- | :--- | :--- | :--- |
-| **M0 核心底座** | [`add-db-decrypt`](./openspec/changes/add-db-decrypt/proposal.md) | SQLCipher 4 并行增量解密、`-wal` 帧合并与原子落盘 | 进行中 |
-| | [`add-key-provider`](./openspec/changes/add-key-provider/proposal.md) | `KeySet`、只读扫 Key、手填、DPAPI 缓存与 `providers/` 协议 | 进行中 |
-| | [`add-message-db`](./openspec/changes/add-message-db/proposal.md) | 分片库与附属库读取、Zstd/XML 解码、扩展消息卡片与游标接口 | 进行中 |
-| | [`add-media-decode`](./openspec/changes/add-media-decode/proposal.md) | V1/动态 V2 校验解密、WxAM 拆包降级与内存/文件 SILK→WAV | 进行中 |
+| **M0 核心底座** | [`add-db-decrypt`](./openspec/changes/archive/2026-11-29-add-db-decrypt/proposal.md) | SQLCipher 4 并行增量解密、`-wal` 帧合并与原子落盘 | 已归档（含未实测留痕） |
+| | [`add-key-provider`](./openspec/changes/archive/2026-11-29-add-key-provider/proposal.md) | `KeySet`、只读扫 Key、手填、DPAPI 缓存与 `providers/` 协议 | 已归档 |
+| | [`add-message-db`](./openspec/changes/archive/2026-11-29-add-message-db/proposal.md) | 分片库与附属库读取、Zstd/XML 解码、扩展消息卡片与游标接口 | 已归档 |
+| | [`add-media-decode`](./openspec/changes/archive/2026-11-29-add-media-decode/proposal.md) | V1/动态 V2 校验解密、WxAM 拆包降级与内存/文件 SILK→WAV | 已归档 |
+| | [`fix-v42-key`](./openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) | `raw_enc_key` 双模式直解与微信 4.1.10+/4.2 `Config.Cipher` 只读扫描 | 已归档（含未实测留痕） |
 | | `init-ci` | OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 规划中 |
 | **M1 桌面壳层** | `init-tauri-shell` | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程 | 规划中 |
 | | `add-setup-wizard` | 初始化引导、本机多账号切换、离线目录+手填密钥导入与诊断提示 | 规划中 |
