@@ -7,7 +7,10 @@ mod silk;
 mod silk_ffi;
 mod wxam;
 
-pub use cache::AccountMediaCache;
+pub use cache::{
+    AccountMediaCache, MediaCacheCleanOptions, MediaCacheCleanReport, MediaCacheCleanScope,
+    MediaCacheStats,
+};
 pub use error::MediaError;
 pub use image::{
     DetectedImageFormat, V1XorProbe, V2ContainerHeader, V2ImageKeySpec, batch_decrypt_v2_files,
@@ -766,6 +769,195 @@ mod tests {
                 ),
                 "非法缓存键 `{bad_key}` 必须被拦截"
             );
+        }
+    }
+
+    #[test]
+    fn media_cache_missing_dir_returns_zero_without_creating_dirs() {
+        let ws = must_ok(TempDir::new(), "创建空工作区");
+        let account_id = "wxid_synthetic_missing_cache";
+
+        let stats = must_ok(
+            AccountMediaCache::inspect_stats_in_workspace(ws.path(), account_id),
+            "空账号统计",
+        );
+        assert_eq!(stats.account_id, account_id);
+        assert_eq!(stats.total_files, 0);
+        assert_eq!(stats.total_bytes, 0);
+        assert_eq!(stats.oldest_modified_unix, None);
+        assert_eq!(stats.newest_modified_unix, None);
+        assert!(!ws.path().join("accounts").join(account_id).exists());
+
+        let clean = must_ok(
+            AccountMediaCache::clean_cache_in_workspace(
+                ws.path(),
+                account_id,
+                &MediaCacheCleanOptions {
+                    scope: MediaCacheCleanScope::All,
+                    older_than_days: None,
+                    dry_run: false,
+                },
+            ),
+            "空账号清理",
+        );
+        assert_eq!(clean.deleted_files, 0);
+        assert_eq!(clean.freed_bytes, 0);
+        assert_eq!(clean.skipped_files, 0);
+        assert!(!ws.path().join("accounts").join(account_id).exists());
+    }
+
+    fn setup_cache_boundary_fixture(
+        ws: &Path,
+        account_id: &str,
+    ) -> (AccountMediaCache, usize, Vec<std::path::PathBuf>) {
+        use std::time::{Duration, SystemTime};
+
+        let acct_dir = ws.join("accounts").join(account_id);
+        let db_dir = acct_dir.join("db");
+        must_ok(fs::create_dir_all(&db_dir), "创建 db 目录");
+        let db_file = db_dir.join("contact.db");
+        let vault_file = acct_dir.join("vault.dpapi");
+        let fts_file = acct_dir.join("fts.db");
+        must_ok(fs::write(&db_file, b"sqlite-keep"), "写入 db 文件");
+        must_ok(fs::write(&vault_file, b"vault-keep"), "写入 vault 文件");
+        must_ok(fs::write(&fts_file, b"fts-keep"), "写入 fts 文件");
+
+        let external_dir = ws.join("xwechat_files").join("wxid_synthetic_src");
+        must_ok(fs::create_dir_all(&external_dir), "创建外部受保护目录");
+        let external_file = external_dir.join("external_keep.jpg");
+        must_ok(fs::write(&external_file, b"external-keep"), "写入外部文件");
+
+        let cache = must_ok(AccountMediaCache::open(ws, account_id), "初始化媒体缓存目录");
+        let cache_dir = cache.cache_dir();
+
+        let jpg_path = cache_dir.join("img1.jpg");
+        must_ok(fs::write(&jpg_path, vec![1_u8; 100]), "写入 jpg");
+        must_ok(fs::write(cache_dir.join("img2.png"), vec![2_u8; 200]), "写入 png");
+        must_ok(fs::write(cache_dir.join("voice1.wav"), vec![3_u8; 300]), "写入 wav");
+        must_ok(fs::write(cache_dir.join(".partial.tmp"), vec![4_u8; 50]), "写入 tmp");
+        must_ok(fs::write(cache_dir.join("meta.bin"), vec![5_u8; 25]), "写入 bin");
+
+        let old_time = SystemTime::now()
+            .checked_sub(Duration::from_secs(10 * 86_400))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let jpg_handle = must_ok(
+            fs::OpenOptions::new().write(true).open(&jpg_path),
+            "打开 jpg 设置 mtime",
+        );
+        must_ok(jpg_handle.set_modified(old_time), "设置旧 mtime");
+
+        let nested_dir = cache_dir.join("nested_subdir");
+        must_ok(fs::create_dir_all(&nested_dir), "创建子目录");
+        let nested_file = nested_dir.join("inside.jpg");
+        must_ok(fs::write(&nested_file, b"nested-keep"), "写入子目录文件");
+
+        let mut expected_skipped = 1_usize;
+        let link_path = cache_dir.join("escape_link");
+        #[cfg(windows)]
+        if std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &external_dir.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            expected_skipped += 1;
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::symlink(&external_file, &link_path).is_ok() {
+            expected_skipped += 1;
+        }
+
+        let protected = vec![db_file, vault_file, fts_file, external_file, nested_file];
+        (cache, expected_skipped, protected)
+    }
+
+    #[test]
+    fn media_cache_stats_and_clean_respect_scopes_days_and_symlinks() {
+        let ws = must_ok(TempDir::new(), "创建媒体缓存清理测试工作区");
+        let (cache, expected_skipped, protected) =
+            setup_cache_boundary_fixture(ws.path(), "wxid_synthetic_cache_clean");
+        let cache_dir = cache.cache_dir();
+
+        let stats = must_ok(cache.inspect_stats(), "统计缓存分类");
+        assert_eq!(stats.total_files, 5);
+        assert_eq!(stats.total_bytes, 675);
+        assert_eq!(stats.image_files, 2);
+        assert_eq!(stats.image_bytes, 300);
+        assert_eq!(stats.audio_files, 1);
+        assert_eq!(stats.audio_bytes, 300);
+        assert_eq!(stats.other_files, 2);
+        assert_eq!(stats.other_bytes, 75);
+        assert!(stats.oldest_modified_unix <= stats.newest_modified_unix);
+
+        let dry_report = must_ok(
+            cache.clean_cache(&MediaCacheCleanOptions {
+                scope: MediaCacheCleanScope::TempFilesOnly,
+                older_than_days: None,
+                dry_run: true,
+            }),
+            "预演清理 tmp",
+        );
+        assert_eq!(dry_report.deleted_files, 1);
+        assert_eq!(dry_report.freed_bytes, 50);
+        assert_eq!(dry_report.skipped_files, expected_skipped);
+        assert_eq!(dry_report.remaining_files, 4);
+        assert!(cache_dir.join(".partial.tmp").exists());
+
+        let tmp_clean = must_ok(
+            cache.clean_cache(&MediaCacheCleanOptions {
+                scope: MediaCacheCleanScope::TempFilesOnly,
+                older_than_days: None,
+                dry_run: false,
+            }),
+            "清理 tmp",
+        );
+        assert_eq!(tmp_clean.deleted_files, 1);
+        assert!(!cache_dir.join(".partial.tmp").exists());
+
+        let old_img_clean = must_ok(
+            cache.clean_cache(&MediaCacheCleanOptions {
+                scope: MediaCacheCleanScope::ImagesOnly,
+                older_than_days: Some(7),
+                dry_run: false,
+            }),
+            "按天数清理旧图片",
+        );
+        assert_eq!(old_img_clean.deleted_files, 1);
+        assert_eq!(old_img_clean.freed_bytes, 100);
+        assert!(!cache_dir.join("img1.jpg").exists());
+        assert!(cache_dir.join("img2.png").exists());
+
+        let audio_clean = must_ok(
+            cache.clean_cache(&MediaCacheCleanOptions {
+                scope: MediaCacheCleanScope::AudioOnly,
+                older_than_days: None,
+                dry_run: false,
+            }),
+            "清理语音",
+        );
+        assert_eq!(audio_clean.deleted_files, 1);
+        assert!(!cache_dir.join("voice1.wav").exists());
+
+        let all_clean = must_ok(
+            cache.clean_cache(&MediaCacheCleanOptions {
+                scope: MediaCacheCleanScope::All,
+                older_than_days: None,
+                dry_run: false,
+            }),
+            "全量清理剩余缓存",
+        );
+        assert_eq!(all_clean.deleted_files, 2);
+        assert_eq!(all_clean.freed_bytes, 225);
+        assert_eq!(all_clean.skipped_files, expected_skipped);
+        assert_eq!(all_clean.remaining_files, 0);
+
+        for path in protected {
+            assert!(path.exists(), "受保护文件不得被清理: {}", path.display());
         }
     }
 }

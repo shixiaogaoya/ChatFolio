@@ -10,11 +10,11 @@ use memotrace_core_crypto::test_support::{
     write_synthetic_raw_key_encrypted_db,
 };
 use memotrace_core_crypto::{
-    CryptoError, DecryptAccountOptions, KeyHex, KeyMode, KeySet, KeyVerifyStatus,
+    CryptoError, DecryptAccountOptions, DecryptManifest, KeyHex, KeyMode, KeySet, KeyVerifyStatus,
     OfflineV2MediaKey, ResolvedKeyMode, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC,
-    decrypt_account, decrypt_database, verify_decrypted_sqlite_smoke, verify_first_page,
-    verify_first_page_file, verify_first_page_file_with_mode, verify_first_page_with_mode,
-    wal_path_for,
+    SyncDbChangeReason, decrypt_account, decrypt_database, inspect_account_sync_diff,
+    verify_decrypted_sqlite_smoke, verify_first_page, verify_first_page_file,
+    verify_first_page_file_with_mode, verify_first_page_with_mode, wal_path_for,
 };
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -955,4 +955,196 @@ fn smoke_fallback_rejects_orphan_pages_in_proprietary_fts_db() -> TestResult {
     });
     assert!(!leftover_smoke);
     Ok(())
+}
+
+#[test]
+fn sync_diff_preview_covers_all_reasons_and_readonly_behavior() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp
+        .path()
+        .join("xwechat_files")
+        .join("wxid_synthetic_sync")
+        .join("db_storage");
+    let workspace = tmp.path().join("workspace");
+
+    let master_key = KeyHex::from_hex(MASTER_HEX)?;
+    let msg_key = KeyHex::from_hex(ALT_HEX)?;
+
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("contact/contact.db"),
+        &master_key,
+        [0x11_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'contact_v1');",
+        ],
+    )?;
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("message/message_0.db"),
+        &msg_key,
+        [0x22_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'message_v1');",
+        ],
+    )?;
+
+    let mut key_set = KeySet::with_master_key(master_key.clone());
+    key_set.insert_db_key("message/message_0.db", msg_key.clone());
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_sync");
+
+    // 1. 首次预检：纯只读，不创建账号目录或 manifest，全部识别为 NewDb
+    let first_diff = inspect_account_sync_diff(&opts)?;
+    assert!(!first_diff.manifest_exists);
+    assert_eq!(first_diff.last_synced_unix, None);
+    assert_eq!(first_diff.total_source_dbs, 2);
+    assert_eq!(first_diff.unchanged_dbs, 0);
+    assert_eq!(first_diff.pending_wal_dbs, 0);
+    assert_eq!(first_diff.changed_dbs.len(), 2);
+    assert_eq!(first_diff.changed_dbs[0].reason, SyncDbChangeReason::NewDb);
+    assert_eq!(first_diff.changed_dbs[1].reason, SyncDbChangeReason::NewDb);
+    assert!(!opts.account_dir.exists());
+    assert!(!opts.target_db_dir().exists());
+    assert!(!opts.manifest_path().exists());
+
+    // 2. 首次解密后，manifest 记录 last_synced_unix，再次预检无变更
+    let first_summary = decrypt_account(&opts, &key_set)?;
+    assert_eq!(first_summary.decrypted, 2);
+    let saved_manifest = DecryptManifest::load_or_default(&opts.manifest_path())?;
+    assert!(saved_manifest.last_synced_unix.is_some());
+
+    let clean_diff = inspect_account_sync_diff(&opts)?;
+    assert!(clean_diff.manifest_exists);
+    assert_eq!(clean_diff.last_synced_unix, saved_manifest.last_synced_unix);
+    assert_eq!(clean_diff.unchanged_dbs, 2);
+    assert_eq!(clean_diff.changed_dbs, []);
+
+    // 3. 删除目标库 -> TargetMissing；恢复后再追加 -wal -> WalModified
+    fs::remove_file(opts.target_db_dir().join("contact/contact.db"))?;
+    let missing_diff = inspect_account_sync_diff(&opts)?;
+    assert_eq!(missing_diff.unchanged_dbs, 1);
+    assert_eq!(missing_diff.changed_dbs.len(), 1);
+    assert_eq!(missing_diff.changed_dbs[0].reason, SyncDbChangeReason::TargetMissing);
+
+    decrypt_account(&opts, &key_set)?;
+    let wal_frames = build_msg_wal_frames(&scratch, "msg_wal_diff.sqlite", "message_v2_wal")?;
+    let wal_bytes = build_encrypted_wal(&msg_key, &[0x22_u8; 16], (11, 22), 1, false, &wal_frames)?;
+    fs::write(wal_path_for(&db_storage.join("message/message_0.db")), &wal_bytes)?;
+
+    let wal_diff = inspect_account_sync_diff(&opts)?;
+    assert_eq!(wal_diff.pending_wal_dbs, 1);
+    assert_eq!(wal_diff.changed_dbs[0].reason, SyncDbChangeReason::WalModified);
+    assert!(wal_diff.changed_dbs[0].source_wal_bytes > 0);
+    Ok(())
+}
+
+#[test]
+fn sync_diff_preview_detects_db_modified_db_and_wal_and_legacy_manifest() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp
+        .path()
+        .join("xwechat_files")
+        .join("wxid_synthetic_sync2")
+        .join("db_storage");
+    let workspace = tmp.path().join("workspace");
+    let master_key = KeyHex::from_hex(MASTER_HEX)?;
+    let key_set = KeySet::with_master_key(master_key.clone());
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_sync2");
+
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("contact/contact.db"),
+        &master_key,
+        [0x11_u8; 16],
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);"],
+    )?;
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("session/session.db"),
+        &master_key,
+        [0x31_u8; 16],
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);"],
+    )?;
+    decrypt_account(&opts, &key_set)?;
+
+    // contact 同时修改主库与 -wal -> DbAndWalModified；session 仅改主库 -> DbModified
+    let scratch_v2 = scratch.join("v2");
+    fs::create_dir_all(&scratch_v2)?;
+    write_synthetic_encrypted_db(
+        &scratch_v2,
+        &db_storage.join("contact/contact.db"),
+        &master_key,
+        [0x19_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'contact_v2_main_db_updated');",
+        ],
+    )?;
+    let wal_frames = build_msg_wal_frames(&scratch_v2, "contact_wal.sqlite", "contact_wal_row")?;
+    let contact_wal = build_encrypted_wal(&master_key, &[0x19_u8; 16], (33, 44), 1, false, &wal_frames)?;
+    fs::write(wal_path_for(&db_storage.join("contact/contact.db")), contact_wal)?;
+
+    write_synthetic_encrypted_db(
+        &scratch_v2,
+        &db_storage.join("session/session.db"),
+        &master_key,
+        [0x32_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'session_v2_only_db_changed_payload');",
+        ],
+    )?;
+
+    let diff = inspect_account_sync_diff(&opts)?;
+    assert_eq!(diff.total_source_dbs, 2);
+    assert_eq!(diff.unchanged_dbs, 0);
+    assert_eq!(diff.pending_wal_dbs, 1);
+    assert_eq!(diff.changed_dbs[0].reason, SyncDbChangeReason::DbAndWalModified);
+    assert_eq!(diff.changed_dbs[1].reason, SyncDbChangeReason::DbModified);
+
+    // 旧版不含 last_synced_unix 的 manifest.json 必须兼容读取为 None
+    let legacy_json = serde_json::json!({ "schema_version": 1, "entries": {} }).to_string();
+    let legacy_manifest_path = tmp.path().join("legacy_manifest.json");
+    fs::write(&legacy_manifest_path, legacy_json)?;
+    let loaded_legacy = DecryptManifest::load_or_default(&legacy_manifest_path)?;
+    assert_eq!(loaded_legacy.schema_version, 1);
+    assert_eq!(loaded_legacy.last_synced_unix, None);
+    assert_eq!(
+        serde_json::to_string(&SyncDbChangeReason::DbAndWalModified)?,
+        "\"db_and_wal_modified\""
+    );
+    Ok(())
+}
+
+fn build_msg_wal_frames(
+    scratch: &Path,
+    file_name: &str,
+    row_label: &str,
+) -> Result<Vec<SyntheticWalFrame>, CryptoError> {
+    let insert_sql = format!("INSERT INTO items VALUES (1, '{row_label}');");
+    let updated = build_plaintext_sqlite_with_reserve(
+        scratch,
+        file_name,
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            &insert_sql,
+        ],
+    )?;
+    let total_pages = u32::try_from(updated.len() / SQLCIPHER4_PAGE_SIZE).unwrap_or(1);
+    Ok((1..=total_pages)
+        .map(|p| {
+            let start = usize::try_from(p - 1).unwrap_or(0) * SQLCIPHER4_PAGE_SIZE;
+            SyntheticWalFrame {
+                pgno: p,
+                db_size: if p == total_pages { total_pages } else { 0 },
+                plain_page: updated[start..start + SQLCIPHER4_PAGE_SIZE].to_vec(),
+            }
+        })
+        .collect())
 }

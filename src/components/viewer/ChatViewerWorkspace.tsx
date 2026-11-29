@@ -31,6 +31,7 @@ import {
   BlobUrlPool,
   getContactAvatar,
   getSessionMessages,
+  getSessionMessagesAround,
   getViewerAccountContext,
   listViewerSessions,
   MediaLoadQueue,
@@ -45,9 +46,20 @@ import {
   type ViewerSessionDto,
 } from "@/lib/tauri";
 
+export interface ChatJumpTarget {
+  sessionId: string;
+  timestamp: number;
+  localId: number;
+  shard: string;
+  nonce: number;
+}
+
 export interface ChatViewerWorkspaceProps {
   activeAccountId: string | null;
   onNavigateToWizard: () => void;
+  jumpTarget?: ChatJumpTarget | null;
+  onJumpTargetConsumed?: () => void;
+  refreshNonce?: number;
 }
 
 const MESSAGE_PAGE_SIZE = 25;
@@ -65,6 +77,9 @@ const INITIAL_VOICE_STATE: VoicePlaybackState = {
 export function ChatViewerWorkspace({
   activeAccountId,
   onNavigateToWizard,
+  jumpTarget = null,
+  onJumpTargetConsumed,
+  refreshNonce,
 }: ChatViewerWorkspaceProps) {
   const avatarPool = useMemo(() => new BlobUrlPool(256), []);
   const messageMediaPool = useMemo(() => new BlobUrlPool(160), []);
@@ -109,12 +124,36 @@ export function ChatViewerWorkspace({
   );
 
   const [messages, setMessages] = useState<ViewerMessageDto[]>([]);
+  const messagesRef = useRef<ViewerMessageDto[]>(messages);
+  messagesRef.current = messages;
   const [hasMore, setHasMore] = useState(false);
+  const [hasNewer, setHasNewer] = useState(false);
   const nextCursorRef = useRef<TimelineCursor | null>(null);
   const [isLoadingInitialMessages, setIsLoadingInitialMessages] =
     useState(false);
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState(false);
+  const [isLoadingNewerMessages, setIsLoadingNewerMessages] = useState(false);
+  const isLoadingNewerLockRef = useRef(false);
   const [messagesError, setMessagesError] = useState<AppError | null>(null);
+  const [highlightedAnchor, setHighlightedAnchor] = useState<{
+    timestamp: number;
+    localId: number;
+    shard: string;
+    nonce: number;
+  } | null>(null);
+  const [anchorNotFoundNotice, setAnchorNotFoundNotice] = useState(false);
+
+  const pendingJumpTargetRef = useRef<ChatJumpTarget | null | undefined>(
+    jumpTarget,
+  );
+  pendingJumpTargetRef.current = jumpTarget;
+  const consumedJumpNonceRef = useRef<number | null>(null);
+  const skipInitialLoadSessionRef = useRef<string | null>(null);
+  const prevViewerDepsRef = useRef<{
+    sessionId: string | null;
+    accountContext: ViewerAccountContextDto | null;
+  }>({ sessionId: null, accountContext: null });
+  const prevRefreshNonceRef = useRef<number | undefined>(refreshNonce);
 
   const [voiceState, setVoiceState] =
     useState<VoicePlaybackState>(INITIAL_VOICE_STATE);
@@ -217,6 +256,10 @@ export function ChatViewerWorkspace({
       }
       setSessions(list);
       setSelectedSessionId((prev) => {
+        const pendingJump = pendingJumpTargetRef.current;
+        if (pendingJump && pendingJump.nonce !== consumedJumpNonceRef.current) {
+          return pendingJump.sessionId;
+        }
         if (prev && list.some((item) => item.session_id === prev)) {
           return prev;
         }
@@ -258,6 +301,10 @@ export function ChatViewerWorkspace({
     setMessages([]);
     nextCursorRef.current = null;
     setHasMore(false);
+    setHasNewer(false);
+    setHighlightedAnchor(null);
+    setAnchorNotFoundNotice(false);
+    skipInitialLoadSessionRef.current = null;
 
     void loadContextAndSessions();
   }, [
@@ -269,8 +316,39 @@ export function ChatViewerWorkspace({
     stopAndCleanupVoice,
   ]);
 
+  // 外部刷新信号（如完成解密或配置保存后）重新同步上下文与会话
+  useEffect(() => {
+    if (
+      refreshNonce === undefined ||
+      refreshNonce === prevRefreshNonceRef.current
+    ) {
+      return;
+    }
+    prevRefreshNonceRef.current = refreshNonce;
+    const nextGen = mediaQueue.bumpGeneration();
+    accountGenRef.current = nextGen;
+    setAccountGeneration(nextGen);
+    sessionGenRef.current += 1;
+    avatarInFlightRef.current.clear();
+    imageInFlightRef.current.clear();
+    avatarPool.clear();
+    messageMediaPool.clear();
+    missingAvatarsRef.current.clear();
+    resolvedMediaCacheRef.current.clear();
+    stopAndCleanupVoice();
+    void loadContextAndSessions();
+  }, [
+    refreshNonce,
+    avatarPool,
+    loadContextAndSessions,
+    mediaQueue,
+    messageMediaPool,
+    stopAndCleanupVoice,
+  ]);
+
   const loadInitialSessionMessages = useCallback(
     async (sessionId: string) => {
+      sessionGenRef.current += 1;
       const capturedAccGen = accountGenRef.current;
       const capturedSessionGen = sessionGenRef.current;
       setIsLoadingInitialMessages(true);
@@ -278,6 +356,9 @@ export function ChatViewerWorkspace({
       setMessages([]);
       nextCursorRef.current = null;
       setHasMore(false);
+      setHasNewer(false);
+      setHighlightedAnchor(null);
+      setAnchorNotFoundNotice(false);
 
       try {
         const page = await getSessionMessages({
@@ -319,8 +400,123 @@ export function ChatViewerWorkspace({
     [],
   );
 
+  const loadSessionMessagesAround = useCallback(
+    async (target: ChatJumpTarget) => {
+      sessionGenRef.current += 1;
+      const capturedAccGen = accountGenRef.current;
+      const capturedSessionGen = sessionGenRef.current;
+      imageInFlightRef.current.clear();
+      messageMediaPool.clear();
+      stopAndCleanupVoice();
+      setDetailModal(null);
+
+      setIsLoadingInitialMessages(true);
+      setMessagesError(null);
+      setMessages([]);
+      nextCursorRef.current = null;
+      setHasMore(false);
+      setHasNewer(false);
+      setAnchorNotFoundNotice(false);
+
+      try {
+        const res = await getSessionMessagesAround({
+          session_id: target.sessionId,
+          anchor: {
+            timestamp: target.timestamp,
+            local_id: target.localId,
+            shard: target.shard,
+          },
+          before: 20,
+          after: 20,
+        });
+        if (
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        setMessages(res.messages);
+        nextCursorRef.current = res.older_cursor;
+        setHasMore(res.has_older);
+        setHasNewer(res.has_newer);
+        setAnchorNotFoundNotice(!res.anchor_found);
+        setHighlightedAnchor({
+          timestamp: target.timestamp,
+          localId: target.localId,
+          shard: target.shard,
+          nonce: target.nonce,
+        });
+      } catch (err) {
+        if (
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        const parsed = parseAppError(err);
+        setMessagesError(parsed);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          setBusyBannerError(parsed);
+        }
+      } finally {
+        if (
+          capturedAccGen === accountGenRef.current &&
+          capturedSessionGen === sessionGenRef.current
+        ) {
+          setIsLoadingInitialMessages(false);
+        }
+      }
+    },
+    [messageMediaPool, stopAndCleanupVoice],
+  );
+
+  // 响应检索跳转锚点（声明在会话加载 effect 之前，确保优先拦截重复初始拉取）
+  useEffect(() => {
+    if (!jumpTarget || !accountContext) {
+      return;
+    }
+    if (jumpTarget.nonce === consumedJumpNonceRef.current) {
+      return;
+    }
+    consumedJumpNonceRef.current = jumpTarget.nonce;
+
+    const willSessionEffectRun =
+      selectedSessionId !== jumpTarget.sessionId ||
+      prevViewerDepsRef.current.sessionId !== selectedSessionId ||
+      prevViewerDepsRef.current.accountContext !== accountContext;
+    if (willSessionEffectRun) {
+      skipInitialLoadSessionRef.current = jumpTarget.sessionId;
+    }
+    if (selectedSessionId !== jumpTarget.sessionId) {
+      setSelectedSessionId(jumpTarget.sessionId);
+    }
+    void loadSessionMessagesAround(jumpTarget);
+    onJumpTargetConsumed?.();
+  }, [
+    accountContext,
+    jumpTarget,
+    selectedSessionId,
+    loadSessionMessagesAround,
+    onJumpTargetConsumed,
+  ]);
+
   // 切换会话时回收旧会话媒体 Blob URL、丢弃过期请求并停止音频播放
   useEffect(() => {
+    prevViewerDepsRef.current = {
+      sessionId: selectedSessionId,
+      accountContext,
+    };
+
+    if (
+      selectedSessionId &&
+      accountContext &&
+      skipInitialLoadSessionRef.current === selectedSessionId
+    ) {
+      skipInitialLoadSessionRef.current = null;
+      return;
+    }
+    skipInitialLoadSessionRef.current = null;
+
     sessionGenRef.current += 1;
     imageInFlightRef.current.clear();
     messageMediaPool.clear();
@@ -331,6 +527,9 @@ export function ChatViewerWorkspace({
       setMessages([]);
       nextCursorRef.current = null;
       setHasMore(false);
+      setHasNewer(false);
+      setHighlightedAnchor(null);
+      setAnchorNotFoundNotice(false);
       setMessagesError(null);
       return;
     }
@@ -401,6 +600,76 @@ export function ChatViewerWorkspace({
       }
     }
   }, [selectedSessionId, hasMore]);
+
+  const handleLoadNewerMessages = useCallback(async (): Promise<boolean> => {
+    if (!selectedSessionId || !hasNewer || isLoadingNewerLockRef.current) {
+      return false;
+    }
+    const lastMsg = messagesRef.current[messagesRef.current.length - 1];
+    if (!lastMsg) {
+      return false;
+    }
+
+    isLoadingNewerLockRef.current = true;
+    const capturedAccGen = accountGenRef.current;
+    const capturedSessionGen = sessionGenRef.current;
+    setIsLoadingNewerMessages(true);
+    setMessagesError(null);
+
+    try {
+      const page = await getSessionMessagesAround({
+        session_id: selectedSessionId,
+        anchor: {
+          timestamp: lastMsg.timestamp,
+          local_id: lastMsg.local_id,
+          shard: lastMsg.shard,
+        },
+        before: 0,
+        after: MESSAGE_PAGE_SIZE,
+      });
+      if (
+        capturedAccGen !== accountGenRef.current ||
+        capturedSessionGen !== sessionGenRef.current
+      ) {
+        return false;
+      }
+
+      let appendedCount = 0;
+      setMessages((prev) => {
+        if (page.messages.length === 0) {
+          return prev;
+        }
+        const existingKeys = new Set(prev.map(getViewerMessageKey));
+        const uniqueNewer = page.messages.filter(
+          (item) => !existingKeys.has(getViewerMessageKey(item)),
+        );
+        appendedCount = uniqueNewer.length;
+        return uniqueNewer.length > 0 ? [...prev, ...uniqueNewer] : prev;
+      });
+      setHasNewer(page.has_newer);
+      return appendedCount > 0;
+    } catch (err) {
+      if (
+        capturedAccGen === accountGenRef.current &&
+        capturedSessionGen === sessionGenRef.current
+      ) {
+        const parsed = parseAppError(err);
+        setMessagesError(parsed);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          setBusyBannerError(parsed);
+        }
+      }
+      return false;
+    } finally {
+      isLoadingNewerLockRef.current = false;
+      if (
+        capturedAccGen === accountGenRef.current &&
+        capturedSessionGen === sessionGenRef.current
+      ) {
+        setIsLoadingNewerMessages(false);
+      }
+    }
+  }, [selectedSessionId, hasNewer]);
 
   const handleRefreshSessions = useCallback(async () => {
     const capturedAccGen = accountGenRef.current;
@@ -710,10 +979,23 @@ export function ChatViewerWorkspace({
     [stopAndCleanupVoice, voiceState.activeKey, voiceState.isPlaying],
   );
 
-  const selectedSession = useMemo(
-    () => sessions.find((item) => item.session_id === selectedSessionId) ?? null,
-    [sessions, selectedSessionId],
-  );
+  const selectedSession = useMemo(() => {
+    const found = sessions.find((item) => item.session_id === selectedSessionId);
+    if (found) {
+      return found;
+    }
+    if (selectedSessionId) {
+      return {
+        session_id: selectedSessionId,
+        title: selectedSessionId,
+        is_group: selectedSessionId.endsWith("@chatroom"),
+        last_timestamp: 0,
+        last_message_preview: null,
+        has_avatar: false,
+      } satisfies ViewerSessionDto;
+    }
+    return null;
+  }, [sessions, selectedSessionId]);
 
   // 无激活账号或明文数据库缺失空态
   if (
@@ -890,8 +1172,12 @@ export function ChatViewerWorkspace({
           session={selectedSession}
           messages={messages}
           hasMore={hasMore}
+          hasNewer={hasNewer}
           isLoadingInitial={isLoadingInitialMessages}
           isLoadingOlder={isLoadingOlderMessages}
+          isLoadingNewer={isLoadingNewerMessages}
+          highlightedAnchor={highlightedAnchor}
+          anchorNotFoundNotice={anchorNotFoundNotice}
           loadError={messagesError}
           mediaLoader={mediaLoader}
           avatarPool={avatarPool}
@@ -899,6 +1185,12 @@ export function ChatViewerWorkspace({
           accountGeneration={accountGeneration}
           voiceState={voiceState}
           onLoadOlder={handleLoadOlderMessages}
+          onLoadNewer={handleLoadNewerMessages}
+          onReturnToLatest={() => {
+            if (selectedSessionId) {
+              void loadInitialSessionMessages(selectedSessionId);
+            }
+          }}
           onRefreshSession={() => {
             if (selectedSessionId) {
               void loadInitialSessionMessages(selectedSessionId);

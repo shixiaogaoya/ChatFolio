@@ -2,6 +2,7 @@
 
 mod cmd_decode_media;
 mod cmd_decrypt;
+mod cmd_fts;
 mod cmd_inspect_db;
 mod cmd_scan_key;
 
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         Some("decrypt") => cmd_decrypt::run(&args[1..]),
         Some("scan-key") => cmd_scan_key::run(&args[1..]),
         Some("inspect-db") => cmd_inspect_db::run(&args[1..]),
+        Some("fts") => cmd_fts::run(&args[1..]),
         Some("decode-media") => cmd_decode_media::run(&args[1..]),
         Some("--help" | "-h" | "help") => {
             print_help();
@@ -85,9 +87,10 @@ fn print_doctor() {
 fn print_help() {
     println!("用法: memotrace-cli <子命令> [选项]");
     println!("  doctor        输出 5 个核心 crate 协议基线、红线状态与 M0 能力就绪汇总");
-    println!("  decrypt       SQLCipher 4 并行增量解密与 -wal 帧合并（add-db-decrypt）");
+    println!("  decrypt       SQLCipher 4 并行增量解密、-wal 帧合并与 --dry-run 差异预检");
     println!("  scan-key      只读内存扫描 / 手动导入 / 外部 KeyProvider / DPAPI 保险库（add-key-provider）");
     println!("  inspect-db    多账号只读探测、数据库巡检与合成账号演示（add-message-db）");
-    println!("  decode-media  V1/V2 图片解密、WxAM 拆包降级与 SILK v3 转 WAV（add-media-decode）");
+    println!("  fts           独立 fts.db 全文检索索引构建、状态查询、短词检索与演示（add-fts-search）");
+    println!("  decode-media  V1/V2 图片解密、WxAM 拆包降级、SILK 转 WAV 与媒体缓存统计清理");
     println!("  help          显示帮助信息");
 }

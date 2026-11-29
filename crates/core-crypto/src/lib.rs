@@ -19,7 +19,8 @@ pub use key::{
 };
 pub use pipeline::{
     DbDecryptOutcome, DecryptAccountOptions, DecryptDbStats, DecryptManifest, DecryptSummary,
-    ManifestEntry, decrypt_account, decrypt_database, verify_decrypted_sqlite_smoke, wal_path_for,
+    ManifestEntry, SyncDbChangeReason, SyncDbDiffItem, SyncDiffPreview, decrypt_account,
+    decrypt_database, inspect_account_sync_diff, verify_decrypted_sqlite_smoke, wal_path_for,
 };
 pub use wal::{
     WAL_FORMAT_VERSION, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE,

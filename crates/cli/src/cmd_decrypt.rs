@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use memotrace_core_crypto::{
-    DecryptAccountOptions, KeyHex, KeySet, OfflineV2MediaKey, decrypt_account,
+    DecryptAccountOptions, KeyHex, KeySet, OfflineV2MediaKey, SyncDbChangeReason, decrypt_account,
+    inspect_account_sync_diff,
 };
 use memotrace_core_key::{
     load_and_verify_vault, read_secret_all_from_stdin, read_secret_line_from_stdin,
@@ -27,6 +28,7 @@ struct DecryptArgs {
     account: Option<String>,
     key_source: Option<DecryptKeySource>,
     force: bool,
+    dry_run: bool,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -95,6 +97,9 @@ fn parse_args(args: &[String]) -> Result<DecryptArgs, String> {
             "--force" => {
                 out.force = true;
             }
+            "--dry-run" => {
+                out.dry_run = true;
+            }
             other => return Err(format!("未知参数 `{other}`")),
         }
         idx += 1;
@@ -109,9 +114,10 @@ fn parse_args(args: &[String]) -> Result<DecryptArgs, String> {
     if out.account.is_none() {
         return Err("必须指定 --account <account_id>".to_owned());
     }
-    if out.key_source.is_none() {
+    if !out.dry_run && out.key_source.is_none() {
         return Err(
-            "必须提供 --key-stdin、--keyset-stdin 或 --use-vault".to_owned(),
+            "必须提供 --key-stdin、--keyset-stdin 或 --use-vault（或使用 --dry-run 执行无密钥预检）"
+                .to_owned(),
         );
     }
 
@@ -142,10 +148,15 @@ fn execute(args: &DecryptArgs) -> Result<(), String> {
 
     validate_account_id(account).map_err(|err| format!("账号标识校验失败: {err}"))?;
     validate_workspace_differs_from_source(source, workspace)?;
-    let key_set = load_key_set(args, source, workspace, account)?;
 
     let mut options = DecryptAccountOptions::for_workspace(source, workspace, account);
     options.force_full = args.force;
+
+    if args.dry_run {
+        return execute_dry_run(&options, account, source);
+    }
+
+    let key_set = load_key_set(args, source, workspace, account)?;
 
     let master_fp = key_set
         .master_key
@@ -194,6 +205,50 @@ fn execute(args: &DecryptArgs) -> Result<(), String> {
     }
 
     println!("[decrypt] 增量清单: {}", options.manifest_path().display());
+    Ok(())
+}
+
+fn execute_dry_run(
+    options: &DecryptAccountOptions,
+    account: &str,
+    source: &Path,
+) -> Result<(), String> {
+    let preview = inspect_account_sync_diff(options)
+        .map_err(|err| format!("[decrypt:dry-run] 只读增量预检失败: {err}"))?;
+    let last_synced = preview
+        .last_synced_unix
+        .map_or_else(|| "none".to_owned(), |ts| ts.to_string());
+
+    println!("[decrypt:dry-run] 账号: {account}");
+    println!("[decrypt:dry-run] 只读源目录: {}", source.display());
+    println!(
+        "[decrypt:dry-run] 目标明文库: {}",
+        options.target_db_dir().display()
+    );
+    println!(
+        "[decrypt:dry-run] 清单状态: manifest_exists={}, last_synced_unix={last_synced}",
+        preview.manifest_exists
+    );
+    println!(
+        "[decrypt:dry-run] 预检汇总: total_source_dbs={}, unchanged_dbs={}, changed_dbs={}, pending_wal_dbs={}",
+        preview.total_source_dbs,
+        preview.unchanged_dbs,
+        preview.changed_dbs.len(),
+        preview.pending_wal_dbs
+    );
+    for item in &preview.changed_dbs {
+        let reason_label = match item.reason {
+            SyncDbChangeReason::NewDb => "new_db",
+            SyncDbChangeReason::TargetMissing => "target_missing",
+            SyncDbChangeReason::DbModified => "db_modified",
+            SyncDbChangeReason::WalModified => "wal_modified",
+            SyncDbChangeReason::DbAndWalModified => "db_and_wal_modified",
+        };
+        println!(
+            "  [DIFF] {} -> reason={reason_label}, source_db_bytes={}, source_wal_bytes={}",
+            item.relative_path, item.source_db_bytes, item.source_wal_bytes
+        );
+    }
     Ok(())
 }
 
@@ -256,4 +311,5 @@ pub fn print_help() {
     println!("  --keyset-stdin               通过无回显终端/标准输入提供 KeySet JSON");
     println!("  --use-vault                  从 accounts/<account_id>/vault.dpapi 加载并复验后解密");
     println!("  --force                      忽略增量清单，全量重新解密");
+    println!("  --dry-run                    纯只读扫描源库与 manifest.json 输出增量差异摘要（无需密钥）");
 }

@@ -733,3 +733,143 @@ fn cli_rejects_output_overwrite_wechat_source_and_cli_plaintext_keys() {
         assert_no_plaintext_secret_leak(&combined_output(&out), &[SYNTH_MASTER_HEX]);
     }
 }
+
+#[test]
+fn cli_decrypt_dry_run_sync_diff_preview() {
+    let tmp = must_ok(TempDir::new(), "创建 decrypt dry-run 测试目录");
+    let (db_storage, workspace, keyset_json, _, _) =
+        setup_synthetic_encrypted_db_storage(tmp.path());
+
+    let db_storage_s = db_storage.to_string_lossy().into_owned();
+    let workspace_s = workspace.to_string_lossy().into_owned();
+    let account_id = "wxid_synthetic_cli_sync";
+
+    let dry_before = run_cli(&[
+        "decrypt",
+        "--source",
+        &db_storage_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        account_id,
+        "--dry-run",
+    ]);
+    assert!(dry_before.status.success(), "{}", combined_output(&dry_before));
+    let dry_before_text = combined_output(&dry_before);
+    assert!(dry_before_text.contains("manifest_exists=false, last_synced_unix=none"));
+    assert!(dry_before_text.contains("total_source_dbs=2, unchanged_dbs=0, changed_dbs=2, pending_wal_dbs=1"));
+    assert!(dry_before_text.contains("contact/contact.db -> reason=new_db"));
+    assert!(dry_before_text.contains("message/message_0.db -> reason=new_db"));
+    assert!(!workspace.join("accounts").join(account_id).exists());
+
+    let dec = run_cli_with_stdin(
+        &[
+            "decrypt",
+            "--source",
+            &db_storage_s,
+            "--workspace",
+            &workspace_s,
+            "--account",
+            account_id,
+            "--keyset-stdin",
+        ],
+        &keyset_json,
+    );
+    assert!(dec.status.success(), "{}", combined_output(&dec));
+
+    let dry_after = run_cli(&[
+        "decrypt",
+        "--source",
+        &db_storage_s,
+        "--workspace",
+        &workspace_s,
+        "--account",
+        account_id,
+        "--dry-run",
+    ]);
+    assert!(dry_after.status.success(), "{}", combined_output(&dry_after));
+    let dry_after_text = combined_output(&dry_after);
+    assert!(dry_after_text.contains("manifest_exists=true"));
+    assert!(!dry_after_text.contains("last_synced_unix=none"));
+    assert!(dry_after_text.contains("total_source_dbs=2, unchanged_dbs=2, changed_dbs=0, pending_wal_dbs=0"));
+}
+
+#[test]
+fn cli_decode_media_cache_stats_and_clean() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = must_ok(TempDir::new(), "创建媒体缓存 CLI 测试目录");
+    let workspace = tmp.path().join("workspace");
+    let workspace_s = workspace.to_string_lossy().into_owned();
+    let account_id = "wxid_synthetic_cli_cache";
+
+    let stats_empty = run_cli(&[
+        "decode-media",
+        "--cache-stats",
+        "--workspace",
+        &workspace_s,
+        "--account",
+        account_id,
+    ]);
+    assert!(stats_empty.status.success(), "{}", combined_output(&stats_empty));
+    assert!(combined_output(&stats_empty).contains("total_files=0, total_bytes=0"));
+    assert!(!workspace.join("accounts").join(account_id).join("media-cache").exists());
+
+    let cache_dir = workspace.join("accounts").join(account_id).join("media-cache");
+    must_ok(fs::create_dir_all(cache_dir.join("keep_subdir")), "创建子目录");
+    must_ok(
+        fs::write(cache_dir.join("keep_subdir").join("nested.jpg"), b"nested"),
+        "写入子目录文件",
+    );
+    let old_jpg = cache_dir.join("old.jpg");
+    let fresh_png = cache_dir.join("fresh.png");
+    let wav = cache_dir.join("voice.wav");
+    let tmp_file = cache_dir.join("orphan.tmp");
+    must_ok(fs::write(&old_jpg, vec![1_u8; 40]), "写入 old.jpg");
+    must_ok(fs::write(&fresh_png, vec![2_u8; 60]), "写入 fresh.png");
+    must_ok(fs::write(&wav, vec![3_u8; 80]), "写入 voice.wav");
+    must_ok(fs::write(&tmp_file, vec![4_u8; 20]), "写入 orphan.tmp");
+
+    let old_mtime = SystemTime::now()
+        .checked_sub(Duration::from_secs(10 * 86_400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let old_handle = must_ok(fs::OpenOptions::new().write(true).open(&old_jpg), "打开 old.jpg");
+    must_ok(old_handle.set_modified(old_mtime), "设置 old.jpg mtime");
+    drop(old_handle);
+
+    let stats_full = run_cli(&[
+        "decode-media",
+        "--cache-stats",
+        "--workspace",
+        &workspace_s,
+        "--account",
+        account_id,
+    ]);
+    assert!(stats_full.status.success(), "{}", combined_output(&stats_full));
+    assert!(combined_output(&stats_full).contains(
+        "total_files=4, total_bytes=200, image_files=2, image_bytes=100, audio_files=1, audio_bytes=80, other_files=1, other_bytes=20"
+    ));
+
+    let dry_clean = run_cli(&[
+        "decode-media", "--cache-clean", "temp", "--workspace", &workspace_s, "--account", account_id, "--dry-run",
+    ]);
+    assert!(dry_clean.status.success(), "{}", combined_output(&dry_clean));
+    assert!(combined_output(&dry_clean).contains("dry_run=true, deleted_files=1, freed_bytes=20, skipped_files=1, remaining_files=3, remaining_bytes=180"));
+    assert!(tmp_file.exists());
+
+    let clean_temp = run_cli(&[
+        "decode-media", "--cache-clean", "temp", "--workspace", &workspace_s, "--account", account_id,
+    ]);
+    assert!(clean_temp.status.success(), "{}", combined_output(&clean_temp));
+    assert!(!tmp_file.exists());
+
+    let clean_old_imgs = run_cli(&[
+        "decode-media", "--cache-clean", "images", "--workspace", &workspace_s, "--account", account_id, "--older-than-days", "7",
+    ]);
+    assert!(clean_old_imgs.status.success(), "{}", combined_output(&clean_old_imgs));
+    assert!(combined_output(&clean_old_imgs).contains("deleted_files=1, freed_bytes=40, skipped_files=1, remaining_files=2, remaining_bytes=140"));
+    assert!(!old_jpg.exists());
+    assert!(fresh_png.exists());
+    assert!(wav.exists());
+    assert!(cache_dir.join("keep_subdir").join("nested.jpg").exists());
+}

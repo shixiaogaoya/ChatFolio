@@ -12,6 +12,7 @@ memotrace-core-crypto = { path = "../core-crypto" }
 aes = "0.8"
 ecb = "0.1"
 md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
 

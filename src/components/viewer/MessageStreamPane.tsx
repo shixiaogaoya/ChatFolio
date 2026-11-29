@@ -37,8 +37,17 @@ export interface MessageStreamPaneProps {
   session: ViewerSessionDto | null;
   messages: ViewerMessageDto[];
   hasMore: boolean;
+  hasNewer?: boolean;
   isLoadingInitial: boolean;
   isLoadingOlder: boolean;
+  isLoadingNewer?: boolean;
+  highlightedAnchor?: {
+    timestamp: number;
+    localId: number;
+    shard: string;
+    nonce: number;
+  } | null;
+  anchorNotFoundNotice?: boolean;
   loadError: AppError | null;
   mediaLoader: ViewerMediaLoader;
   avatarPool: BlobUrlPool;
@@ -46,6 +55,8 @@ export interface MessageStreamPaneProps {
   accountGeneration: number;
   voiceState: VoicePlaybackState;
   onLoadOlder: () => Promise<boolean> | boolean;
+  onLoadNewer?: () => Promise<boolean> | boolean;
+  onReturnToLatest?: () => void;
   onRefreshSession: () => void;
   onToggleVoice: (message: ViewerMessageDto) => void;
   onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
@@ -63,8 +74,12 @@ export function MessageStreamPane({
   session,
   messages,
   hasMore,
+  hasNewer = false,
   isLoadingInitial,
   isLoadingOlder,
+  isLoadingNewer = false,
+  highlightedAnchor = null,
+  anchorNotFoundNotice = false,
   loadError,
   mediaLoader,
   avatarPool,
@@ -72,6 +87,8 @@ export function MessageStreamPane({
   accountGeneration,
   voiceState,
   onLoadOlder,
+  onLoadNewer,
+  onReturnToLatest,
   onRefreshSession,
   onToggleVoice,
   onOpenDetail,
@@ -79,10 +96,16 @@ export function MessageStreamPane({
 }: MessageStreamPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
+  const [activeHighlightKey, setActiveHighlightKey] = useState<string | null>(
+    null,
+  );
 
   const isLoadingOlderLockRef = useRef(false);
+  const isLoadingNewerLockRef = useRef(false);
   const pendingAnchorRef = useRef<ScrollAnchorSnapshot | null>(null);
   const shouldScrollToBottomRef = useRef(false);
+  const scrolledAnchorNonceRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
 
   const virtualizer = useVirtualizer({
@@ -109,12 +132,31 @@ export function MessageStreamPane({
       activeSessionIdRef.current = nextSessionId;
       pendingAnchorRef.current = null;
       isLoadingOlderLockRef.current = false;
-      shouldScrollToBottomRef.current = true;
-      setIsNearBottom(true);
+      isLoadingNewerLockRef.current = false;
+      shouldScrollToBottomRef.current = !highlightedAnchor;
+      setIsNearBottom(!highlightedAnchor);
+      setActiveHighlightKey(null);
     }
-  }, [session?.session_id]);
+  }, [session?.session_id, highlightedAnchor]);
 
-  // 初次进入会话吸底 & 向上翻页 Scroll Anchoring 精确校正 scrollTop
+  useEffect(() => {
+    if (!highlightedAnchor) {
+      scrolledAnchorNonceRef.current = null;
+      setActiveHighlightKey(null);
+      return;
+    }
+    shouldScrollToBottomRef.current = false;
+  }, [highlightedAnchor]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  // 初次进入会话吸底、锚点定位居中及向上翻页 Scroll Anchoring 精确校正 scrollTop
   useLayoutEffect(() => {
     const scrollEl = scrollRef.current;
     if (!scrollEl || messages.length === 0) {
@@ -150,6 +192,62 @@ export function MessageStreamPane({
       }
     }
 
+    if (
+      highlightedAnchor &&
+      !isLoadingInitial &&
+      scrolledAnchorNonceRef.current !== highlightedAnchor.nonce
+    ) {
+      scrolledAnchorNonceRef.current = highlightedAnchor.nonce;
+      shouldScrollToBottomRef.current = false;
+
+      let targetIndex = messages.findIndex(
+        (msg) =>
+          msg.timestamp === highlightedAnchor.timestamp &&
+          msg.local_id === highlightedAnchor.localId &&
+          (!highlightedAnchor.shard || msg.shard === highlightedAnchor.shard),
+      );
+      if (targetIndex < 0) {
+        let bestDiff = Number.POSITIVE_INFINITY;
+        messages.forEach((msg, idx) => {
+          const diff = Math.abs(msg.timestamp - highlightedAnchor.timestamp);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            targetIndex = idx;
+          }
+        });
+      }
+
+      if (targetIndex >= 0) {
+        const targetMsg = messages[targetIndex];
+        const targetKey = targetMsg ? getViewerMessageKey(targetMsg) : null;
+        virtualizer.scrollToIndex(targetIndex, {
+          align: "center",
+          behavior: "instant",
+        });
+        requestAnimationFrame(() => {
+          if (scrollRef.current && messages.length > targetIndex) {
+            virtualizer.scrollToIndex(targetIndex, {
+              align: "center",
+              behavior: "instant",
+            });
+          }
+        });
+
+        if (targetKey) {
+          setActiveHighlightKey(targetKey);
+          if (highlightTimerRef.current !== null) {
+            window.clearTimeout(highlightTimerRef.current);
+          }
+          highlightTimerRef.current = window.setTimeout(() => {
+            setActiveHighlightKey((current) =>
+              current === targetKey ? null : current,
+            );
+          }, 3000);
+        }
+      }
+      return;
+    }
+
     if (shouldScrollToBottomRef.current && !isLoadingInitial) {
       shouldScrollToBottomRef.current = false;
       const lastIndex = messages.length - 1;
@@ -167,7 +265,7 @@ export function MessageStreamPane({
         }
       });
     }
-  }, [messages, isLoadingInitial, virtualizer]);
+  }, [messages, isLoadingInitial, highlightedAnchor, virtualizer]);
 
   const triggerLoadOlder = useCallback(async () => {
     if (
@@ -216,6 +314,25 @@ export function MessageStreamPane({
     onLoadOlder,
   ]);
 
+  const triggerLoadNewer = useCallback(async () => {
+    if (
+      !session ||
+      !hasNewer ||
+      !onLoadNewer ||
+      isLoadingInitial ||
+      isLoadingNewer ||
+      isLoadingNewerLockRef.current
+    ) {
+      return;
+    }
+    isLoadingNewerLockRef.current = true;
+    try {
+      await onLoadNewer();
+    } finally {
+      isLoadingNewerLockRef.current = false;
+    }
+  }, [session, hasNewer, onLoadNewer, isLoadingInitial, isLoadingNewer]);
+
   const handleScroll = useCallback(() => {
     const scrollEl = scrollRef.current;
     if (!scrollEl) {
@@ -229,7 +346,10 @@ export function MessageStreamPane({
     if (scrollEl.scrollTop <= 120) {
       void triggerLoadOlder();
     }
-  }, [triggerLoadOlder]);
+    if (hasNewer && distanceFromBottom <= 120) {
+      void triggerLoadNewer();
+    }
+  }, [triggerLoadOlder, triggerLoadNewer, hasNewer]);
 
   const handleScrollToBottom = () => {
     if (messages.length === 0) {
@@ -322,6 +442,13 @@ export function MessageStreamPane({
         </div>
       </header>
 
+      {/* 锚点未精确命中提示条 */}
+      {anchorNotFoundNotice && (
+        <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+          未精确匹配到原记录，已为您展示最接近该时间点的聊天上下文。
+        </div>
+      )}
+
       {/* 虚拟消息流主体 */}
       <div
         ref={scrollRef}
@@ -381,11 +508,18 @@ export function MessageStreamPane({
               if (!msg) {
                 return null;
               }
+              const msgKey = getViewerMessageKey(msg);
+              const isHighlighted = msgKey === activeHighlightKey;
               return (
                 <div
                   key={virtualItem.key}
                   data-index={virtualItem.index}
                   ref={virtualizer.measureElement}
+                  className={cn(
+                    "transition-colors duration-500",
+                    isHighlighted &&
+                      "bg-amber-500/15 ring-2 ring-inset ring-amber-500/60 dark:bg-amber-400/15 dark:ring-amber-400/60",
+                  )}
                   style={{
                     position: "absolute",
                     top: 0,
@@ -411,19 +545,54 @@ export function MessageStreamPane({
             })}
           </div>
         )}
+
+        {/* 历史锚点模式底部更新消息加载条 */}
+        {hasNewer && messages.length > 0 && (
+          <div className="flex items-center justify-center py-3 text-xs text-muted-foreground">
+            {isLoadingNewer ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>正在加载更新消息...</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void triggerLoadNewer()}
+                className="cursor-pointer rounded-md px-2.5 py-1 text-[11px] hover:bg-accent hover:text-foreground"
+              >
+                向下滚动或点击加载更新消息
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* 非吸底状态悬浮回到底部按钮 */}
-      {!isNearBottom && messages.length > 0 && (
+      {/* 历史锚点模式一键回到最新消息 / 非吸底回到底部 */}
+      {hasNewer && messages.length > 0 ? (
         <Button
           size="sm"
-          variant="secondary"
-          onClick={handleScrollToBottom}
-          className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full border shadow-md"
+          onClick={() => {
+            shouldScrollToBottomRef.current = true;
+            onReturnToLatest?.();
+          }}
+          className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full shadow-md"
         >
           <ArrowDown className="h-3.5 w-3.5" />
-          <span>回到底部</span>
+          <span>回到最新消息</span>
         </Button>
+      ) : (
+        !isNearBottom &&
+        messages.length > 0 && (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={handleScrollToBottom}
+            className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full border shadow-md"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            <span>回到底部</span>
+          </Button>
+        )
       )}
     </section>
   );
