@@ -27,3 +27,18 @@ unwrap_used = "deny"
 expect_used = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.cbc]
+opt-level = 3

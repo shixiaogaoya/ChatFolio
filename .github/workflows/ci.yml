@@ -12,30 +12,96 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_rust: ${{ steps.filter.outputs.run_rust }}
+      run_frontend: ${{ steps.filter.outputs.run_frontend }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          run_rust=false
+          run_frontend=false
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            run_rust=true
+            run_frontend=true
+          else
+            files=""
+            resolved=false
+            if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
+              if git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
+                files=$(git diff --name-only "${PR_BASE}...${PR_HEAD}")
+                resolved=true
+              fi
+            elif [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+              if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                files=$(git diff --name-only "$PUSH_BEFORE" "$CURRENT_SHA")
+                resolved=true
+              fi
+            fi
+
+            if [[ "$resolved" != "true" ]]; then
+              run_rust=true
+              run_frontend=true
+            else
+              rust_re='^(Cargo\.(toml|lock)|crates/|src-tauri/|src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml|scripts/ci/)'
+              frontend_re='^(src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml)'
+              if printf '%s\n' "$files" | grep -Eq "$rust_re"; then
+                run_rust=true
+              fi
+              if printf '%s\n' "$files" | grep -Eq "$frontend_re"; then
+                run_frontend=true
+              fi
+            fi
+          fi
+
+          echo "run_rust=${run_rust}" >> "$GITHUB_OUTPUT"
+          echo "run_frontend=${run_frontend}" >> "$GITHUB_OUTPUT"
+
   openspec-and-policy:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: npm
 
       - name: Validate OpenSpec
         run: npx --yes @fission-ai/openspec validate --all --strict --no-interactive
 
       - name: Install frontend dependencies
+        if: needs.changes.outputs.run_frontend == 'true'
         run: npm ci
 
       - name: Typecheck frontend
+        if: needs.changes.outputs.run_frontend == 'true'
         run: npm run typecheck
 
       - name: Build frontend bundle
+        if: needs.changes.outputs.run_frontend == 'true'
         run: npm run build
 
       - name: Run CI script unit tests
@@ -45,15 +111,21 @@ jobs:
         run: python3 scripts/ci/audit_redlines.py --skip-cargo-metadata
 
   rust-windows:
+    needs: changes
+    if: needs.changes.outputs.run_rust == 'true'
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: npm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -62,9 +134,6 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Run CI script unit tests
-        run: python -m unittest discover -s scripts/ci -p "test_*.py" -v
 
       - name: Audit redlines (full)
         run: python scripts/ci/audit_redlines.py
