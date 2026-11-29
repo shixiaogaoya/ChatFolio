@@ -1203,6 +1203,7 @@ export function ChatViewerWorkspace({
       </div>
 
       <MessageDetailModal
+        accountContext={accountContext}
         message={detailModal?.message ?? null}
         mode={detailModal?.mode ?? "meta"}
         mediaLoader={mediaLoader}

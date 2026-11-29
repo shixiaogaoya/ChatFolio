@@ -4,18 +4,23 @@ pub mod commands;
 pub mod config;
 pub mod error;
 pub mod export;
+pub mod ffmpeg;
 pub mod fts;
+pub mod portable;
 pub mod setup;
 pub mod sync;
+pub mod updater;
 pub mod viewer;
 
 /// 启动 `MemoTrace` Tauri 桌面应用并注册 IPC 命令。
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(updater::build_updater_plugin())
         .manage(commands::ActiveScanState::default())
         .manage(viewer::ViewerState::default())
         .manage(fts::FtsState::default())
         .manage(export::ExportState::default())
+        .manage(updater::UpdaterState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_shell_status,
             commands::get_default_workspace_dir,
@@ -55,6 +60,10 @@ pub fn run() {
             commands::run_markdown_export,
             commands::run_json_export,
             commands::cancel_export,
+            commands::get_updater_status,
+            commands::check_for_updates,
+            commands::download_and_install_update,
+            commands::cancel_update_download,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

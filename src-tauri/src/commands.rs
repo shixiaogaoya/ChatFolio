@@ -1,6 +1,6 @@
 //! Tauri v2 IPC 命令定义与 M0 核心底座状态汇总。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,11 +24,13 @@ use crate::export::{
     JsonExportReportDto, MarkdownExportReportDto, RunHtmlExportInput, RunJsonExportInput,
     RunMarkdownExportInput,
 };
+use crate::ffmpeg::{self, FfmpegSource};
 use crate::fts::{
     self, FtsSearchResponseDto, FtsState, FtsStatusDto, FtsSyncSummaryDto,
     GetSessionMessagesAroundInput, SearchFtsMessagesInput, SyncFtsIndexInput,
     ViewerMessageAroundDto,
 };
+use crate::portable::{self, RuntimeMode};
 use crate::setup::{
     self, DecryptRunSummaryDto, ExternalProviderItem, ImportManualKeyInput,
     RunExternalProviderInput, RunInitialDecryptInput, ScanAccountKeyInput, ScanProgressDto,
@@ -37,6 +39,10 @@ use crate::setup::{
 use crate::sync::{
     self, CleanMediaCacheInput, IncrementalSyncReportDto, MediaCacheCleanReportDto,
     MediaCacheStatsDto, RunIncrementalSyncInput, SyncOverviewDto,
+};
+use crate::updater::{
+    self, CheckUpdateInput, InstallUpdateInput, UpdateCheckResultDto, UpdateInstallResultDto,
+    UpdaterState, UpdaterStatusDto,
 };
 use crate::viewer::{
     self, AttachmentMetaDto, GetSessionMessagesInput, ResolveViewerImageInput,
@@ -120,6 +126,9 @@ pub struct AppShellStatus {
     pub default_workspace_dir: String,
     pub active_config_path: String,
     pub core_capabilities: Vec<CoreCapabilityStatus>,
+    pub ffmpeg_source: FfmpegSource,
+    pub ffmpeg_available: bool,
+    pub runtime_mode: RuntimeMode,
 }
 
 fn collect_core_capabilities() -> Vec<CoreCapabilityStatus> {
@@ -167,20 +176,47 @@ fn collect_core_capabilities() -> Vec<CoreCapabilityStatus> {
     ]
 }
 
-/// 返回桌面宿主状态与 5 个 M0 核心 crate 就绪信息。
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn get_app_shell_status(app_handle: tauri::AppHandle) -> Result<AppShellStatus, String> {
-    let default_workspace_dir = config::get_default_workspace_dir()?;
-    let active_config_path = config::resolve_active_config_path()?;
+fn build_app_shell_status_with_paths(
+    app_version: String,
+    paths: &config::ConfigPaths,
+    exe_dir: Option<&Path>,
+) -> Result<AppShellStatus, String> {
+    let default_workspace_dir = paths.default_workspace_dir.to_string_lossy().into_owned();
+    let active_config_path = config::resolve_active_config_path_with_paths(paths)?;
+    let configured_ffmpeg = if active_config_path.is_file() {
+        config::load_global_config_with_paths(paths)
+            .ok()
+            .and_then(|cfg| cfg.ffmpeg_path)
+    } else {
+        None
+    };
+    let effective_ffmpeg =
+        ffmpeg::resolve_effective_ffmpeg_with_exe_dir(configured_ffmpeg.as_deref(), exe_dir);
+    let runtime_mode = portable::detect_runtime_mode_in_dir(exe_dir);
 
     Ok(AppShellStatus {
-        app_version: app_handle.package_info().version.to_string(),
+        app_version,
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         default_workspace_dir,
         active_config_path: active_config_path.to_string_lossy().into_owned(),
         core_capabilities: collect_core_capabilities(),
+        ffmpeg_available: effective_ffmpeg.is_available(),
+        ffmpeg_source: effective_ffmpeg.source,
+        runtime_mode,
     })
+}
+
+/// 返回桌面宿主状态与 5 个 M0 核心 crate 就绪信息。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_app_shell_status(app_handle: tauri::AppHandle) -> Result<AppShellStatus, String> {
+    let paths = config::resolve_config_paths()?;
+    let exe_dir = ffmpeg::current_exe_dir();
+    build_app_shell_status_with_paths(
+        app_handle.package_info().version.to_string(),
+        &paths,
+        exe_dir.as_deref(),
+    )
 }
 
 /// 返回系统默认的本地工作目录路径。
@@ -644,9 +680,65 @@ pub async fn cancel_export(state: tauri::State<'_, ExportState>) -> Result<bool,
     run_blocking_setup(move || Ok(export::cancel_export(&export_state))).await
 }
 
+// ---------------------------------------------------------------------------
+// add-auto-updater 4 个宿主签名自更新 IPC 命令
+// ---------------------------------------------------------------------------
+
+/// 只读返回当前版本、minisign 公钥配置状态、脱敏代理摘要与便携模式标记（零网络请求）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_updater_status(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+) -> Result<UpdaterStatusDto, AppError> {
+    updater::get_updater_status(&app_handle, state.inner())
+}
+
+/// 检查签名更新（`manual: false` 且开关关闭时静默零网络；未配置公钥/端点时安全降级）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn check_for_updates(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+    input: Option<CheckUpdateInput>,
+) -> Result<UpdateCheckResultDto, AppError> {
+    let updater_state = state.inner().clone();
+    let req = input.unwrap_or_default();
+    updater::check_for_updates(&app_handle, &updater_state, &req).await
+}
+
+/// 下载、强制 `minisign` 验签并安装已检查到的待安装版本（便携模式与未配置状态严格拦截）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn download_and_install_update(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+    input: Option<InstallUpdateInput>,
+) -> Result<UpdateInstallResultDto, AppError> {
+    let updater_state = state.inner().clone();
+    let req = input.unwrap_or_default();
+    updater::download_and_install_update(&app_handle, &updater_state, &req).await
+}
+
+/// 协作式取消正在进行的更新下载；空闲时返回 `false`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn cancel_update_download(state: tauri::State<'_, UpdaterState>) -> Result<bool, AppError> {
+    Ok(updater::cancel_update_download(state.inner()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn must_ok<T, E: core::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(value) => value,
+            Err(err) => panic!("{ctx}: {err}"),
+        }
+    }
 
     #[test]
     fn core_capabilities_cover_all_five_m0_crates() {
@@ -664,5 +756,125 @@ mod tests {
             ]
         );
         assert!(caps.iter().all(|item| item.status == "ready" && !item.detail.is_empty()));
+    }
+
+    #[test]
+    fn app_shell_status_reflects_ffmpeg_source_and_availability_consistently() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let app_data_dir = temp.path().join("MemoTrace");
+        let default_workspace_dir = app_data_dir.join("workspace");
+        let paths = config::ConfigPaths {
+            app_data_dir,
+            default_workspace_dir,
+        };
+        let empty_exe_dir = temp.path().join("empty_exe");
+        must_ok(fs::create_dir_all(&empty_exe_dir), "创建空宿主目录");
+
+        // 1. 首次未初始化配置且无 sidecar -> none / false（且不主动创建 config.json）
+        let status_none = must_ok(
+            build_app_shell_status_with_paths("0.1.0".to_owned(), &paths, Some(&empty_exe_dir)),
+            "构造无 ffmpeg 壳层状态",
+        );
+        assert_eq!(status_none.ffmpeg_source, FfmpegSource::None);
+        assert!(!status_none.ffmpeg_available);
+        assert!(!paths.default_workspace_dir.join("config.json").exists());
+
+        // 2. 宿主目录存在内置 sidecar -> sidecar / true
+        let sidecar_exe_dir = temp.path().join("sidecar_exe");
+        let sidecar_bin = sidecar_exe_dir.join("ffmpeg.exe");
+        must_ok(fs::create_dir_all(&sidecar_exe_dir), "创建 sidecar 宿主目录");
+        must_ok(fs::write(&sidecar_bin, b"stub"), "写入 sidecar 桩文件");
+        let status_sidecar = must_ok(
+            build_app_shell_status_with_paths("0.1.0".to_owned(), &paths, Some(&sidecar_exe_dir)),
+            "构造 sidecar 壳层状态",
+        );
+        assert_eq!(status_sidecar.ffmpeg_source, FfmpegSource::Sidecar);
+        assert!(status_sidecar.ffmpeg_available);
+
+        // 3. 配置缺失的自定义 ffmpeg_path 时，自动回退至 sidecar
+        let mut cfg = must_ok(
+            config::load_global_config_with_paths(&paths),
+            "初始化全局配置",
+        );
+        cfg.ffmpeg_path = Some(
+            temp.path()
+                .join("missing")
+                .join("ffmpeg.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _ = must_ok(
+            config::save_global_config_with_paths(&paths, cfg),
+            "保存缺失自定义路径",
+        );
+        let status_fallback = must_ok(
+            build_app_shell_status_with_paths("0.1.0".to_owned(), &paths, Some(&sidecar_exe_dir)),
+            "缺失自定义路径回退 sidecar",
+        );
+        assert_eq!(status_fallback.ffmpeg_source, FfmpegSource::Sidecar);
+        assert!(status_fallback.ffmpeg_available);
+
+        // 4. 配置存在且合法的自定义 ffmpeg_path 时，优先 custom / true
+        let custom_bin = temp.path().join("custom_tools").join("ffmpeg.exe");
+        must_ok(
+            fs::create_dir_all(temp.path().join("custom_tools")),
+            "创建自定义工具目录",
+        );
+        must_ok(fs::write(&custom_bin, b"custom-stub"), "写入自定义桩文件");
+        let mut cfg2 = must_ok(
+            config::load_global_config_with_paths(&paths),
+            "加载全局配置",
+        );
+        cfg2.ffmpeg_path = Some(custom_bin.to_string_lossy().into_owned());
+        let _ = must_ok(
+            config::save_global_config_with_paths(&paths, cfg2),
+            "保存有效自定义路径",
+        );
+        let status_custom = must_ok(
+            build_app_shell_status_with_paths("0.1.0".to_owned(), &paths, Some(&sidecar_exe_dir)),
+            "构造 custom 壳层状态",
+        );
+        assert_eq!(status_custom.ffmpeg_source, FfmpegSource::Custom);
+        assert!(status_custom.ffmpeg_available);
+
+        let json_val = must_ok(serde_json::to_value(&status_custom), "序列化 AppShellStatus");
+        assert_eq!(json_val["ffmpeg_source"], "custom");
+        assert_eq!(json_val["ffmpeg_available"], true);
+        assert_eq!(json_val["runtime_mode"], "installed");
+        assert_eq!(status_custom.runtime_mode, RuntimeMode::Installed);
+    }
+
+    #[test]
+    fn app_shell_status_tracks_portable_runtime_mode_consistently_with_updater() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let portable_exe_dir = temp.path().join("portable_exe");
+        must_ok(fs::create_dir_all(&portable_exe_dir), "创建便携宿主目录");
+        must_ok(
+            fs::write(portable_exe_dir.join(portable::PORTABLE_MARKER_FILE), b""),
+            "写入便携标记",
+        );
+        let portable_paths = must_ok(
+            config::resolve_config_paths_for_exe_dir(Some(&portable_exe_dir)),
+            "解析便携配置路径",
+        );
+        let status_portable = must_ok(
+            build_app_shell_status_with_paths(
+                "0.1.0".to_owned(),
+                &portable_paths,
+                Some(&portable_exe_dir),
+            ),
+            "构造便携模式壳层状态",
+        );
+        assert_eq!(status_portable.runtime_mode, RuntimeMode::Portable);
+        assert_eq!(
+            status_portable.default_workspace_dir,
+            portable_exe_dir.join("workspace").to_string_lossy()
+        );
+        assert!(updater::is_portable_mode_in_dir(&portable_exe_dir));
+        let portable_json = must_ok(
+            serde_json::to_value(&status_portable),
+            "序列化便携 AppShellStatus",
+        );
+        assert_eq!(portable_json["runtime_mode"], "portable");
     }
 }

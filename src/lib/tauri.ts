@@ -38,6 +38,10 @@ import {
 
 export type ThemePreference = "system" | "light" | "dark";
 
+export type FfmpegSource = "custom" | "sidecar" | "none";
+
+export type RuntimeMode = "installed" | "portable";
+
 export interface CoreCapability {
   module: string;
   status: string;
@@ -50,6 +54,9 @@ export interface AppShellStatus {
   default_workspace_dir: string;
   active_config_path: string;
   core_capabilities: CoreCapability[];
+  ffmpeg_source?: FfmpegSource;
+  ffmpeg_available?: boolean;
+  runtime_mode?: RuntimeMode;
 }
 
 export interface GlobalConfig {
@@ -215,6 +222,7 @@ export interface ViewerAccountContextDto {
   has_media_shards: boolean;
   has_v2_media_key: boolean;
   has_ffmpeg_configured: boolean;
+  ffmpeg_source?: FfmpegSource;
 }
 
 export interface ViewerSessionDto {
@@ -687,6 +695,9 @@ const DEMO_SHELL_STATUS: AppShellStatus = {
   platform: "browser-demo",
   default_workspace_dir: DEMO_WORKSPACE_DIR,
   active_config_path: DEMO_CONFIG_PATH,
+  ffmpeg_source: "none",
+  ffmpeg_available: false,
+  runtime_mode: "installed",
   core_capabilities: [
     {
       module: "core-crypto",
@@ -808,8 +819,12 @@ function isAppErrorObject(value: unknown): value is AppError {
   );
 }
 
-export function isDesktopHost(): boolean {
+export function isTauriRuntime(): boolean {
   return isTauri();
+}
+
+export function isDesktopHost(): boolean {
+  return isTauriRuntime();
 }
 
 export function parseAppError(err: unknown): AppError {
@@ -986,16 +1001,73 @@ export function validateProxyUrlInput(rawProxy: string): string | null {
   return null;
 }
 
+export function isFfmpegSource(value: unknown): value is FfmpegSource {
+  return value === "custom" || value === "sidecar" || value === "none";
+}
+
+export function resolveShellFfmpegSource(
+  status:
+    | Pick<AppShellStatus, "ffmpeg_source" | "ffmpeg_available">
+    | null
+    | undefined,
+  configuredFfmpegPath?: string | null,
+): FfmpegSource {
+  if (isFfmpegSource(status?.ffmpeg_source)) {
+    return status.ffmpeg_source;
+  }
+  if (configuredFfmpegPath?.trim()) {
+    return "custom";
+  }
+  if (status?.ffmpeg_available) {
+    return "sidecar";
+  }
+  return "none";
+}
+
+export function resolveViewerFfmpegSource(
+  context:
+    | Pick<ViewerAccountContextDto, "ffmpeg_source" | "has_ffmpeg_configured">
+    | null
+    | undefined,
+): FfmpegSource {
+  if (!context) {
+    return "none";
+  }
+  if (isFfmpegSource(context.ffmpeg_source)) {
+    return context.ffmpeg_source;
+  }
+  return context.has_ffmpeg_configured ? "custom" : "none";
+}
+
+export function resolveRuntimeMode(
+  status: Pick<AppShellStatus, "runtime_mode"> | null | undefined,
+): RuntimeMode {
+  return status?.runtime_mode === "portable" ? "portable" : "installed";
+}
+
 export async function getAppShellStatus(): Promise<AppShellStatus> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return {
       ...DEMO_SHELL_STATUS,
+      runtime_mode: "installed",
       core_capabilities: DEMO_SHELL_STATUS.core_capabilities.map((item) => ({
         ...item,
       })),
     };
   }
-  return invoke<AppShellStatus>("get_app_shell_status");
+  const status = await invoke<AppShellStatus>("get_app_shell_status");
+  const inferredAvailable =
+    status.ffmpeg_available ??
+    (isFfmpegSource(status.ffmpeg_source)
+      ? status.ffmpeg_source !== "none"
+      : undefined);
+  return {
+    ...status,
+    runtime_mode: resolveRuntimeMode(status),
+    ...(inferredAvailable !== undefined
+      ? { ffmpeg_available: inferredAvailable }
+      : {}),
+  };
 }
 
 export async function getDefaultWorkspaceDir(): Promise<string> {
@@ -1162,9 +1234,17 @@ const CACHE_KEY_REGEX = /^[0-9a-f]{64}\.(jpg|png|gif|webp|bmp|wav)$/;
 
 export async function getViewerAccountContext(): Promise<ViewerAccountContextDto> {
   if (!isTauri()) {
-    return getSyntheticViewerAccountContext();
+    const ctx = getSyntheticViewerAccountContext();
+    return {
+      ...ctx,
+      ffmpeg_source: resolveViewerFfmpegSource(ctx),
+    };
   }
-  return invoke<ViewerAccountContextDto>("get_viewer_account_context");
+  const ctx = await invoke<ViewerAccountContextDto>("get_viewer_account_context");
+  return {
+    ...ctx,
+    ffmpeg_source: resolveViewerFfmpegSource(ctx),
+  };
 }
 
 export async function listViewerSessions(
@@ -1762,5 +1842,159 @@ export async function onExportProgress(
   }
   return listen<ExportProgressDto>("export:progress", (event) => {
     handler(event.payload);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// add-auto-updater 宿主签名自更新 IPC 契约（与 src-tauri/src/updater.rs 对齐）
+// ---------------------------------------------------------------------------
+
+export type UpdaterPubkeySource = "tauri_config" | "compile_env" | "none";
+
+export interface UpdaterStatusDto {
+  current_version: string;
+  configured: boolean;
+  pubkey_source: UpdaterPubkeySource;
+  endpoints_count: number;
+  update_check_enabled: boolean;
+  proxy_configured: boolean;
+  proxy_display: string | null;
+  portable_mode: boolean;
+  can_auto_install: boolean;
+  has_pending_update: boolean;
+  pending_version: string | null;
+  busy: boolean;
+}
+
+export interface CheckUpdateInput {
+  manual?: boolean;
+}
+
+export type UpdateCheckStatus =
+  | "disabled"
+  | "not_configured"
+  | "up_to_date"
+  | "available";
+
+export interface UpdateCheckResultDto {
+  status: UpdateCheckStatus;
+  current_version: string;
+  available_version: string | null;
+  pub_date: string | null;
+  notes: string | null;
+  portable_mode: boolean;
+  can_auto_install: boolean;
+  message: string;
+}
+
+export interface InstallUpdateInput {
+  expected_version?: string | null;
+}
+
+export type UpdateInstallStatus = "installed" | "cancelled";
+
+export interface UpdateInstallResultDto {
+  status: UpdateInstallStatus;
+  installed_version: string | null;
+  restart_recommended: boolean;
+  message: string;
+}
+
+export type UpdateProgressPhase =
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "installing"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface UpdateProgressDto {
+  phase: UpdateProgressPhase;
+  version: string | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  message: string;
+}
+
+export async function getUpdaterStatus(): Promise<UpdaterStatusDto> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: DEMO_SHELL_STATUS.app_version,
+      configured: false,
+      pubkey_source: "none",
+      endpoints_count: 0,
+      update_check_enabled: false,
+      proxy_configured: false,
+      proxy_display: null,
+      portable_mode: false,
+      can_auto_install: false,
+      has_pending_update: false,
+      pending_version: null,
+      busy: false,
+    };
+  }
+  return invoke<UpdaterStatusDto>("get_updater_status");
+}
+
+export async function checkForUpdates(
+  input: CheckUpdateInput = {},
+): Promise<UpdateCheckResultDto> {
+  if (!isTauriRuntime()) {
+    const manual = Boolean(input.manual);
+    if (!manual) {
+      return {
+        status: "disabled",
+        current_version: DEMO_SHELL_STATUS.app_version,
+        available_version: null,
+        pub_date: null,
+        notes: null,
+        portable_mode: false,
+        can_auto_install: false,
+        message: "自动更新检查默认关闭（纯浏览器只读演示模式未发起任何网络请求）。",
+      };
+    }
+    return {
+      status: "not_configured",
+      current_version: DEMO_SHELL_STATUS.app_version,
+      available_version: null,
+      pub_date: null,
+      notes: null,
+      portable_mode: false,
+      can_auto_install: false,
+      message:
+        "当前处于纯浏览器只读演示模式且未注入正式 minisign 公钥，不发起外部更新检查。",
+    };
+  }
+  return invoke<UpdateCheckResultDto>("check_for_updates", { input });
+}
+
+export async function downloadAndInstallUpdate(
+  input: InstallUpdateInput = {},
+): Promise<UpdateInstallResultDto> {
+  if (!isTauriRuntime()) {
+    throw createDemoHostRequiredError("下载并安装签名更新");
+  }
+  return invoke<UpdateInstallResultDto>("download_and_install_update", {
+    input,
+  });
+}
+
+export async function cancelUpdateDownload(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  return invoke<boolean>("cancel_update_download");
+}
+
+export async function listenUpdateProgress(
+  cb: (progress: UpdateProgressDto) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UpdateProgressDto>("updater://progress", (event) => {
+    cb(event.payload);
   });
 }

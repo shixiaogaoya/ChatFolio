@@ -1190,6 +1190,7 @@ export function getSyntheticViewerAccountContext(): ViewerAccountContextDto {
     has_media_shards: true,
     has_v2_media_key: true,
     has_ffmpeg_configured: false,
+    ffmpeg_source: "none",
   };
 }
 

@@ -1,0 +1,243 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅演练构建与脱敏核验，不创建 GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json
+          $version = $pkg.version
+          $isTag = ("${{ github.event_name }}" -eq "push") -and ("${{ github.ref }}".StartsWith("refs/tags/v"))
+          $dryRun = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.dry_run }}" } else { "false" }
+          $tagName = if ($isTag) { "${{ github.ref_name }}" } else { "v$version" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_tag=$($isTag.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dry_run=$($dryRun.ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Audit redlines (full)
+        run: python -B scripts/ci/audit_redlines.py
+
+      - name: Validate OpenSpec
+        run: npx --yes @fission-ai/openspec validate --all --strict --no-interactive
+
+      - name: Run CI script unit tests
+        run: python -B -m unittest discover -s scripts/ci -p "test_*.py" -v
+
+      - name: Verify release repository hygiene
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $argsList = @("-B", "scripts/ci/verify_release_bundle.py", "--repo-only")
+          if ("${{ steps.meta.outputs.is_tag }}" -eq "true") {
+            $argsList += @("--tag", "${{ steps.meta.outputs.tag_name }}")
+          }
+          & python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Run Rust Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run memotrace-cli doctor
+        run: cargo run -p memotrace-cli -- doctor
+
+      - name: Fetch and verify LGPL FFmpeg sidecar
+        run: python -B scripts/ci/fetch_ffmpeg.py --verify-lgpl
+
+      - name: Prepare release Tauri overlay config
+        id: overlay
+        shell: pwsh
+        env:
+          MEMOTRACE_UPDATER_PUBKEY: ${{ secrets.MEMOTRACE_UPDATER_PUBKEY }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $overlayPath = Join-Path $env:RUNNER_TEMP "release-overlay.json"
+          $argsList = @("-B", "scripts/ci/prepare_release_config.py", "--output", $overlayPath)
+          $updaterEnabled = "false"
+          if (-not [string]::IsNullOrWhiteSpace($env:MEMOTRACE_UPDATER_PUBKEY) -and $env:HAS_SIGNING_KEY -eq "true") {
+            $endpoint = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+            $argsList += @("--updater-pubkey", $env:MEMOTRACE_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
+            $updaterEnabled = "true"
+          }
+          & python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "overlay_path=$overlayPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "updater_enabled=$updaterEnabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Tauri NSIS bundle
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          MEMOTRACE_UPDATER_PUBKEY: ${{ secrets.MEMOTRACE_UPDATER_PUBKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.overlay_path }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble release artifacts and Portable ZIP
+        id: bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          $tagName = "${{ steps.meta.outputs.tag_name }}"
+          $distDir = Join-Path $env:RUNNER_TEMP "release-dist"
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+          New-Item -ItemType Directory -Path $distDir | Out-Null
+
+          $releaseDirs = @(
+            (Join-Path $PWD "target\release"),
+            (Join-Path $PWD "src-tauri\target\release")
+          )
+          $appExe = $null
+          foreach ($dir in $releaseDirs) {
+            foreach ($name in @("memotrace-app.exe", "MemoTrace.exe")) {
+              $candidate = Join-Path $dir $name
+              if (Test-Path $candidate) {
+                $appExe = $candidate
+                break
+              }
+            }
+            if ($appExe) { break }
+          }
+          if (-not $appExe) {
+            throw "未找到编译产物主程序可执行文件 (memotrace-app.exe / MemoTrace.exe)"
+          }
+
+          $nsisExe = $null
+          foreach ($dir in $releaseDirs) {
+            $nsisDir = Join-Path $dir "bundle\nsis"
+            if (Test-Path $nsisDir) {
+              $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+              if ($found) {
+                $nsisExe = $found
+                break
+              }
+            }
+          }
+          if (-not $nsisExe) {
+            throw "未找到 Tauri NSIS 安装包产物 (*-setup.exe)"
+          }
+
+          $destNsis = Join-Path $distDir $nsisExe.Name
+          Copy-Item -LiteralPath $nsisExe.FullName -Destination $destNsis -Force
+
+          $sigSource = "$($nsisExe.FullName).sig"
+          $destSig = ""
+          if (Test-Path $sigSource) {
+            $destSig = "$destNsis.sig"
+            Copy-Item -LiteralPath $sigSource -Destination $destSig -Force
+          }
+
+          $portableZip = Join-Path $distDir "MemoTrace-$version-windows-x64-portable.zip"
+          & python -B scripts/ci/build_portable_zip.py `
+            --app-exe $appExe `
+            --ffmpeg-exe "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" `
+            --output $portableZip `
+            --version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $metaArgs = @("-B", "scripts/ci/generate_release_metadata.py", "--dist-dir", $distDir)
+          if ($destSig -and "${{ steps.overlay.outputs.updater_enabled }}" -eq "true") {
+            $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName"
+            $metaArgs += @(
+              "--nsis-exe", $destNsis,
+              "--sig-file", $destSig,
+              "--version", $version,
+              "--download-base-url", $baseUrl,
+              "--require-updater"
+            )
+          }
+          & python @metaArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "dist_dir=$distDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify release bundle integrity and privacy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $verifyArgs = @(
+            "-B", "scripts/ci/verify_release_bundle.py",
+            "--dist-dir", "${{ steps.bundle.outputs.dist_dir }}"
+          )
+          if ("${{ steps.meta.outputs.is_tag }}" -eq "true") {
+            $verifyArgs += @("--tag", "${{ steps.meta.outputs.tag_name }}")
+          }
+          if ("${{ steps.overlay.outputs.updater_enabled }}" -eq "true") {
+            $verifyArgs += "--require-updater"
+          }
+          & python @verifyArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: memotrace-windows-${{ steps.meta.outputs.tag_name }}
+          path: ${{ steps.bundle.outputs.dist_dir }}/*
+          if-no-files-found: error
+
+      - name: Create Draft GitHub Release
+        if: steps.meta.outputs.is_tag == 'true' && steps.meta.outputs.dry_run != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag_name }}"
+          $files = Get-ChildItem -Path "${{ steps.bundle.outputs.dist_dir }}" -File | ForEach-Object { $_.FullName }
+          & gh release create $tag @files --draft --title "MemoTrace $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

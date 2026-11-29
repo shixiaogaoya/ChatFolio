@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{self, ConfigPaths, GlobalConfig};
 use crate::error::AppError;
+use crate::ffmpeg::{self, EffectiveFfmpeg, FfmpegSource};
 
 /// 后端图片/`WxAM`/`SILK` 解码默认并发上限。
 pub const DEFAULT_DECODE_CONCURRENCY: usize = 3;
@@ -148,6 +149,7 @@ struct ViewerSession {
     media_cache: AccountMediaCache,
     source_account_dir: Option<PathBuf>,
     ffmpeg_path: Option<PathBuf>,
+    ffmpeg_source: FfmpegSource,
     system_kvcomm_roots: Vec<PathBuf>,
     verified_v2_key: Option<V2ImageKeySpec>,
     verified_emoticon_key: Option<EmoticonKeySpec>,
@@ -164,6 +166,7 @@ struct SessionHandle {
     media_cache: AccountMediaCache,
     source_account_dir: Option<PathBuf>,
     ffmpeg_path: Option<PathBuf>,
+    ffmpeg_source: FfmpegSource,
     system_kvcomm_roots: Vec<PathBuf>,
     verified_v2_key: Option<V2ImageKeySpec>,
     verified_emoticon_key: Option<EmoticonKeySpec>,
@@ -181,6 +184,7 @@ impl ViewerSession {
             media_cache: self.media_cache.clone(),
             source_account_dir: self.source_account_dir.clone(),
             ffmpeg_path: self.ffmpeg_path.clone(),
+            ffmpeg_source: self.ffmpeg_source,
             system_kvcomm_roots: self.system_kvcomm_roots.clone(),
             verified_v2_key: self.verified_v2_key.clone(),
             verified_emoticon_key: self.verified_emoticon_key.clone(),
@@ -194,11 +198,13 @@ impl ViewerSession {
         account_id: &str,
         workspace_dir: &Path,
         ffmpeg_path: Option<&Path>,
+        ffmpeg_source: FfmpegSource,
         system_kvcomm_roots: &[PathBuf],
     ) -> bool {
         self.account_id == account_id
             && self.workspace_dir == workspace_dir
             && self.ffmpeg_path.as_deref() == ffmpeg_path
+            && self.ffmpeg_source == ffmpeg_source
             && self.system_kvcomm_roots == system_kvcomm_roots
     }
 }
@@ -215,12 +221,21 @@ struct ViewerStateShared {
     cv: Condvar,
 }
 
+#[derive(Clone, Default)]
+enum FfmpegExeDirPolicy {
+    #[default]
+    HostExeDir,
+    #[cfg(test)]
+    Override(Option<PathBuf>),
+}
+
 /// 桌面宿主托管的只读聊天浏览状态（短持锁 + 按账号读写防锁 + 有界媒体解码并发）。
 #[derive(Clone)]
 pub struct ViewerState {
     shared: Arc<ViewerStateShared>,
     decode_limiter: DecodeConcurrencyLimiter,
     custom_system_kvcomm_roots: Option<Vec<PathBuf>>,
+    ffmpeg_exe_dir_policy: FfmpegExeDirPolicy,
 }
 
 impl Default for ViewerState {
@@ -305,6 +320,7 @@ impl ViewerState {
             }),
             decode_limiter: DecodeConcurrencyLimiter::new(max_decode_permits),
             custom_system_kvcomm_roots: None,
+            ffmpeg_exe_dir_policy: FfmpegExeDirPolicy::HostExeDir,
         }
     }
 
@@ -318,6 +334,37 @@ impl ViewerState {
             }),
             decode_limiter: DecodeConcurrencyLimiter::new(DEFAULT_DECODE_CONCURRENCY),
             custom_system_kvcomm_roots: Some(roots),
+            ffmpeg_exe_dir_policy: FfmpegExeDirPolicy::HostExeDir,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_ffmpeg_exe_dir(exe_dir: Option<PathBuf>) -> Self {
+        Self {
+            shared: Arc::new(ViewerStateShared {
+                mutex: Mutex::new(ViewerStateInner::default()),
+                cv: Condvar::new(),
+            }),
+            decode_limiter: DecodeConcurrencyLimiter::new(DEFAULT_DECODE_CONCURRENCY),
+            custom_system_kvcomm_roots: None,
+            ffmpeg_exe_dir_policy: FfmpegExeDirPolicy::Override(exe_dir),
+        }
+    }
+
+    pub(crate) fn resolve_effective_ffmpeg(
+        &self,
+        configured_path: Option<&str>,
+    ) -> EffectiveFfmpeg {
+        match &self.ffmpeg_exe_dir_policy {
+            FfmpegExeDirPolicy::HostExeDir => ffmpeg::resolve_effective_ffmpeg(configured_path),
+            #[cfg(test)]
+            FfmpegExeDirPolicy::Override(exe_dir_override) => {
+                ffmpeg::resolve_effective_ffmpeg_with_exe_dir(
+                    configured_path,
+                    exe_dir_override.as_deref(),
+                )
+            }
         }
     }
 
@@ -569,6 +616,7 @@ pub struct ViewerAccountContextDto {
     pub has_media_shards: bool,
     pub has_v2_media_key: bool,
     pub has_ffmpeg_configured: bool,
+    pub ffmpeg_source: FfmpegSource,
 }
 
 /// 聊天会话列表条目 DTO。
@@ -1191,7 +1239,8 @@ fn build_account_context_dto(handle: &SessionHandle) -> ViewerAccountContextDto 
         has_v2_media_key: handle.verified_v2_key.is_some()
             || handle.has_vault_v2_key
             || handle.has_kvcomm_files,
-        has_ffmpeg_configured: handle.ffmpeg_path.is_some(),
+        has_ffmpeg_configured: handle.ffmpeg_source != FfmpegSource::None,
+        ffmpeg_source: handle.ffmpeg_source,
     }
 }
 
@@ -2168,12 +2217,12 @@ pub(crate) fn resolve_active_account_and_db_with_paths(
 
     let read_guard = state.acquire_read_guard(&account_id)?;
     let workspace_dir = PathBuf::from(&cfg.workspace_dir);
-    let ffmpeg_path = cfg.ffmpeg_path.as_deref().map(PathBuf::from);
+    let effective_ffmpeg = state.resolve_effective_ffmpeg(cfg.ffmpeg_path.as_deref());
     let system_kvcomm_roots = state.resolve_system_kvcomm_roots(allow_system_kvcomm);
     let session = open_viewer_session(
         &workspace_dir,
         &account_id,
-        ffmpeg_path,
+        effective_ffmpeg,
         None,
         system_kvcomm_roots,
     )?;
@@ -2213,7 +2262,7 @@ fn acquire_session_with_paths(
     let read_guard = state.acquire_read_guard(&account_id)?;
 
     let workspace_dir = PathBuf::from(&cfg.workspace_dir);
-    let ffmpeg_path = cfg.ffmpeg_path.as_deref().map(PathBuf::from);
+    let effective_ffmpeg = state.resolve_effective_ffmpeg(cfg.ffmpeg_path.as_deref());
     let system_kvcomm_roots = state.resolve_system_kvcomm_roots(allow_system_kvcomm);
 
     // 1. 短持锁尝试复用既有 ViewerSession
@@ -2223,7 +2272,8 @@ fn acquire_session_with_paths(
             && session.matches(
                 &account_id,
                 &workspace_dir,
-                ffmpeg_path.as_deref(),
+                effective_ffmpeg.path.as_deref(),
+                effective_ffmpeg.source,
                 &system_kvcomm_roots,
             )
             && (source_account_dir_override.is_none()
@@ -2237,7 +2287,7 @@ fn acquire_session_with_paths(
     let new_session = open_viewer_session(
         &workspace_dir,
         &account_id,
-        ffmpeg_path,
+        effective_ffmpeg,
         source_account_dir_override,
         system_kvcomm_roots,
     )?;
@@ -2250,6 +2300,7 @@ fn acquire_session_with_paths(
                 &new_session.account_id,
                 &new_session.workspace_dir,
                 new_session.ffmpeg_path.as_deref(),
+                new_session.ffmpeg_source,
                 &new_session.system_kvcomm_roots,
             )
             && existing.source_account_dir == new_session.source_account_dir
@@ -2273,7 +2324,7 @@ fn acquire_session_with_paths(
 fn open_viewer_session(
     workspace_dir: &Path,
     account_id: &str,
-    ffmpeg_path: Option<PathBuf>,
+    effective_ffmpeg: EffectiveFfmpeg,
     source_account_dir_override: Option<PathBuf>,
     system_kvcomm_roots: Vec<PathBuf>,
 ) -> Result<ViewerSession, AppError> {
@@ -2345,7 +2396,8 @@ fn open_viewer_session(
         db,
         media_cache,
         source_account_dir,
-        ffmpeg_path,
+        ffmpeg_path: effective_ffmpeg.path,
+        ffmpeg_source: effective_ffmpeg.source,
         system_kvcomm_roots,
         verified_v2_key: None,
         verified_emoticon_key: None,
@@ -3199,6 +3251,7 @@ mod tests {
         assert!(ctx.has_hardlink_db);
         assert!(ctx.has_media_shards);
         assert!(!ctx.has_ffmpeg_configured);
+        assert_eq!(ctx.ffmpeg_source, FfmpegSource::None);
 
         // 会话列表倒序 + 本地关键字搜索
         let all_sessions = must_ok(
@@ -4996,5 +5049,100 @@ mod tests {
                 "指向源目录外的符号链接文件必须被安全过滤"
             );
         }
+    }
+
+    #[test]
+    fn viewer_account_context_reflects_custom_sidecar_and_none_ffmpeg_sources() {
+        let (temp, paths, _synth) = setup_synthetic_viewer_env();
+
+        // 1. 无 custom 且无 sidecar -> None / false
+        let empty_exe_dir = temp.path().join("exe_empty");
+        must_ok(fs::create_dir_all(&empty_exe_dir), "创建空宿主目录");
+        let state_none = ViewerState::with_ffmpeg_exe_dir(Some(empty_exe_dir));
+        let ctx_none = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state_none),
+            "无 ffmpeg 浏览上下文",
+        );
+        assert_eq!(ctx_none.ffmpeg_source, FfmpegSource::None);
+        assert!(!ctx_none.has_ffmpeg_configured);
+
+        // 2. 无 custom 且宿主 binaries/ 存在内置 sidecar -> Sidecar / true
+        let sidecar_exe_dir = temp.path().join("exe_sidecar");
+        let sidecar_bin = sidecar_exe_dir
+            .join("binaries")
+            .join("ffmpeg-x86_64-pc-windows-msvc.exe");
+        must_ok(
+            fs::create_dir_all(sidecar_exe_dir.join("binaries")),
+            "创建 binaries 目录",
+        );
+        must_ok(fs::write(&sidecar_bin, b"sidecar-stub"), "写入 sidecar 桩文件");
+        let state_sidecar = ViewerState::with_ffmpeg_exe_dir(Some(sidecar_exe_dir));
+        let ctx_sidecar = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state_sidecar),
+            "sidecar 浏览上下文",
+        );
+        assert_eq!(ctx_sidecar.ffmpeg_source, FfmpegSource::Sidecar);
+        assert!(ctx_sidecar.has_ffmpeg_configured);
+
+        // 3. 配置缺失的自定义路径 -> 自动回退至内置 sidecar
+        let mut cfg = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        cfg.ffmpeg_path = Some(
+            temp.path()
+                .join("missing_custom")
+                .join("ffmpeg.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _ = must_ok(
+            save_global_config_with_paths_and_viewer(&paths, cfg, &state_sidecar),
+            "保存缺失自定义路径",
+        );
+        let ctx_fallback = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state_sidecar),
+            "缺失自定义路径应回退 sidecar",
+        );
+        assert_eq!(ctx_fallback.ffmpeg_source, FfmpegSource::Sidecar);
+        assert!(ctx_fallback.has_ffmpeg_configured);
+
+        // 4. 配置合法存在的自定义路径 -> Custom 优先于 Sidecar
+        let custom_bin = temp.path().join("custom_bin").join("ffmpeg.exe");
+        must_ok(
+            fs::create_dir_all(temp.path().join("custom_bin")),
+            "创建自定义目录",
+        );
+        must_ok(fs::write(&custom_bin, b"custom-stub"), "写入自定义桩文件");
+        let mut cfg_custom = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        cfg_custom.ffmpeg_path = Some(custom_bin.to_string_lossy().into_owned());
+        let _ = must_ok(
+            save_global_config_with_paths_and_viewer(&paths, cfg_custom, &state_sidecar),
+            "保存合法自定义路径",
+        );
+        let ctx_custom = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state_sidecar),
+            "自定义 ffmpeg 浏览上下文",
+        );
+        assert_eq!(ctx_custom.ffmpeg_source, FfmpegSource::Custom);
+        assert!(ctx_custom.has_ffmpeg_configured);
+
+        // 5. 伪造在 xwechat_files 内的 sidecar 必须被拒绝
+        let mut cfg_clear = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        cfg_clear.ffmpeg_path = None;
+        let _ = must_ok(
+            save_global_config_with_paths_and_viewer(&paths, cfg_clear, &state_sidecar),
+            "清空自定义路径",
+        );
+        let bad_exe_dir = temp.path().join("xwechat_files").join("fake_host");
+        must_ok(fs::create_dir_all(&bad_exe_dir), "创建微信目录内伪造宿主目录");
+        must_ok(
+            fs::write(bad_exe_dir.join("ffmpeg.exe"), b"evil"),
+            "写入伪造 sidecar",
+        );
+        let state_bad = ViewerState::with_ffmpeg_exe_dir(Some(bad_exe_dir));
+        let ctx_bad = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state_bad),
+            "伪造微信目录 sidecar 必须被拦截",
+        );
+        assert_eq!(ctx_bad.ffmpeg_source, FfmpegSource::None);
+        assert!(!ctx_bad.has_ffmpeg_configured);
     }
 }
