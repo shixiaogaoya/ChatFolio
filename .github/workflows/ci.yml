@@ -29,6 +29,15 @@ jobs:
       - name: Validate OpenSpec
         run: npx --yes @fission-ai/openspec validate --all --strict --no-interactive
 
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck frontend
+        run: npm run typecheck
+
+      - name: Build frontend bundle
+        run: npm run build
+
       - name: Run CI script unit tests
         run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
 
@@ -40,6 +49,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,6 +68,12 @@ jobs:
 
       - name: Audit redlines (full)
         run: python scripts/ci/audit_redlines.py
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend bundle
+        run: npm run build
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

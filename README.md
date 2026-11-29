@@ -89,7 +89,7 @@ workspace/
 | | [`add-media-decode`](./openspec/changes/archive/2026-11-29-add-media-decode/proposal.md) | V1/动态 V2 校验解密、WxAM 拆包降级与内存/文件 SILK→WAV | 已归档 |
 | | [`fix-v42-key`](./openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) | `raw_enc_key` 双模式直解与微信 4.1.10+/4.2 `Config.Cipher` 只读扫描 | 已归档（含未实测留痕） |
 | | [`init-ci`](./openspec/changes/archive/2026-11-29-init-ci/proposal.md) | OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 已归档 |
-| **M1 桌面壳层** | `init-tauri-shell` | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程 | 规划中 |
+| **M1 桌面壳层** | [`init-tauri-shell`](./openspec/changes/init-tauri-shell/proposal.md) | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程 | 进行中 |
 | | `add-setup-wizard` | 初始化引导、本机多账号切换、离线目录+手填密钥导入与诊断提示 | 规划中 |
 | **M2 浏览检索** | `add-chat-viewer` | 三栏聊天浏览器、虚拟滚动、合并转发/卡片展示与媒体懒加载 | 规划中 |
 | | `add-fts-search` | 独立 `fts.db` + CJK 单字/英数预分词 FTS5 全文搜索与结果跳转 | 规划中 |

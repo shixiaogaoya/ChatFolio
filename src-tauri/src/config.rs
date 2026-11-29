@@ -1,0 +1,647 @@
+//! 全局配置模型（`config.json`）、`bootstrap.json` 指针管理与原子持久化。
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+/// 当前 `GlobalConfig` 与 `bootstrap.json` 的结构版本。
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+const APP_DIR_NAME: &str = "MemoTrace";
+const DEFAULT_WORKSPACE_DIR_NAME: &str = "workspace";
+const CONFIG_FILE_NAME: &str = "config.json";
+const BOOTSTRAP_FILE_NAME: &str = "bootstrap.json";
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 界面主题偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// 持久化在 `<workspace_dir>/config.json` 中的全局配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalConfig {
+    pub schema_version: u32,
+    #[serde(default = "String::new")]
+    pub workspace_dir: String,
+    pub active_account_id: Option<String>,
+    pub update_check_enabled: bool,
+    pub proxy_url: Option<String>,
+    pub theme: ThemePreference,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        let default_workspace = resolve_config_paths()
+            .map(|paths| paths.default_workspace_dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            workspace_dir: default_workspace,
+            active_account_id: None,
+            update_check_enabled: false,
+            proxy_url: None,
+            theme: ThemePreference::System,
+        }
+    }
+}
+
+/// 位于 `<app_local_data>\MemoTrace\bootstrap.json` 的工作目录指针。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BootstrapPointer {
+    schema_version: u32,
+    workspace_dir: String,
+}
+
+/// 解析后的应用数据目录与默认工作目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPaths {
+    pub app_data_dir: PathBuf,
+    pub default_workspace_dir: PathBuf,
+}
+
+impl ConfigPaths {
+    /// 返回 `bootstrap.json` 指针文件路径。
+    #[must_use]
+    pub fn bootstrap_file(&self) -> PathBuf {
+        self.app_data_dir.join(BOOTSTRAP_FILE_NAME)
+    }
+}
+
+/// 从环境变量解析默认应用数据目录与默认工作目录。
+///
+/// Windows 优先使用 `%LOCALAPPDATA%\MemoTrace\workspace`，缺失时回退至
+/// `%USERPROFILE%\AppData\Local\MemoTrace\workspace`。
+pub fn resolve_config_paths() -> Result<ConfigPaths, String> {
+    let local_app_data = resolve_local_app_data_base()?;
+    let app_data_dir = local_app_data.join(APP_DIR_NAME);
+    let default_workspace_dir = app_data_dir.join(DEFAULT_WORKSPACE_DIR_NAME);
+    Ok(ConfigPaths {
+        app_data_dir,
+        default_workspace_dir,
+    })
+}
+
+fn resolve_local_app_data_base() -> Result<PathBuf, String> {
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(local));
+    }
+    if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(profile).join("AppData").join("Local"));
+    }
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(".local").join("share"));
+    }
+    Err("无法解析 LOCALAPPDATA 或 USERPROFILE 环境变量，无法确定默认工作目录".to_owned())
+}
+
+/// 返回当前系统的默认工作目录字符串。
+pub fn get_default_workspace_dir() -> Result<String, String> {
+    let paths = resolve_config_paths()?;
+    Ok(paths.default_workspace_dir.to_string_lossy().into_owned())
+}
+
+/// 返回当前生效的 `config.json` 完整路径（读取 `bootstrap.json` 指针，不修改磁盘）。
+pub fn resolve_active_config_path() -> Result<PathBuf, String> {
+    let paths = resolve_config_paths()?;
+    resolve_active_config_path_with_paths(&paths)
+}
+
+/// 使用指定 [`ConfigPaths`] 解析当前生效的 `config.json` 路径。
+pub fn resolve_active_config_path_with_paths(paths: &ConfigPaths) -> Result<PathBuf, String> {
+    let workspace_dir = resolve_active_workspace_dir(paths)?;
+    Ok(workspace_dir.join(CONFIG_FILE_NAME))
+}
+
+/// 从当前生效的工作目录加载 `GlobalConfig`；首次启动尚无配置时生成并原子落盘默认配置。
+pub fn load_global_config() -> Result<GlobalConfig, String> {
+    let paths = resolve_config_paths()?;
+    load_global_config_with_paths(&paths)
+}
+
+/// 使用指定 [`ConfigPaths`] 加载 `GlobalConfig`。
+pub fn load_global_config_with_paths(paths: &ConfigPaths) -> Result<GlobalConfig, String> {
+    let workspace_dir = resolve_active_workspace_dir(paths)?;
+    let config_path = workspace_dir.join(CONFIG_FILE_NAME);
+
+    if config_path.exists() {
+        let raw = fs::read_to_string(&config_path)
+            .map_err(|err| format!("读取配置文件失败 ({}): {err}", config_path.display()))?;
+        let mut config: GlobalConfig = serde_json::from_str(&raw)
+            .map_err(|err| format!("配置文件 JSON 解析失败 ({}): {err}", config_path.display()))?;
+
+        if config.schema_version == 0 {
+            config.schema_version = CURRENT_SCHEMA_VERSION;
+        } else if config.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "不支持的配置 schema_version: {}（仅支持 {CURRENT_SCHEMA_VERSION}）",
+                config.schema_version
+            ));
+        }
+
+        if config.workspace_dir.trim().is_empty() {
+            config.workspace_dir = workspace_dir.to_string_lossy().into_owned();
+        } else {
+            let normalized = validate_and_normalize_workspace_dir(&config.workspace_dir)?;
+            config.workspace_dir = normalized.to_string_lossy().into_owned();
+        }
+        config.active_account_id = normalize_optional_text(config.active_account_id);
+        config.proxy_url = normalize_optional_text(config.proxy_url);
+        return Ok(config);
+    }
+
+    let initial = GlobalConfig {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+        active_account_id: None,
+        update_check_enabled: false,
+        proxy_url: None,
+        theme: ThemePreference::System,
+    };
+    save_global_config_with_paths(paths, initial)
+}
+
+/// 校验并原子保存 `GlobalConfig` 到 `<workspace_dir>/config.json`，并同步更新 `bootstrap.json`。
+pub fn save_global_config(config: GlobalConfig) -> Result<GlobalConfig, String> {
+    let paths = resolve_config_paths()?;
+    save_global_config_with_paths(&paths, config)
+}
+
+/// 使用指定 [`ConfigPaths`] 校验并原子保存 `GlobalConfig`。
+pub fn save_global_config_with_paths(
+    paths: &ConfigPaths,
+    mut config: GlobalConfig,
+) -> Result<GlobalConfig, String> {
+    if config.schema_version == 0 {
+        config.schema_version = CURRENT_SCHEMA_VERSION;
+    } else if config.schema_version != CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "不支持的配置 schema_version: {}（仅支持 {CURRENT_SCHEMA_VERSION}）",
+            config.schema_version
+        ));
+    }
+
+    let normalized_workspace = validate_and_normalize_workspace_dir(&config.workspace_dir)?;
+    if normalized_workspace.exists() && !normalized_workspace.is_dir() {
+        return Err(format!(
+            "工作目录路径已存在且不是目录: {}",
+            normalized_workspace.display()
+        ));
+    }
+
+    config.workspace_dir = normalized_workspace.to_string_lossy().into_owned();
+    config.active_account_id = normalize_optional_text(config.active_account_id);
+    config.proxy_url = normalize_optional_text(config.proxy_url);
+
+    let config_path = normalized_workspace.join(CONFIG_FILE_NAME);
+    atomic_write_json(&config_path, &config)?;
+
+    let pointer = BootstrapPointer {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        workspace_dir: config.workspace_dir.clone(),
+    };
+    atomic_write_json(&paths.bootstrap_file(), &pointer)?;
+
+    Ok(config)
+}
+
+fn resolve_active_workspace_dir(paths: &ConfigPaths) -> Result<PathBuf, String> {
+    let bootstrap_path = paths.bootstrap_file();
+    if bootstrap_path.exists() {
+        let raw = fs::read_to_string(&bootstrap_path)
+            .map_err(|err| format!("读取工作区指针失败 ({}): {err}", bootstrap_path.display()))?;
+        let pointer: BootstrapPointer = serde_json::from_str(&raw).map_err(|err| {
+            format!(
+                "工作区指针 bootstrap.json 解析失败 ({}): {err}",
+                bootstrap_path.display()
+            )
+        })?;
+        if pointer.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "不支持的 bootstrap.json schema_version: {}",
+                pointer.schema_version
+            ));
+        }
+        return validate_and_normalize_workspace_dir(&pointer.workspace_dir);
+    }
+
+    let default_str = paths.default_workspace_dir.to_string_lossy();
+    validate_and_normalize_workspace_dir(&default_str)
+}
+
+fn normalize_optional_text(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// 校验并规范化工作目录路径：
+/// - 拒绝空路径、含 NUL 字节路径、相对路径（含盘符相对路径）；
+/// - 拒绝任何指向或落入 `xwechat_files` / `db_storage` 路径段内的目录（含符号链接/目录联接目标）。
+pub fn validate_and_normalize_workspace_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("工作目录路径不能为空".to_owned());
+    }
+    if trimmed.contains('\0') {
+        return Err("工作目录路径包含非法空字符".to_owned());
+    }
+
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err(format!("工作目录必须为绝对路径，拒绝相对路径: {trimmed}"));
+    }
+
+    let normalized = normalize_lexical_path(candidate)?;
+    ensure_not_wechat_source_path(&normalized)?;
+    ensure_canonical_ancestor_not_wechat_source(&normalized)?;
+
+    Ok(normalized)
+}
+
+fn normalize_lexical_path(path: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    let mut normal_depth: usize = 0;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth == 0 {
+                    return Err(format!(
+                        "工作目录路径包含越界父级跳转 `..`: {}",
+                        path.display()
+                    ));
+                }
+                normalized.pop();
+                normal_depth = normal_depth.saturating_sub(1);
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                normal_depth = normal_depth.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(normalized)
+}
+
+fn is_forbidden_wechat_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("xwechat_files") || segment.eq_ignore_ascii_case("db_storage")
+}
+
+fn ensure_not_wechat_source_path(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        if let Component::Normal(seg) = component {
+            let seg_str = seg.to_string_lossy();
+            if is_forbidden_wechat_segment(&seg_str) {
+                return Err(format!(
+                    "红线拦截：工作目录禁止指向或落入微信源数据目录 `{seg_str}` ({})",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_canonical_ancestor_not_wechat_source(path: &Path) -> Result<(), String> {
+    let mut probe = Some(path);
+    while let Some(current) = probe {
+        if current.exists() {
+            if let Ok(canonical) = fs::canonicalize(current) {
+                ensure_not_wechat_source_path(&canonical)?;
+            }
+            break;
+        }
+        probe = current.parent();
+    }
+    Ok(())
+}
+
+fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| format!("序列化 JSON 失败 ({}): {err}", target.display()))?;
+    bytes.push(b'\n');
+    atomic_write_bytes(target, &bytes)
+}
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(parent) = target.parent() else {
+        return Err(format!("无效的目标文件路径: {}", target.display()));
+    };
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("创建目录失败 ({}): {err}", parent.display()))?;
+
+    let file_name = target
+        .file_name()
+        .map_or_else(|| "config".to_owned(), |name| name.to_string_lossy().into_owned());
+
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!("创建排他临时文件失败 ({}): {err}", tmp_path.display()));
+            }
+        }
+    }
+
+    let Some((tmp_path, mut file)) = created else {
+        return Err(format!("创建排他临时文件重试次数耗尽 ({})", target.display()));
+    };
+
+    let write_result = (|| -> Result<(), String> {
+        file.write_all(bytes)
+            .map_err(|err| format!("写入临时文件失败 ({}): {err}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("刷盘同步失败 ({}): {err}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "原子替换配置文件失败 ({} -> {}): {err}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn must_ok<T, E: core::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(value) => value,
+            Err(err) => panic!("{ctx}: {err}"),
+        }
+    }
+
+    fn must_err<T: core::fmt::Debug, E>(res: Result<T, E>, ctx: &str) -> E {
+        match res {
+            Ok(value) => panic!("{ctx}: expected Err, got Ok({value:?})"),
+            Err(err) => err,
+        }
+    }
+
+    fn test_paths(temp: &TempDir) -> ConfigPaths {
+        let app_data_dir = temp.path().join("MemoTrace");
+        let default_workspace_dir = app_data_dir.join("workspace");
+        ConfigPaths {
+            app_data_dir,
+            default_workspace_dir,
+        }
+    }
+
+    #[test]
+    fn first_load_generates_default_config_and_bootstrap() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+
+        let loaded = must_ok(load_global_config_with_paths(&paths), "load default config");
+        assert_eq!(loaded.schema_version, 1);
+        assert_eq!(
+            loaded.workspace_dir,
+            paths.default_workspace_dir.to_string_lossy()
+        );
+        assert_eq!(loaded.active_account_id, None);
+        assert!(!loaded.update_check_enabled);
+        assert_eq!(loaded.proxy_url, None);
+        assert_eq!(loaded.theme, ThemePreference::System);
+
+        assert!(paths.default_workspace_dir.join("config.json").is_file());
+        assert!(paths.bootstrap_file().is_file());
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_preserves_fields() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+        let initial = must_ok(load_global_config_with_paths(&paths), "load initial");
+
+        let updated = GlobalConfig {
+            schema_version: 1,
+            workspace_dir: initial.workspace_dir,
+            active_account_id: Some("  acct_demo_01 ".to_owned()),
+            update_check_enabled: true,
+            proxy_url: Some(" http://127.0.0.1:7897 ".to_owned()),
+            theme: ThemePreference::Dark,
+        };
+
+        let saved = must_ok(save_global_config_with_paths(&paths, updated), "save config");
+        assert_eq!(saved.active_account_id.as_deref(), Some("acct_demo_01"));
+        assert!(saved.update_check_enabled);
+        assert_eq!(saved.proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(saved.theme, ThemePreference::Dark);
+
+        let reloaded = must_ok(load_global_config_with_paths(&paths), "reload config");
+        assert_eq!(reloaded, saved);
+    }
+
+    #[test]
+    fn switching_workspace_updates_bootstrap_and_writes_new_config() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+        let _ = must_ok(load_global_config_with_paths(&paths), "init default");
+
+        let new_workspace = temp.path().join("custom-workspace");
+        let switched = GlobalConfig {
+            schema_version: 1,
+            workspace_dir: new_workspace.to_string_lossy().into_owned(),
+            active_account_id: Some("acct_alpha".to_owned()),
+            update_check_enabled: false,
+            proxy_url: Some("   ".to_owned()),
+            theme: ThemePreference::Light,
+        };
+
+        let saved = must_ok(
+            save_global_config_with_paths(&paths, switched),
+            "switch workspace",
+        );
+        assert_eq!(saved.proxy_url, None);
+        assert!(new_workspace.join("config.json").is_file());
+
+        let active_cfg_path = must_ok(
+            resolve_active_config_path_with_paths(&paths),
+            "resolve active config path",
+        );
+        assert_eq!(active_cfg_path, new_workspace.join("config.json"));
+
+        let reloaded = must_ok(
+            load_global_config_with_paths(&paths),
+            "load from switched workspace",
+        );
+        assert_eq!(reloaded.theme, ThemePreference::Light);
+        assert_eq!(reloaded.active_account_id.as_deref(), Some("acct_alpha"));
+        assert_eq!(
+            reloaded.workspace_dir,
+            new_workspace.to_string_lossy().as_ref()
+        );
+    }
+
+    #[test]
+    fn rejects_empty_relative_and_wechat_source_paths() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+
+        let invalid_cases = [
+            "",
+            "   ",
+            "relative/workspace",
+            "./workspace",
+            r"C:\Users\demo\Documents\xwechat_files",
+            r"C:\Users\demo\Documents\xwechat_files\all_users\workspace",
+            r"D:\WeChatData\XWeChat_Files\cache",
+            r"D:\WeChatData\db_storage",
+            r"D:\WeChatData\acct_demo\DB_Storage\nested",
+            r"D:\safe\..\xwechat_files\sub",
+            r"D:\safe\..\db_storage\sub",
+            r"C:drive_relative_path",
+        ];
+
+        for raw in invalid_cases {
+            let candidate = GlobalConfig {
+                workspace_dir: raw.to_owned(),
+                ..GlobalConfig::default()
+            };
+            let err = must_err(
+                save_global_config_with_paths(&paths, candidate),
+                "invalid workspace_dir must be rejected",
+            );
+            assert_ne!(err, "");
+        }
+
+        let direct_sub = temp.path().join("xwechat_files").join("workspace");
+        assert!(
+            validate_and_normalize_workspace_dir(&direct_sub.to_string_lossy()).is_err(),
+            "direct xwechat_files subdir must be rejected"
+        );
+    }
+
+    #[test]
+    fn partial_config_json_uses_serde_defaults() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+
+        must_ok(
+            fs::create_dir_all(&paths.default_workspace_dir),
+            "mkdir workspace",
+        );
+        let config_path = paths.default_workspace_dir.join("config.json");
+        must_ok(
+            fs::write(&config_path, r#"{"theme": "dark"}"#),
+            "write partial config",
+        );
+
+        let loaded = must_ok(load_global_config_with_paths(&paths), "load partial config");
+        assert_eq!(loaded.schema_version, 1);
+        assert_eq!(
+            loaded.workspace_dir,
+            paths.default_workspace_dir.to_string_lossy()
+        );
+        assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert!(!loaded.update_check_enabled);
+        assert_eq!(loaded.active_account_id, None);
+        assert_eq!(loaded.proxy_url, None);
+    }
+
+    #[test]
+    fn malformed_config_and_bootstrap_json_return_explicit_errors_without_overwriting() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+
+        must_ok(
+            fs::create_dir_all(&paths.default_workspace_dir),
+            "mkdir workspace",
+        );
+        let config_path = paths.default_workspace_dir.join("config.json");
+        let broken_json = "{ not valid json";
+        must_ok(
+            fs::write(&config_path, broken_json),
+            "write malformed config",
+        );
+
+        let err = must_err(
+            load_global_config_with_paths(&paths),
+            "malformed config must fail",
+        );
+        assert!(err.contains("JSON"));
+        let on_disk = must_ok(fs::read_to_string(&config_path), "read back malformed config");
+        assert_eq!(on_disk, broken_json);
+
+        // 修复 config.json 后再损坏 bootstrap.json，也应显式报错且不覆盖
+        must_ok(fs::remove_file(&config_path), "remove broken config");
+        must_ok(fs::create_dir_all(&paths.app_data_dir), "mkdir app data");
+        must_ok(
+            fs::write(paths.bootstrap_file(), "{ broken bootstrap"),
+            "write broken bootstrap",
+        );
+
+        let bootstrap_err = must_err(
+            load_global_config_with_paths(&paths),
+            "malformed bootstrap must fail",
+        );
+        assert!(bootstrap_err.contains("bootstrap.json"));
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_file() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let target_dir = temp.path().join("occupied_as_dir");
+        must_ok(fs::create_dir_all(&target_dir), "create blocking directory");
+
+        // 目录占位导致 rename 失败时，临时文件应被清理且不遗留垃圾文件
+        let err = must_err(
+            atomic_write_bytes(&target_dir, b"{\"schema_version\":1}"),
+            "rename over directory must fail",
+        );
+        assert_ne!(err, "");
+
+        let leftovers: Vec<_> = must_ok(fs::read_dir(temp.path()), "list temp dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file should be cleaned up");
+    }
+}
