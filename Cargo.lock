@@ -2361,6 +2361,11 @@ version = "0.1.0-m0"
 dependencies = [
  "memotrace-core-db",
  "memotrace-core-media",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -2382,6 +2387,7 @@ name = "memotrace-core-media"
 version = "0.1.0-m0"
 dependencies = [
  "aes",
+ "cbc",
  "cc",
  "ecb",
  "md-5",

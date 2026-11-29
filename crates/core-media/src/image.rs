@@ -189,7 +189,7 @@ impl fmt::Debug for V2ImageKeySpec {
     }
 }
 
-fn encode_lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -882,7 +882,7 @@ fn collect_statistic_files_recursive(
     }
 }
 
-fn candidate_wxid_forms(wxid: &str) -> Vec<String> {
+pub(crate) fn candidate_wxid_forms(wxid: &str) -> Vec<String> {
     let trimmed = wxid.trim();
     let mut forms = Vec::new();
     if !trimmed.is_empty() {
@@ -900,13 +900,8 @@ fn candidate_wxid_forms(wxid: &str) -> Vec<String> {
     forms
 }
 
-/// 从本机 `kvcomm` 目录提取 `code`（优先文件名 `key_<code数字>_*.statistic`，辅以文件内容）
-/// 并结合 `wxid` 派生 `V2` 密钥，经样本校验通过后返回。
-pub fn derive_and_verify_v2_key_from_kvcomm(
-    kvcomm_dir: &Path,
-    wxid: &str,
-    sample_v2_dat: &[u8],
-) -> Result<V2ImageKeySpec, MediaError> {
+/// 从 `kvcomm` 目录收集去重保序的整型 `code` 列表（文件名 `key_<digits>_*.statistic` 优先，其次文件内容）。
+pub(crate) fn collect_kvcomm_codes_from_dir(kvcomm_dir: &Path) -> Result<Vec<u64>, MediaError> {
     let files = find_kvcomm_statistic_files(kvcomm_dir)?;
     if files.is_empty() {
         return Err(MediaError::MissingV2Key(format!(
@@ -915,7 +910,6 @@ pub fn derive_and_verify_v2_key_from_kvcomm(
         )));
     }
 
-    let wxids = candidate_wxid_forms(wxid);
     let mut seen_codes = BTreeSet::new();
     let mut ordered_codes = Vec::new();
 
@@ -938,6 +932,19 @@ pub fn derive_and_verify_v2_key_from_kvcomm(
             }
         }
     }
+
+    Ok(ordered_codes)
+}
+
+/// 从本机 `kvcomm` 目录提取 `code`（优先文件名 `key_<code数字>_*.statistic`，辅以文件内容）
+/// 并结合 `wxid` 派生 `V2` 密钥，经样本校验通过后返回。
+pub fn derive_and_verify_v2_key_from_kvcomm(
+    kvcomm_dir: &Path,
+    wxid: &str,
+    sample_v2_dat: &[u8],
+) -> Result<V2ImageKeySpec, MediaError> {
+    let ordered_codes = collect_kvcomm_codes_from_dir(kvcomm_dir)?;
+    let wxids = candidate_wxid_forms(wxid);
 
     for code in ordered_codes {
         for candidate_wxid in &wxids {

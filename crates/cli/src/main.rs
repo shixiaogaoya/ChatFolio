@@ -2,6 +2,7 @@
 
 mod cmd_decode_media;
 mod cmd_decrypt;
+mod cmd_export;
 mod cmd_fts;
 mod cmd_inspect_db;
 mod cmd_scan_key;
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         Some("inspect-db") => cmd_inspect_db::run(&args[1..]),
         Some("fts") => cmd_fts::run(&args[1..]),
         Some("decode-media") => cmd_decode_media::run(&args[1..]),
+        Some("export") => cmd_export::run(&args[1..]),
         Some("--help" | "-h" | "help") => {
             print_help();
             ExitCode::SUCCESS
@@ -92,5 +94,6 @@ fn print_help() {
     println!("  inspect-db    多账号只读探测、数据库巡检与合成账号演示（add-message-db）");
     println!("  fts           独立 fts.db 全文检索索引构建、状态查询、短词检索与演示（add-fts-search）");
     println!("  decode-media  V1/V2 图片解密、WxAM 拆包降级、SILK 转 WAV 与媒体缓存统计清理");
+    println!("  export        纯 file:// 按月 JSONP 分片离线 HTML 导出与合成演示（add-html-export）");
     println!("  help          显示帮助信息");
 }

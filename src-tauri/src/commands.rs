@@ -19,6 +19,11 @@ use tauri::Emitter;
 
 use crate::config::{self, GlobalConfig};
 use crate::error::AppError;
+use crate::export::{
+    self, ExportSessionItemDto, ExportState, ExportableAccountDto, HtmlExportReportDto,
+    JsonExportReportDto, MarkdownExportReportDto, RunHtmlExportInput, RunJsonExportInput,
+    RunMarkdownExportInput,
+};
 use crate::fts::{
     self, FtsSearchResponseDto, FtsState, FtsStatusDto, FtsSyncSummaryDto,
     GetSessionMessagesAroundInput, SearchFtsMessagesInput, SyncFtsIndexInput,
@@ -557,6 +562,86 @@ pub async fn clean_media_cache(
 ) -> Result<MediaCacheCleanReportDto, AppError> {
     let viewer = viewer_state.inner().clone();
     run_blocking_setup(move || sync::clean_media_cache(&viewer, &input)).await
+}
+
+// ---------------------------------------------------------------------------
+// add-html-export 4 个离线分片 HTML 导出 IPC 命令
+// ---------------------------------------------------------------------------
+
+/// 枚举工作区内可导出账号概览列表。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_exportable_accounts(
+    viewer_state: tauri::State<'_, ViewerState>,
+) -> Result<Vec<ExportableAccountDto>, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || export::list_exportable_accounts(&viewer)).await
+}
+
+/// 持 `ViewerState` 只读守卫列出指定账号的聊天会话供单账号导出勾选。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_export_account_sessions(
+    viewer_state: tauri::State<'_, ViewerState>,
+    account_id: String,
+) -> Result<Vec<ExportSessionItemDto>, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || export::list_export_account_sessions(&viewer, &account_id)).await
+}
+
+/// 在 `ExportState` 全局互斥保护下执行纯 `file://` 分片离线 HTML 导出并推送 `"export:progress"` 事件。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_html_export(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, ExportState>,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: RunHtmlExportInput,
+) -> Result<HtmlExportReportDto, AppError> {
+    let export_state = state.inner().clone();
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || export::run_html_export(&app_handle, &export_state, &viewer, &input))
+        .await
+}
+
+/// 在 `ExportState` 全局互斥保护下执行离线 Markdown 归档导出并推送 `"export:progress"` 事件。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_markdown_export(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, ExportState>,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: RunMarkdownExportInput,
+) -> Result<MarkdownExportReportDto, AppError> {
+    let export_state = state.inner().clone();
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || {
+        export::run_markdown_export(&app_handle, &export_state, &viewer, &input)
+    })
+    .await
+}
+
+/// 在 `ExportState` 全局互斥保护下执行结构化增量游标 JSON 导出并推送 `"export:progress"` 事件。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_json_export(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, ExportState>,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: RunJsonExportInput,
+) -> Result<JsonExportReportDto, AppError> {
+    let export_state = state.inner().clone();
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || export::run_json_export(&app_handle, &export_state, &viewer, &input))
+        .await
+}
+
+/// 协作式中止当前运行中的离线导出任务；若当前无任务则返回 `false`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn cancel_export(state: tauri::State<'_, ExportState>) -> Result<bool, AppError> {
+    let export_state = state.inner().clone();
+    run_blocking_setup(move || Ok(export::cancel_export(&export_state))).await
 }
 
 #[cfg(test)]

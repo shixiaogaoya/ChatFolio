@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::emoji::{EmoticonKeySpec, decrypt_emoticon_bytes};
 use crate::error::MediaError;
 use crate::image::{
     DetectedImageFormat, V2ImageKeySpec, decrypt_v1_xor_bytes, decrypt_v2_bytes,
@@ -322,6 +323,136 @@ impl AccountMediaCache {
         let target = self.cached_path_for_hash(&hash, ext);
         if self.lookup_cached(&hash, ext).is_none() {
             write_bytes_atomic(&target, &plain)?;
+        }
+        Ok(DecodeOutcome::Decoded {
+            kind,
+            output_path: target.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// 按需懒解码内存自定义表情字节并按内容 `SHA-256` 分层去重缓存：
+    /// 1. 复用既有 `media-cache/` 缓存；
+    /// 2. 明文图像魔数（非 `WxAM`）直接原子落盘；
+    /// 3. `wxgf` 交由 `WxAM` 拆包解帧或降级缩略图；
+    /// 4. 动态 `V2` 容器解密（含内嵌 `wxgf`）；
+    /// 5. 微信 4.x `AES-128-CBC` 表情解密（若提供已验真 `emoticon_key`，含内嵌 `wxgf`）；
+    /// 6. `V1` XOR 探测解密（含内嵌 `wxgf`）。
+    pub fn decode_emoji_bytes_cached(
+        &self,
+        raw: &[u8],
+        v2_key: Option<&V2ImageKeySpec>,
+        emoticon_key: Option<&EmoticonKeySpec>,
+        wxam_options: &WxamDecodeOptions,
+    ) -> Result<DecodeOutcome, MediaError> {
+        let hash = Self::sha256_hex(raw);
+
+        if raw.starts_with(WXAM_HEADER_PREFIX) {
+            let wxam_ext = wxam_options.output_format.extension();
+            if let Some(hit) = self.lookup_cached(&hash, wxam_ext) {
+                return Ok(DecodeOutcome::Decoded {
+                    kind: MediaKind::WxamHevcImage,
+                    output_path: hit.to_string_lossy().into_owned(),
+                });
+            }
+        } else {
+            let hit_kind = if raw.starts_with(V2_HEADER_PREFIX) {
+                MediaKind::V2AesImage
+            } else {
+                MediaKind::LegacyXorImage
+            };
+            for candidate_ext in ["jpg", "png", "gif", "webp", "bmp"] {
+                if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
+                    return Ok(DecodeOutcome::Decoded {
+                        kind: hit_kind,
+                        output_path: hit.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+        }
+
+        if let Some(fmt) = detect_plaintext_image_format(raw)
+            && fmt != DetectedImageFormat::Wxam
+        {
+            let target = self.cached_path_for_hash(&hash, fmt.extension());
+            write_bytes_atomic(&target, raw)?;
+            return Ok(DecodeOutcome::Decoded {
+                kind: MediaKind::LegacyXorImage,
+                output_path: target.to_string_lossy().into_owned(),
+            });
+        }
+
+        if raw.starts_with(WXAM_HEADER_PREFIX) {
+            let target = self.cached_path_for_hash(&hash, wxam_options.output_format.extension());
+            return decode_wxam_bytes_to_file(raw, &target, wxam_options);
+        }
+
+        if raw.starts_with(V2_HEADER_PREFIX) {
+            let key = v2_key.ok_or_else(|| {
+                MediaError::MissingV2Key("动态 V2 表情缺少已校验的密钥".to_owned())
+            })?;
+            let plain = decrypt_v2_bytes(raw, key)?;
+            return self.finalize_decoded_image_bytes(
+                &hash,
+                &plain,
+                MediaKind::V2AesImage,
+                wxam_options,
+            );
+        }
+
+        let mut cbc_err = None;
+        if let Some(key) = emoticon_key {
+            match decrypt_emoticon_bytes(raw, key) {
+                Ok(plain) => {
+                    return self.finalize_decoded_image_bytes(
+                        &hash,
+                        &plain,
+                        MediaKind::LegacyXorImage,
+                        wxam_options,
+                    );
+                }
+                Err(err) => cbc_err = Some(err),
+            }
+        }
+
+        match decrypt_v1_xor_bytes(raw) {
+            Ok((plain, _probe)) => self.finalize_decoded_image_bytes(
+                &hash,
+                &plain,
+                MediaKind::LegacyXorImage,
+                wxam_options,
+            ),
+            Err(v1_err) => Err(cbc_err.unwrap_or(v1_err)),
+        }
+    }
+
+    fn finalize_decoded_image_bytes(
+        &self,
+        hash: &str,
+        plain: &[u8],
+        kind: MediaKind,
+        wxam_options: &WxamDecodeOptions,
+    ) -> Result<DecodeOutcome, MediaError> {
+        if plain.starts_with(WXAM_HEADER_PREFIX) {
+            let wxam_ext = wxam_options.output_format.extension();
+            if let Some(hit) = self.lookup_cached(hash, wxam_ext) {
+                return Ok(DecodeOutcome::Decoded {
+                    kind: MediaKind::WxamHevcImage,
+                    output_path: hit.to_string_lossy().into_owned(),
+                });
+            }
+            let target = self.cached_path_for_hash(hash, wxam_ext);
+            return decode_wxam_bytes_to_file(plain, &target, wxam_options);
+        }
+
+        let Some(fmt) = detect_plaintext_image_format(plain) else {
+            return Err(MediaError::SampleVerificationFailed(
+                "解密后的表情数据未命中有效图像魔数头".to_owned(),
+            ));
+        };
+        let ext = fmt.extension();
+        let target = self.cached_path_for_hash(hash, ext);
+        if self.lookup_cached(hash, ext).is_none() {
+            write_bytes_atomic(&target, plain)?;
         }
         Ok(DecodeOutcome::Decoded {
             kind,

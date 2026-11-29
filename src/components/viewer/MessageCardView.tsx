@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   AppWindow,
   ArrowLeftRight,
   ExternalLink,
@@ -45,6 +46,7 @@ export interface MessageCardViewProps {
     }
   >;
   isSelf: boolean;
+  fallbackReason?: string;
   onAccountBusy?: (err: AppError) => void;
 }
 
@@ -103,7 +105,13 @@ const CATEGORY_META: Record<
   },
 };
 
-function InfoCardBody({ card }: { card: ViewerInfoCardDto }) {
+function InfoCardBody({
+  card,
+  fallbackReason,
+}: {
+  card: ViewerInfoCardDto;
+  fallbackReason?: string;
+}) {
   const meta = CATEGORY_META[card.category] ?? CATEGORY_META.unknown;
   const Icon = meta.icon;
 
@@ -121,6 +129,12 @@ function InfoCardBody({ card }: { card: ViewerInfoCardDto }) {
         {card.subtitle && (
           <div className="text-xs text-muted-foreground break-words">
             {card.subtitle}
+          </div>
+        )}
+        {fallbackReason && (
+          <div className="flex items-start gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-200 break-words">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{fallbackReason}</span>
           </div>
         )}
         {card.details.length > 0 && (
@@ -222,6 +236,7 @@ function AttachmentProbeSection({
 
 export function MessageCardView({
   content,
+  fallbackReason,
   onAccountBusy,
 }: MessageCardViewProps) {
   switch (content.type) {
@@ -319,7 +334,16 @@ export function MessageCardView({
       );
     }
 
-    case "emoji":
+    case "emoji": {
+      const normalizedReason = fallbackReason?.trim();
+      return (
+        <InfoCardBody
+          card={content.card}
+          fallbackReason={normalizedReason || undefined}
+        />
+      );
+    }
+
     case "red_packet":
     case "transfer":
     case "call":
