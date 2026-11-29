@@ -23,5 +23,5 @@
 
 ## 5. 本机窗口实测与远端 CI 验证
 
-- [ ] 5.1 Windows 本机启动 Tauri 桌面窗口（`npm run tauri dev` 或构建产物），实测本机多账号探测/切换、手动指定离线 `xwechat_files` 目录导入、三通道密钥入库（含错误密钥拦截诊断）、首次只读并行解密及状态持久化
-- [ ] 5.2 推送至 GitHub 仓库并确认远端 GitHub Actions CI（`openspec-and-policy` 与 `rust-windows`）双 Job 均绿色通过
+- [x] 5.1 Windows 本机启动 Tauri 桌面窗口（`npm run tauri dev` 或构建产物），实测本机多账号探测/切换、手动指定离线 `xwechat_files` 目录导入、三通道密钥入库（含错误密钥拦截诊断）、首次只读并行解密及状态持久化
+- [x] 5.2 推送至 GitHub 仓库并确认远端 GitHub Actions CI（`openspec-and-policy` 与 `rust-windows`）双 Job 均绿色通过
