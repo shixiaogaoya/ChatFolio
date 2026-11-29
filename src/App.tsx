@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
 import { ExportWorkspace } from "@/components/export/ExportWorkspace";
 import { FtsSearchWorkspace } from "@/components/search/FtsSearchWorkspace";
+import { UpdaterSection } from "@/components/settings/UpdaterSection";
 import { SyncManagerWorkspace } from "@/components/sync/SyncManagerWorkspace";
 import {
   type ChatJumpTarget,
@@ -42,15 +43,20 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
   type AppShellStatus,
+  checkForUpdates,
   formatIpcError,
   type GlobalConfig,
   getAppShellStatus,
   getDefaultWorkspaceDir,
   isDesktopHost,
+  isTauriRuntime,
   loadGlobalConfig,
   pickDirectory,
+  resolveRuntimeMode,
+  resolveShellFfmpegSource,
   saveGlobalConfig,
   type ThemePreference,
+  type UpdateCheckResultDto,
   validateFfmpegPathInput,
   validateProxyUrlInput,
   validateWorkspaceDirInput,
@@ -197,9 +203,12 @@ export default function App() {
   } | null>(null);
   const themeSaveSeqRef = useRef<number>(0);
   const jumpNonceRef = useRef<number>(0);
+  const startupUpdateTriggeredRef = useRef<boolean>(false);
   const [pendingJumpTarget, setPendingJumpTarget] =
     useState<ChatJumpTarget | null>(null);
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState<number>(0);
+  const [updateCheckResult, setUpdateCheckResult] =
+    useState<UpdateCheckResultDto | null>(null);
 
   const loadInitialState = useCallback(async () => {
     setIsLoading(true);
@@ -214,6 +223,21 @@ export default function App() {
       setDraftConfig(config);
       setProxyInput(normalizeOptionalInput(config.proxy_url));
       setFfmpegInput(normalizeOptionalInput(config.ffmpeg_path));
+
+      if (
+        !startupUpdateTriggeredRef.current &&
+        isTauriRuntime() &&
+        config.update_check_enabled === true
+      ) {
+        startupUpdateTriggeredRef.current = true;
+        void checkForUpdates({ manual: false })
+          .then((result) => {
+            setUpdateCheckResult(result);
+          })
+          .catch(() => {
+            // 启动静默检查失败时不弹窗打扰，用户可在设置页手动检查查看详情
+          });
+      }
     } catch (err) {
       setLoadError(formatIpcError(err));
     } finally {
@@ -413,6 +437,31 @@ export default function App() {
     [ffmpegInput],
   );
 
+  const ffmpegSourceBadge = useMemo(() => {
+    if (!shellStatus) {
+      return { variant: "secondary" as const, label: "检测中..." };
+    }
+    const source = resolveShellFfmpegSource(
+      shellStatus,
+      savedConfig?.ffmpeg_path,
+    );
+    if (source === "custom") {
+      return { variant: "success" as const, label: "自定义本机路径" };
+    }
+    if (source === "sidecar") {
+      return { variant: "success" as const, label: "内置 LGPL sidecar" };
+    }
+    return {
+      variant: "secondary" as const,
+      label: "未检测到（WxAM 降级缩略图）",
+    };
+  }, [shellStatus, savedConfig?.ffmpeg_path]);
+
+  const runtimeMode = useMemo(
+    () => resolveRuntimeMode(shellStatus),
+    [shellStatus],
+  );
+
   const hasUnsavedChanges = useMemo(
     () => !configsEqual(savedConfig, normalizedDraft),
     [savedConfig, normalizedDraft],
@@ -593,6 +642,19 @@ export default function App() {
                 纯浏览器只读演示模式（未运行在桌面宿主内）
               </Badge>
             )}
+            {updateCheckResult?.status === "available" &&
+              updateCheckResult.available_version && (
+                <button
+                  type="button"
+                  onClick={() => setActiveNav("overview")}
+                  className="cursor-pointer"
+                  title="前往工作区设置查看更新详情"
+                >
+                  <Badge variant="default">
+                    发现新版本 v{updateCheckResult.available_version}
+                  </Badge>
+                </button>
+              )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -684,7 +746,16 @@ export default function App() {
                   <CardHeader className="pb-3">
                     <div className="flex items-center justify-between gap-4">
                       <div>
-                        <CardTitle>桌面宿主与工作区概览</CardTitle>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <CardTitle>桌面宿主与工作区概览</CardTitle>
+                          {runtimeMode === "portable" ? (
+                            <Badge variant="warning">
+                              便携版（数据隔离于程序目录）
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline">安装版</Badge>
+                          )}
+                        </div>
                         <CardDescription>
                           所有解密副本、媒体缓存与检索库统一隔离存放在独立工作目录中。
                         </CardDescription>
@@ -903,12 +974,17 @@ export default function App() {
                       <Separator />
 
                       <div className="space-y-2">
-                        <label
-                          htmlFor="ffmpeg-path-input"
-                          className="text-sm font-medium"
-                        >
-                          本机 ffmpeg 可执行路径（ffmpeg_path，可选）
-                        </label>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label
+                            htmlFor="ffmpeg-path-input"
+                            className="text-sm font-medium"
+                          >
+                            本机 ffmpeg 可执行路径（ffmpeg_path，可选）
+                          </label>
+                          <Badge variant={ffmpegSourceBadge.variant}>
+                            {ffmpegSourceBadge.label}
+                          </Badge>
+                        </div>
                         <Input
                           id="ffmpeg-path-input"
                           className={cn(
@@ -916,7 +992,7 @@ export default function App() {
                             ffmpegValidationError &&
                               "border-destructive focus-visible:ring-destructive",
                           )}
-                          placeholder="留空时 WxAM 原图诚实降级展示缩略图，例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
+                          placeholder="留空时自动启用内置 LGPL sidecar（若未内置则 WxAM 降级缩略图），例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
                           value={ffmpegInput}
                           disabled={isLoading || !draftConfig}
                           onChange={(e) => {
@@ -930,38 +1006,48 @@ export default function App() {
                           </p>
                         ) : (
                           <p className="text-xs text-muted-foreground">
-                            仅读取用户显式指定的本机绝对路径（禁止落入微信源目录），不自动下载或捆绑二进制。
+                            正式安装包已内置裁剪版 LGPL{" "}
+                            <code className="font-mono">ffmpeg</code>{" "}
+                            sidecar，留空即可自动启用；仅在需覆盖内置版本或源码开发调试时手填本机绝对路径（禁止落入微信源目录）。
                           </p>
                         )}
                       </div>
 
                       <Separator />
 
-                      <div className="flex items-center justify-between gap-4">
-                        <div className="space-y-0.5">
-                          <div className="text-sm font-medium">
-                            更新检查开关（update_check_enabled）
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="space-y-0.5">
+                            <div className="text-sm font-medium">
+                              更新检查开关（update_check_enabled）
+                            </div>
+                            <div className="text-xs text-muted-foreground">
+                              默认关闭。开启并保存后，桌面端启动时将通过 minisign
+                              验签通道静默检查更新（绝不跳过验签，不自动覆盖安装）。
+                            </div>
                           </div>
-                          <div className="text-xs text-muted-foreground">
-                            默认关闭。M4 切片{" "}
-                            <code className="font-mono">add-auto-updater</code>{" "}
-                            接入后将按此偏好执行签名检查。
-                          </div>
+                          <Switch
+                            aria-label="更新检查开关"
+                            checked={draftConfig?.update_check_enabled ?? false}
+                            disabled={isLoading || !draftConfig}
+                            onCheckedChange={(checked) => {
+                              if (!draftConfig) {
+                                return;
+                              }
+                              setSaveFeedback(null);
+                              setDraftConfig({
+                                ...draftConfig,
+                                update_check_enabled: checked,
+                              });
+                            }}
+                          />
                         </div>
-                        <Switch
-                          aria-label="更新检查开关"
-                          checked={draftConfig?.update_check_enabled ?? false}
-                          disabled={isLoading || !draftConfig}
-                          onCheckedChange={(checked) => {
-                            if (!draftConfig) {
-                              return;
-                            }
-                            setSaveFeedback(null);
-                            setDraftConfig({
-                              ...draftConfig,
-                              update_check_enabled: checked,
-                            });
-                          }}
+
+                        <UpdaterSection
+                          runtimeMode={runtimeMode}
+                          refreshNonce={workspaceRefreshNonce}
+                          initialCheckResult={updateCheckResult}
+                          onCheckResultChange={setUpdateCheckResult}
                         />
                       </div>
 

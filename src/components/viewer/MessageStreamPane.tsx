@@ -20,6 +20,7 @@ import type { DetailModalMode } from "@/components/viewer/MessageDetailModal";
 import {
   formatSessionDisplayTitle,
   getViewerMessageKey,
+  getViewerWxamBadgeMeta,
   type ViewerMediaLoader,
   type VoicePlaybackState,
 } from "@/components/viewer/viewerUtils";
@@ -362,6 +363,10 @@ export function MessageStreamPane({
     setIsNearBottom(true);
   };
 
+  const wxamBadge = accountContext
+    ? getViewerWxamBadgeMeta(accountContext)
+    : null;
+
   if (!session) {
     return (
       <section className="flex flex-1 flex-col items-center justify-center p-8 text-center text-muted-foreground">
@@ -404,20 +409,13 @@ export function MessageStreamPane({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {accountContext && (
+          {accountContext && wxamBadge && (
             <div className="hidden items-center gap-1.5 sm:flex">
               <Badge variant="outline" className="font-mono text-[10px]">
                 分片 {accountContext.message_shard_count}
               </Badge>
-              <Badge
-                variant={
-                  accountContext.has_ffmpeg_configured ? "success" : "secondary"
-                }
-                className="text-[10px]"
-              >
-                {accountContext.has_ffmpeg_configured
-                  ? "WxAM: ffmpeg 已配置"
-                  : "WxAM: 仅缩略图降级"}
+              <Badge variant={wxamBadge.variant} className="text-[10px]">
+                {wxamBadge.label}
               </Badge>
             </div>
           )}

@@ -154,6 +154,78 @@ impl AppError {
             "如需完整归档，请清理部分产物或重新执行导出。",
         )
     }
+
+    /// 已有更新检查或下载安装任务正在运行（`UPDATER_BUSY`）。
+    #[must_use]
+    pub fn updater_busy() -> Self {
+        Self::new(
+            "UPDATER_BUSY",
+            "当前已有更新检查或下载安装任务正在进行，暂不可并发启动新任务。",
+            "请等待当前更新流程完成，或先点击「取消下载」后再重试。",
+        )
+    }
+
+    /// 尚未配置正式发布 minisign 公钥或 HTTPS 更新端点（`UPDATER_NOT_CONFIGURED`）。
+    #[must_use]
+    pub fn updater_not_configured(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new("UPDATER_NOT_CONFIGURED", message, hint)
+    }
+
+    /// 便携模式下禁止自动覆写本地程序（`UPDATER_PORTABLE_UNSUPPORTED`）。
+    #[must_use]
+    pub fn updater_portable_unsupported() -> Self {
+        Self::new(
+            "UPDATER_PORTABLE_UNSUPPORTED",
+            "当前处于便携模式（检测到 .memotrace-portable 标记），禁止自动下载并覆写本机程序。",
+            "请前往发布页面手动下载新版压缩包或安装包并自行覆盖升级。",
+        )
+    }
+
+    /// 代理地址格式不合法或协议不受支持（`UPDATER_INVALID_PROXY`）。
+    #[must_use]
+    pub fn updater_invalid_proxy(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new("UPDATER_INVALID_PROXY", message, hint)
+    }
+
+    /// 更新包 minisign 数字签名校验失败（`UPDATER_SIGNATURE_INVALID`）。
+    #[must_use]
+    pub fn updater_signature_invalid(message: impl Into<String>) -> Self {
+        Self::new(
+            "UPDATER_SIGNATURE_INVALID",
+            message,
+            "已拒绝安装未通过 minisign 公钥验签或签名版本不匹配的更新包；请勿绕过签名校验，并核对网络环境或发布渠道。",
+        )
+    }
+
+    /// 检查更新网络或清单解析失败（`UPDATER_CHECK_FAILED`）。
+    #[must_use]
+    pub fn updater_check_failed(message: impl Into<String>) -> Self {
+        Self::new(
+            "UPDATER_CHECK_FAILED",
+            message,
+            "请检查网络连接、代理设置或稍后重试；MemoTrace 仅通过 HTTPS 与官方签名清单检查更新。",
+        )
+    }
+
+    /// 下载或启动安装更新失败（`UPDATER_DOWNLOAD_FAILED`）。
+    #[must_use]
+    pub fn updater_download_failed(message: impl Into<String>) -> Self {
+        Self::new(
+            "UPDATER_DOWNLOAD_FAILED",
+            message,
+            "请检查网络稳定性、代理设置与目标磁盘空间后重试，或前往发布页面手动下载安装。",
+        )
+    }
+
+    /// 尚未检测到待安装版本或版本已变更（`UPDATER_NO_PENDING_UPDATE`）。
+    #[must_use]
+    pub fn updater_no_pending_update(message: impl Into<String>) -> Self {
+        Self::new(
+            "UPDATER_NO_PENDING_UPDATE",
+            message,
+            "请先点击「立即检查更新」获取最新签名更新清单后再发起下载安装。",
+        )
+    }
 }
 
 impl From<KeyError> for AppError {

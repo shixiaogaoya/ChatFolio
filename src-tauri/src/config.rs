@@ -82,11 +82,25 @@ impl ConfigPaths {
     }
 }
 
-/// 从环境变量解析默认应用数据目录与默认工作目录。
-///
-/// Windows 优先使用 `%LOCALAPPDATA%\MemoTrace\workspace`，缺失时回退至
-/// `%USERPROFILE%\AppData\Local\MemoTrace\workspace`。
+/// 解析默认应用数据目录与默认工作目录：
+/// - 若当前宿主处于便携模式（可执行文件同目录存在常规文件 `.memotrace-portable`），
+///   隔离返回 `<exe_dir>/data` 与 `<exe_dir>/workspace`，绝不触碰 `%LOCALAPPDATA%`；
+/// - 否则 Windows 优先使用 `%LOCALAPPDATA%\MemoTrace\workspace`，缺失时回退至
+///   `%USERPROFILE%\AppData\Local\MemoTrace\workspace`。
 pub fn resolve_config_paths() -> Result<ConfigPaths, String> {
+    let exe_dir = crate::ffmpeg::current_exe_dir();
+    resolve_config_paths_for_exe_dir(exe_dir.as_deref())
+}
+
+/// 基于显式宿主目录解析应用数据目录与默认工作目录（便于离线单元测试隔离宿主目录）。
+pub fn resolve_config_paths_for_exe_dir(exe_dir: Option<&Path>) -> Result<ConfigPaths, String> {
+    if let Some(dir) = exe_dir
+        && crate::portable::detect_runtime_mode_in_dir(Some(dir))
+            == crate::portable::RuntimeMode::Portable
+    {
+        return crate::portable::resolve_portable_paths(dir);
+    }
+
     let local_app_data = resolve_local_app_data_base()?;
     let app_data_dir = local_app_data.join(APP_DIR_NAME);
     let default_workspace_dir = app_data_dir.join(DEFAULT_WORKSPACE_DIR_NAME);
@@ -278,10 +292,7 @@ pub fn validate_and_normalize_ffmpeg_path(raw: &str) -> Result<PathBuf, String> 
         return Err(format!("本机 ffmpeg_path 必须为绝对路径，拒绝相对路径: {trimmed}"));
     }
 
-    ensure_not_wechat_source_path_labeled(candidate, "本机 ffmpeg_path")?;
-    let normalized = normalize_lexical_path(candidate)?;
-    ensure_not_wechat_source_path_labeled(&normalized, "本机 ffmpeg_path")?;
-    ensure_canonical_ancestor_not_wechat_source_labeled(&normalized, "本机 ffmpeg_path")?;
+    let normalized = validate_path_outside_wechat_source(candidate, "本机 ffmpeg_path")?;
 
     if normalized.is_dir() {
         return Err(format!(
@@ -363,11 +374,26 @@ fn normalize_lexical_path(path: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+/// 校验给定路径及其词法规范化路径、已存在规范化祖先均不落入微信源数据目录（`xwechat_files` / `db_storage`）。
+pub(crate) fn validate_path_outside_wechat_source(
+    path: &Path,
+    field_label: &str,
+) -> Result<PathBuf, String> {
+    ensure_not_wechat_source_path_labeled(path, field_label)?;
+    let normalized = normalize_lexical_path(path)?;
+    ensure_not_wechat_source_path_labeled(&normalized, field_label)?;
+    ensure_canonical_ancestor_not_wechat_source_labeled(&normalized, field_label)?;
+    Ok(normalized)
+}
+
 fn is_forbidden_wechat_segment(segment: &str) -> bool {
     segment.eq_ignore_ascii_case("xwechat_files") || segment.eq_ignore_ascii_case("db_storage")
 }
 
-fn ensure_not_wechat_source_path_labeled(path: &Path, field_label: &str) -> Result<(), String> {
+pub(crate) fn ensure_not_wechat_source_path_labeled(
+    path: &Path,
+    field_label: &str,
+) -> Result<(), String> {
     for component in path.components() {
         if let Component::Normal(seg) = component {
             let seg_str = seg.to_string_lossy();
@@ -779,6 +805,59 @@ mod tests {
         assert_eq!(
             saved.ffmpeg_path.as_deref(),
             Some(valid_bin.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn portable_marker_isolates_config_paths_from_local_app_data() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let portable_exe_dir = temp.path().join("MemoTrace_Portable");
+        must_ok(fs::create_dir_all(&portable_exe_dir), "create portable dir");
+
+        // 无 .memotrace-portable 标记时保持原系统默认路径（不指向程序目录）
+        let installed_paths = must_ok(
+            resolve_config_paths_for_exe_dir(Some(&portable_exe_dir)),
+            "resolve installed config paths",
+        );
+        assert_ne!(installed_paths.app_data_dir, portable_exe_dir.join("data"));
+        assert_ne!(
+            installed_paths.default_workspace_dir,
+            portable_exe_dir.join("workspace")
+        );
+
+        // 写入常规文件 .memotrace-portable 后，数据与工作区完全隔离在程序同级目录
+        must_ok(
+            fs::write(
+                portable_exe_dir.join(crate::portable::PORTABLE_MARKER_FILE),
+                b"",
+            ),
+            "write portable marker",
+        );
+        let portable_paths = must_ok(
+            resolve_config_paths_for_exe_dir(Some(&portable_exe_dir)),
+            "resolve portable config paths",
+        );
+        assert_eq!(portable_paths.app_data_dir, portable_exe_dir.join("data"));
+        assert_eq!(
+            portable_paths.default_workspace_dir,
+            portable_exe_dir.join("workspace")
+        );
+
+        // 首次加载便携配置：bootstrap.json 落盘至 <exe_dir>/data，config.json 落盘至 <exe_dir>/workspace
+        let loaded = must_ok(
+            load_global_config_with_paths(&portable_paths),
+            "load portable global config",
+        );
+        assert_eq!(
+            loaded.workspace_dir,
+            portable_exe_dir.join("workspace").to_string_lossy()
+        );
+        assert!(portable_exe_dir.join("data").join("bootstrap.json").is_file());
+        assert!(
+            portable_exe_dir
+                .join("workspace")
+                .join("config.json")
+                .is_file()
         );
     }
 }

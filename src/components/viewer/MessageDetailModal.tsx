@@ -12,12 +12,14 @@ import { Button } from "@/components/ui/button";
 import {
   formatByteSize,
   formatMessageTime,
+  getViewerWxamBadgeMeta,
   type ViewerMediaLoader,
 } from "@/components/viewer/viewerUtils";
 import {
   type AppError,
   parseAppError,
   type ResolvedMediaDto,
+  type ViewerAccountContextDto,
   type ViewerForwardedItemDto,
   type ViewerMessageDto,
 } from "@/lib/tauri";
@@ -25,6 +27,7 @@ import {
 export type DetailModalMode = "image" | "merged_forward" | "meta";
 
 export interface MessageDetailModalProps {
+  accountContext?: ViewerAccountContextDto | null;
   message: ViewerMessageDto | null;
   mode: DetailModalMode;
   mediaLoader: ViewerMediaLoader;
@@ -82,6 +85,7 @@ function ForwardedTreeNode({
 }
 
 export function MessageDetailModal({
+  accountContext = null,
   message,
   mode,
   mediaLoader,
@@ -194,6 +198,10 @@ export function MessageDetailModal({
     return null;
   }
 
+  const wxamBadge = accountContext
+    ? getViewerWxamBadgeMeta(accountContext)
+    : null;
+
   const titleText =
     mode === "image"
       ? "本地图片原图预览"
@@ -250,7 +258,9 @@ export function MessageDetailModal({
                       </div>
                       <div>
                         {resolvedInfo.fallback_reason ||
-                          "未找到原图或缺少本机 ffmpeg_path（WxAM），仅展示本地缩略图或占位信息。"}
+                          (wxamBadge?.source === "none"
+                            ? "未找到原图或未检测到可用 ffmpeg（内置 sidecar / 自定义路径），WxAM 仅展示本地缩略图或占位信息。"
+                            : "未找到原图或 WxAM 原图解码失败，仅展示本地缩略图或占位信息。")}
                       </div>
                     </div>
                   </div>
@@ -284,6 +294,9 @@ export function MessageDetailModal({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                  {wxamBadge && (
+                    <Badge variant={wxamBadge.variant}>{wxamBadge.label}</Badge>
+                  )}
                   <Badge variant="outline" className="font-mono">
                     MD5: {message.content.md5 ?? "无"}
                   </Badge>

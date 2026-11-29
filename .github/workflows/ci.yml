@@ -62,7 +62,7 @@ jobs:
               run_rust=true
               run_frontend=true
             else
-              rust_re='^(Cargo\.(toml|lock)|crates/|src-tauri/|src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml|scripts/ci/)'
+              rust_re='^(Cargo\.(toml|lock)|crates/|src-tauri/tauri\.[^/]+\.conf\.json|src-tauri/|src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml|scripts/ci/)'
               frontend_re='^(src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml)'
               if printf '%s\n' "$files" | grep -Eq "$rust_re"; then
                 run_rust=true
@@ -106,6 +106,12 @@ jobs:
 
       - name: Run CI script unit tests
         run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
+
+      - name: Verify FFmpeg LGPL manifest
+        run: python3 scripts/ci/fetch_ffmpeg.py --verify-manifest
+
+      - name: Verify release bundle repo hygiene
+        run: python3 scripts/ci/verify_release_bundle.py --repo-only
 
       - name: Audit redlines (policy)
         run: python3 scripts/ci/audit_redlines.py --skip-cargo-metadata

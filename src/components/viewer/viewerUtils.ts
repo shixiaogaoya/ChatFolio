@@ -2,11 +2,46 @@ import { useEffect, useRef, useState } from "react";
 import {
   type AppError,
   type BlobUrlPool,
+  type FfmpegSource,
   parseAppError,
   type ResolvedMediaDto,
+  resolveViewerFfmpegSource,
+  type ViewerAccountContextDto,
   type ViewerMessageDto,
   type ViewerSessionDto,
 } from "@/lib/tauri";
+
+export function getViewerWxamBadgeMeta(
+  accountContext:
+    | Pick<ViewerAccountContextDto, "ffmpeg_source" | "has_ffmpeg_configured">
+    | null
+    | undefined,
+): {
+  source: FfmpegSource;
+  variant: "success" | "secondary";
+  label: string;
+} {
+  const source = resolveViewerFfmpegSource(accountContext);
+  if (source === "sidecar") {
+    return {
+      source,
+      variant: "success",
+      label: "WxAM: 内置 LGPL ffmpeg",
+    };
+  }
+  if (source === "custom") {
+    return {
+      source,
+      variant: "success",
+      label: "WxAM: 自定义 ffmpeg",
+    };
+  }
+  return {
+    source: "none",
+    variant: "secondary",
+    label: "WxAM: 降级缩略图",
+  };
+}
 
 export function getViewerMessageKey(msg: ViewerMessageDto): string {
   return `${msg.shard}:${msg.local_id}:${msg.server_id}`;

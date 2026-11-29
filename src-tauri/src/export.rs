@@ -350,11 +350,6 @@ fn normalize_session_ids(session_ids: Option<&[String]>) -> Option<Vec<String>> 
     (!out.is_empty()).then_some(out)
 }
 
-fn resolve_valid_ffmpeg_path(raw: Option<&str>) -> Option<PathBuf> {
-    raw.and_then(|path| config::validate_and_normalize_ffmpeg_path(path).ok())
-        .filter(|path| path.is_file())
-}
-
 fn open_account_db_readonly(
     account_id: &str,
     wxid: &str,
@@ -403,11 +398,11 @@ pub(crate) fn prepare_export_sources_with_paths(
     let account_ids = normalize_account_ids(raw_account_ids)?;
     let cfg = load_config_with_paths(paths)?;
     let workspace_dir = PathBuf::from(&cfg.workspace_dir);
-    let ffmpeg_path = resolve_valid_ffmpeg_path(cfg.ffmpeg_path.as_deref());
+    let effective_ffmpeg = viewer.resolve_effective_ffmpeg(cfg.ffmpeg_path.as_deref());
     let system_kvcomm_roots = viewer.resolve_system_kvcomm_roots(allow_system_kvcomm);
     let ctx = AccountPrepareContext {
         workspace_dir: &workspace_dir,
-        ffmpeg_path: ffmpeg_path.as_deref(),
+        ffmpeg_path: effective_ffmpeg.path.as_deref(),
         system_kvcomm_roots: &system_kvcomm_roots,
         media,
     };
@@ -2788,5 +2783,115 @@ mod tests {
         );
         assert_eq!(json_err.code, "ACCOUNT_BUSY");
         assert!(!export_state.is_running());
+    }
+
+    #[test]
+    fn prepare_export_sources_resolves_custom_sidecar_and_none_ffmpeg() {
+        let temp = must_ok(TempDir::new(), "创建导出 ffmpeg 探测测试目录");
+        let (paths, _workspace_dir, synths) =
+            setup_workspace_with_accounts(temp.path(), &["wxid_synthetic_export_ffmpeg"]);
+        let synth = &synths[0];
+
+        // 1. 无自定义且无 sidecar -> ffmpeg_path 为 None
+        let empty_exe_dir = temp.path().join("empty_exe");
+        must_ok(fs::create_dir_all(&empty_exe_dir), "创建空宿主目录");
+        let viewer_none = ViewerState::with_ffmpeg_exe_dir(Some(empty_exe_dir));
+        let prepared_none = must_ok(
+            prepare_export_sources_with_paths(
+                &paths,
+                &viewer_none,
+                std::slice::from_ref(&synth.account_id),
+                MediaExportOptions::text_only(),
+                false,
+            ),
+            "无 ffmpeg 装配导出源",
+        );
+        assert_eq!(prepared_none.sources.len(), 1);
+        assert_eq!(prepared_none.sources[0].ffmpeg_path, None);
+        close_and_drop_sources(prepared_none.sources);
+        drop(prepared_none.read_guards);
+
+        // 2. 无自定义但存在内置 sidecar -> 自动注入 sidecar 路径
+        let sidecar_exe_dir = temp.path().join("sidecar_exe");
+        let sidecar_bin = sidecar_exe_dir.join("ffmpeg.exe");
+        must_ok(fs::create_dir_all(&sidecar_exe_dir), "创建 sidecar 宿主目录");
+        must_ok(fs::write(&sidecar_bin, b"sidecar-stub"), "写入 sidecar 桩文件");
+        let viewer_sidecar = ViewerState::with_ffmpeg_exe_dir(Some(sidecar_exe_dir));
+        let prepared_sidecar = must_ok(
+            prepare_export_sources_with_paths(
+                &paths,
+                &viewer_sidecar,
+                std::slice::from_ref(&synth.account_id),
+                MediaExportOptions::text_only(),
+                false,
+            ),
+            "sidecar 装配导出源",
+        );
+        assert_eq!(
+            prepared_sidecar.sources[0].ffmpeg_path.as_deref(),
+            Some(sidecar_bin.as_path())
+        );
+        close_and_drop_sources(prepared_sidecar.sources);
+        drop(prepared_sidecar.read_guards);
+
+        // 3. 缺失自定义路径时自动回退至内置 sidecar
+        let mut cfg = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        cfg.ffmpeg_path = Some(
+            temp.path()
+                .join("missing")
+                .join("ffmpeg.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _ = must_ok(
+            config::save_global_config_with_paths(&paths, cfg),
+            "保存缺失自定义路径",
+        );
+        let prepared_fallback = must_ok(
+            prepare_export_sources_with_paths(
+                &paths,
+                &viewer_sidecar,
+                std::slice::from_ref(&synth.account_id),
+                MediaExportOptions::text_only(),
+                false,
+            ),
+            "缺失自定义路径回退 sidecar",
+        );
+        assert_eq!(
+            prepared_fallback.sources[0].ffmpeg_path.as_deref(),
+            Some(sidecar_bin.as_path())
+        );
+        close_and_drop_sources(prepared_fallback.sources);
+        drop(prepared_fallback.read_guards);
+
+        // 4. 合法存在的自定义路径优先于内置 sidecar
+        let custom_bin = temp.path().join("custom_tools").join("ffmpeg.exe");
+        must_ok(
+            fs::create_dir_all(temp.path().join("custom_tools")),
+            "创建自定义工具目录",
+        );
+        must_ok(fs::write(&custom_bin, b"custom-stub"), "写入自定义桩文件");
+        let mut cfg_custom = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        cfg_custom.ffmpeg_path = Some(custom_bin.to_string_lossy().into_owned());
+        let _ = must_ok(
+            config::save_global_config_with_paths(&paths, cfg_custom),
+            "保存有效自定义路径",
+        );
+        let prepared_custom = must_ok(
+            prepare_export_sources_with_paths(
+                &paths,
+                &viewer_sidecar,
+                std::slice::from_ref(&synth.account_id),
+                MediaExportOptions::text_only(),
+                false,
+            ),
+            "自定义路径优先于 sidecar",
+        );
+        assert_eq!(
+            prepared_custom.sources[0].ffmpeg_path.as_deref(),
+            Some(custom_bin.as_path())
+        );
+        close_and_drop_sources(prepared_custom.sources);
+        drop(prepared_custom.read_guards);
     }
 }
