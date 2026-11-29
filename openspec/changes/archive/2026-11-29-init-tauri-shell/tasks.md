@@ -25,4 +25,4 @@
 
 - [x] 5.1 本地执行 `npm run typecheck`、`npm run build`、`npx --yes @fission-ai/openspec validate --all --strict --no-interactive`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `python -B scripts/ci/audit_redlines.py` 全部通过
 - [x] 5.2 Windows 本机启动 Tauri 桌面壳层（`npm run tauri dev` 或构建产物）实测窗口渲染、M0 状态读取、`config.json` 持久化与 `xwechat_files` 路径红线拦截
-- [ ] 5.3 推送至 GitHub 仓库并确认远端 GitHub Actions CI（`openspec-and-policy` 与 `rust-windows`）双 Job 均绿色通过
+- [x] 5.3 推送至 GitHub 仓库并确认远端 GitHub Actions CI（`openspec-and-policy` 与 `rust-windows`）双 Job 均绿色通过（CI Run #46238207019）
