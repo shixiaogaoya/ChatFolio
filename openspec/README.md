@@ -28,7 +28,7 @@
 | [add-media-decode](./changes/archive/2026-11-29-add-media-decode/proposal.md) | M0 核心底座 | `media-decode` | `core-media` V1/动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包降级与内嵌 SILK v3 双入口转 WAV | 已归档 |
 | [fix-v42-key](./changes/archive/2026-11-29-fix-v42-key/proposal.md) | M0 核心底座 | `sqlcipher-decrypt`、`key-provider` | `core-crypto` 增加 `raw_enc_key` 直解与 `passphrase` 双模式兼容，`core-key` 增加纯 `0x0410` 只读微信 4.1.10+/4.2 `Config.Cipher` 对象链规则表 | 已归档（含未实测留痕） |
 | [init-ci](./changes/archive/2026-11-29-init-ci/proposal.md) | M0 核心底座 | — | CI 自动执行 OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 已归档 |
-| `init-tauri-shell` | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与 `config.json` 持久化 | 规划中 |
+| [init-tauri-shell](./changes/init-tauri-shell/proposal.md) | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与 `config.json` 持久化 | 进行中 |
 | `add-setup-wizard` | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 引导初始化界面、本机多账号切换、手动指定离线 `xwechat_files` 目录+手填密钥导入与错误诊断 | 规划中 |
 | `add-chat-viewer` | M2 浏览检索 | `message-db`、`media-decode` | 三栏聊天浏览器、`@tanstack/react-virtual` 虚拟滚动、合并转发/只读卡片渲染与媒体懒加载 | 规划中 |
 | `add-fts-search` | M2 浏览检索 | `message-db` | 独立 `fts.db` + Rust 轻量 CJK 单字与英数原词预分词写入 FTS5（1–2 字短词查询与游标增量追加） | 规划中 |
