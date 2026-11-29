@@ -855,7 +855,21 @@ fn validate_host_absolute_path_base(raw_path: &str, label: &str) -> Result<PathB
         ));
     }
 
-    let candidate = Path::new(trimmed);
+    if trimmed.starts_with(r"\\.\") {
+        return Err(AppError::invalid_argument(
+            format!("{label}不允许使用 Win32 设备命名空间路径：{trimmed}"),
+            format!("请提供合法的本地绝对{label}。"),
+        ));
+    }
+    let clean_raw = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+
+    let candidate = Path::new(&clean_raw);
     if !candidate.is_absolute() {
         return Err(AppError::invalid_argument(
             format!("{label}必须为绝对路径：{trimmed}"),
@@ -864,7 +878,7 @@ fn validate_host_absolute_path_base(raw_path: &str, label: &str) -> Result<PathB
     }
     if candidate
         .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
+        .any(|comp| matches!(comp, Component::ParentDir) || matches!(comp, Component::Normal(seg) if seg == ".."))
     {
         return Err(AppError::invalid_argument(
             format!("{label}路径不能包含上级目录跳转段（..）：{trimmed}"),

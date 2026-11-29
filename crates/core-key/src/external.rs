@@ -183,14 +183,24 @@ fn resolve_safe_executable(
     if exe_rel.is_absolute()
         || exe_rel
             .components()
-            .any(|c| matches!(c, Component::ParentDir))
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
     {
         return Err(KeyError::ProviderProtocolViolation {
             provider_id: manifest.id.clone(),
-            detail: "executable 必须为 provider 目录内的相对路径且禁止 '..' 越界".to_owned(),
+            detail: "executable 必须为 provider 目录内的相对路径且禁止根路径/盘符/'..' 越界".to_owned(),
         });
     }
-    Ok(provider_dir.join(exe_rel))
+    let joined = provider_dir.join(exe_rel);
+    if joined.exists()
+        && let (Ok(canon_dir), Ok(canon_exe)) = (fs::canonicalize(provider_dir), fs::canonicalize(&joined))
+        && !canon_exe.starts_with(&canon_dir)
+    {
+        return Err(KeyError::ProviderProtocolViolation {
+            provider_id: manifest.id.clone(),
+            detail: "executable 规范化路径越界出 provider 目录（拒绝符号链接逃逸）".to_owned(),
+        });
+    }
+    Ok(joined)
 }
 
 /// 外部 `providers/` CLI 扩展调用器。
@@ -432,7 +442,10 @@ fn run_child_with_deadline(
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     wait_child_exit_before_deadline(provider_id, child, job, timeout_ms, deadline)?;
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    // 子进程已确认退出 0 时，给予读取线程短暂排空宽限，避免临近 deadline 退出时管道尚未收尾误报超时。
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(250));
     let stdout_bytes = match io.stdout_rx.recv_timeout(remaining) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {

@@ -718,23 +718,18 @@ export function SetupWizardPanel({
                 return (
                   <div
                     key={`${account.account_id}-${account.source_kind}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => handleSelectAccount(account)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        handleSelectAccount(account);
-                      }
-                    }}
                     className={cn(
-                      "flex cursor-pointer flex-col justify-between gap-3 rounded-lg border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "flex flex-col justify-between gap-3 rounded-lg border p-3.5 text-left transition-colors",
                       isSelected
                         ? "border-primary bg-accent/50"
                         : "bg-background/60 hover:bg-accent/30",
                     )}
                   >
-                    <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAccount(account)}
+                      className="w-full cursor-pointer space-y-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="truncate text-sm font-medium">
@@ -799,21 +794,18 @@ export function SetupWizardPanel({
                           {formatUnixTimestamp(account.latest_activity_unix)}
                         </div>
                       </div>
-                    </div>
+                    </button>
 
                     <div className="flex items-center justify-between border-t pt-2.5">
                       <span className="text-[11px] text-muted-foreground">
-                        {isSelected ? "已选为向导目标账号" : "点击选中此账号"}
+                        {isSelected ? "已选为向导目标账号" : "点击上方信息选中"}
                       </span>
                       <Button
                         type="button"
                         size="sm"
                         variant={account.is_active ? "outline" : "default"}
                         disabled={account.is_active || anyBusy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleSwitchAccount(account.account_id);
-                        }}
+                        onClick={() => void handleSwitchAccount(account.account_id)}
                       >
                         {account.is_active
                           ? "已是当前账号"

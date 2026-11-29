@@ -1519,12 +1519,26 @@ fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
     None
 }
 
+const MAX_XML_DEPTH: usize = 128;
+
 #[derive(Debug, Clone)]
 struct XmlNode {
     name: String,
     attrs: BTreeMap<String, String>,
     text: String,
     children: Vec<XmlNode>,
+}
+
+impl Drop for XmlNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
 }
 
 impl XmlNode {
@@ -1590,6 +1604,11 @@ fn parse_xml_tree(xml: &str) -> Result<XmlNode, DbError> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if stack.len() > MAX_XML_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "XML 嵌套深度超过安全上限 ({MAX_XML_DEPTH})"
+                    )));
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let mut attrs = BTreeMap::new();
                 for attr in e.attributes().flatten() {
@@ -1960,5 +1979,24 @@ mod tests {
             None,
             Some(&format!("emoji/custom/{first_lower}")),
         );
+    }
+
+    #[test]
+    fn deeply_nested_xml_does_not_stack_overflow() {
+        let depth = 5_000_usize;
+        let mut payload = String::with_capacity(depth * 7 + 32);
+        payload.push_str("<msg>");
+        for _ in 0..depth {
+            payload.push_str("<x>");
+        }
+        payload.push_str("deep");
+        for _ in 0..depth {
+            payload.push_str("</x>");
+        }
+        payload.push_str("</msg>");
+
+        let parsed = parse_message_payload(49, payload.as_bytes(), 0, None, false);
+        assert_eq!(parsed.raw_type, 49);
+        assert!(matches!(parsed.content, ParsedContent::Unknown { .. }));
     }
 }

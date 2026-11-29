@@ -625,13 +625,16 @@ impl AccountMediaCache {
                 continue;
             }
 
-            if !options.dry_run {
-                fs::remove_file(&canon_target).map_err(|err| {
-                    MediaError::io(
-                        format!("删除缓存文件 {}", canon_target.display()),
-                        &err,
-                    )
-                })?;
+            if !options.dry_run
+                && let Err(err) = fs::remove_file(&canon_target)
+            {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(MediaError::io(
+                    format!("删除缓存文件 {}", canon_target.display()),
+                    &err,
+                ));
             }
             report.deleted_files += 1;
             report.freed_bytes = report.freed_bytes.saturating_add(file_bytes);
@@ -752,6 +755,8 @@ fn validate_cache_key_mime(cache_key: &str) -> Result<&'static str, MediaError> 
 
 fn validate_account_id(account_id: &str) -> Result<(), MediaError> {
     if account_id.trim().is_empty()
+        || account_id.trim() != account_id
+        || account_id.chars().any(char::is_control)
         || account_id == "."
         || account_id == ".."
         || account_id.contains('/')

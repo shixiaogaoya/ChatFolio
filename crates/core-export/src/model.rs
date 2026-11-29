@@ -521,27 +521,36 @@ pub fn sanitize_rich_message(
     let content = map_parsed_content(rich.content, raw_type, &fallback_text, media_ref);
     let kind = content_kind(&content);
 
-    let text = match &content {
-        ExportMessageContent::Quote {
-            text: clean_text,
-            quoted_sender,
-            quoted_content,
-            ..
-        } if contains_sensitive_xml_or_key_marker(&rich.record.text) => match quoted_sender {
-            Some(sender) => format!("{clean_text} (引用 {sender}: {quoted_content})"),
-            None => clean_text.clone(),
-        },
-        ExportMessageContent::Image { .. }
-            if contains_sensitive_xml_or_key_marker(&rich.record.text) =>
-        {
-            "[图片]".to_owned()
+    let text = if contains_sensitive_xml_or_key_marker(&rich.record.text) {
+        match &content {
+            ExportMessageContent::Quote {
+                text: clean_text,
+                quoted_sender,
+                quoted_content,
+                ..
+            } => match quoted_sender {
+                Some(sender) => format!("{clean_text} (引用 {sender}: {quoted_content})"),
+                None => clean_text.clone(),
+            },
+            ExportMessageContent::Image { .. } => "[图片]".to_owned(),
+            ExportMessageContent::Voice { .. } => "[语音]".to_owned(),
+            ExportMessageContent::Video { .. } => "[视频]".to_owned(),
+            ExportMessageContent::File { file_name, .. } => format!("[文件] {file_name}"),
+            ExportMessageContent::Link { title, .. } => format!("[链接] {title}"),
+            ExportMessageContent::MergedForward { title, .. } => format!("[合并转发] {title}"),
+            ExportMessageContent::Emoji { .. } => "[表情]".to_owned(),
+            ExportMessageContent::RedPacket { card }
+            | ExportMessageContent::Transfer { card }
+            | ExportMessageContent::Call { card }
+            | ExportMessageContent::Location { card }
+            | ExportMessageContent::MiniProgram { card } => format!("[{}] {}", card.title, card.subtitle.as_deref().unwrap_or("")).trim().to_owned(),
+            ExportMessageContent::Unknown { summary, .. } => summary.clone(),
+            ExportMessageContent::Text { text } | ExportMessageContent::System { text } => {
+                sanitize_forwarded_summary(text.clone())
+            }
         }
-        ExportMessageContent::Unknown { summary, .. }
-            if contains_sensitive_xml_or_key_marker(&rich.record.text) =>
-        {
-            summary.clone()
-        }
-        _ => rich.record.text,
+    } else {
+        rich.record.text
     };
 
     let time_label = format_timestamp_label(rich.record.timestamp);
@@ -739,6 +748,15 @@ fn map_parsed_content(
     }
 }
 
+fn sanitize_export_info_card(mut dto: ExportInfoCard) -> ExportInfoCard {
+    dto.title = sanitize_forwarded_summary(dto.title);
+    dto.subtitle = dto.subtitle.map(sanitize_forwarded_summary);
+    dto.details.retain(|(k, v)| {
+        !contains_sensitive_xml_or_key_marker(k) && !contains_sensitive_xml_or_key_marker(v)
+    });
+    dto
+}
+
 fn map_info_card(
     card: InfoCard,
     raw_type: i32,
@@ -746,7 +764,7 @@ fn map_info_card(
     media: ExportMediaRef,
 ) -> ExportMessageContent {
     let category = card.category;
-    let dto: ExportInfoCard = card.into();
+    let dto: ExportInfoCard = sanitize_export_info_card(card.into());
     match category {
         CardCategory::RedPacket => ExportMessageContent::RedPacket { card: dto },
         CardCategory::Transfer => ExportMessageContent::Transfer { card: dto },

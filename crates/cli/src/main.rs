@@ -94,6 +94,6 @@ fn print_help() {
     println!("  inspect-db    多账号只读探测、数据库巡检与合成账号演示（add-message-db）");
     println!("  fts           独立 fts.db 全文检索索引构建、状态查询、短词检索与演示（add-fts-search）");
     println!("  decode-media  V1/V2 图片解密、WxAM 拆包降级、SILK 转 WAV 与媒体缓存统计清理");
-    println!("  export        纯 file:// 按月 JSONP 分片离线 HTML 导出与合成演示（add-html-export）");
+    println!("  export        离线 HTML / Markdown / 增量游标 JSON 导出与合成演示");
     println!("  help          显示帮助信息");
 }

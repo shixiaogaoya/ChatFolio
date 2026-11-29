@@ -409,7 +409,10 @@ def _verify_latest_json(
         violations.append("latest.json: [url] 下载地址严禁包含账号密码凭据")
 
     target_name = urllib.parse.unquote(Path(parsed.path).name)
-    if not target_name or not (dist_dir / target_name).is_file():
+    dist_filenames = {
+        p.name for p in dist_dir.iterdir() if p.is_file()
+    }
+    if not target_name or target_name not in dist_filenames:
         violations.append(
             f"latest.json: [missing-target] URL 指向的安装包 `{target_name}` 在发布目录中不存在"
         )

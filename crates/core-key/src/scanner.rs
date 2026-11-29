@@ -1129,7 +1129,6 @@ fn probe_anchor_with_pbkdf2(
         }
         let pass_candidate = KeyHex::from_passphrase_bytes(candidate_item.raw_key);
         if verify_first_page(&pass_candidate, ctx.anchor_page0)? == KeyVerifyStatus::Verified {
-            let stored = KeyHex::from_bytes(candidate_item.raw_key);
             if let Some(anchor_target) = ctx
                 .targets
                 .iter_mut()
@@ -1137,7 +1136,7 @@ fn probe_anchor_with_pbkdf2(
             {
                 anchor_target.covered_by_master = true;
             }
-            ctx.key_set.master_key = Some(stored);
+            ctx.key_set.master_key = Some(pass_candidate);
             break;
         }
     }
@@ -1598,9 +1597,8 @@ fn populate_unmatched_targets_from_legacy(
             *tested += 1;
             let pass_key = KeyHex::from_passphrase_bytes(cand.raw_key);
             if verify_first_page(&pass_key, &target.page0)? == KeyVerifyStatus::Verified {
-                let stored = KeyHex::from_bytes(cand.raw_key);
-                key_set.insert_db_key(&target.rel_path, stored.clone());
-                target.matched = Some(stored);
+                key_set.insert_db_key(&target.rel_path, pass_key.clone());
+                target.matched = Some(pass_key);
                 break;
             }
         }

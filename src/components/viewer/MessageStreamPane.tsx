@@ -106,6 +106,9 @@ export function MessageStreamPane({
   const pendingAnchorRef = useRef<ScrollAnchorSnapshot | null>(null);
   const shouldScrollToBottomRef = useRef(false);
   const scrolledAnchorNonceRef = useRef<number | null>(null);
+  const anchorSuppressLoadOlderUntilRef = useRef<number>(0);
+  const anchorRetryTimersRef = useRef<number[]>([]);
+  const userScrolledAfterAnchorRef = useRef(false);
   const highlightTimerRef = useRef<number | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
 
@@ -136,7 +139,9 @@ export function MessageStreamPane({
       isLoadingNewerLockRef.current = false;
       shouldScrollToBottomRef.current = !highlightedAnchor;
       setIsNearBottom(!highlightedAnchor);
-      setActiveHighlightKey(null);
+      if (!highlightedAnchor) {
+        setActiveHighlightKey(null);
+      }
     }
   }, [session?.session_id, highlightedAnchor]);
 
@@ -154,6 +159,8 @@ export function MessageStreamPane({
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
+      anchorRetryTimersRef.current.forEach((id) => window.clearTimeout(id));
+      anchorRetryTimersRef.current = [];
     };
   }, []);
 
@@ -200,6 +207,10 @@ export function MessageStreamPane({
     ) {
       scrolledAnchorNonceRef.current = highlightedAnchor.nonce;
       shouldScrollToBottomRef.current = false;
+      userScrolledAfterAnchorRef.current = false;
+      anchorSuppressLoadOlderUntilRef.current = performance.now() + 800;
+      anchorRetryTimersRef.current.forEach((id) => window.clearTimeout(id));
+      anchorRetryTimersRef.current = [];
 
       let targetIndex = messages.findIndex(
         (msg) =>
@@ -221,18 +232,42 @@ export function MessageStreamPane({
       if (targetIndex >= 0) {
         const targetMsg = messages[targetIndex];
         const targetKey = targetMsg ? getViewerMessageKey(targetMsg) : null;
+        const alignTargetInViewport = () => {
+          const container = scrollRef.current;
+          if (
+            !container ||
+            messages.length <= targetIndex ||
+            userScrolledAfterAnchorRef.current
+          ) {
+            return;
+          }
+          const targetEl = container.querySelector<HTMLElement>(
+            `[data-index="${targetIndex}"]`,
+          );
+          if (targetEl) {
+            const cRect = container.getBoundingClientRect();
+            const tRect = targetEl.getBoundingClientRect();
+            const isVisible =
+              tRect.bottom > cRect.top + 16 && tRect.top < cRect.bottom - 16;
+            if (isVisible) {
+              return;
+            }
+          }
+          virtualizer.scrollToIndex(targetIndex, {
+            align: "center",
+            behavior: "instant",
+          });
+        };
+
         virtualizer.scrollToIndex(targetIndex, {
           align: "center",
           behavior: "instant",
         });
-        requestAnimationFrame(() => {
-          if (scrollRef.current && messages.length > targetIndex) {
-            virtualizer.scrollToIndex(targetIndex, {
-              align: "center",
-              behavior: "instant",
-            });
-          }
-        });
+        requestAnimationFrame(alignTargetInViewport);
+        for (const delayMs of [60, 180, 380]) {
+          const timerId = window.setTimeout(alignTargetInViewport, delayMs);
+          anchorRetryTimersRef.current.push(timerId);
+        }
 
         if (targetKey) {
           setActiveHighlightKey(targetKey);
@@ -344,7 +379,10 @@ export function MessageStreamPane({
       scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
     setIsNearBottom(distanceFromBottom < 180);
 
-    if (scrollEl.scrollTop <= 120) {
+    if (
+      scrollEl.scrollTop <= 120 &&
+      performance.now() >= anchorSuppressLoadOlderUntilRef.current
+    ) {
       void triggerLoadOlder();
     }
     if (hasNewer && distanceFromBottom <= 120) {
@@ -451,6 +489,12 @@ export function MessageStreamPane({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onWheel={() => {
+          userScrolledAfterAnchorRef.current = true;
+        }}
+        onPointerDown={() => {
+          userScrolledAfterAnchorRef.current = true;
+        }}
         className="flex-1 overflow-y-auto min-h-0"
       >
         {/* 顶部历史状态条 */}

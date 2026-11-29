@@ -507,10 +507,12 @@ fn pe_rule_scan_and_memory_injection_handle_decoy_and_real_keys() {
     )
     .unwrap_or_else(|e| panic!("scan with real synthetic keys must succeed: {e}"));
 
-    assert_eq!(outcome.key_set.master_key.as_ref(), Some(&key_a));
+    let expected_a = key_a.with_mode(KeyMode::Passphrase);
+    let expected_b = key_b.with_mode(KeyMode::Passphrase);
+    assert_eq!(outcome.key_set.master_key.as_ref(), Some(&expected_a));
     assert_eq!(
         outcome.key_set.resolve_for_db("message/message_0.db"),
-        Some(&key_b)
+        Some(&expected_b)
     );
     assert!(outcome.candidates_tested >= 1);
 }
@@ -1172,7 +1174,10 @@ fn legacy_fallback_keeps_independent_budget_after_noisy_config_cipher() {
     let outcome = scan_with_source(&source, &rules, &db_storage, None, &[])
         .unwrap_or_else(|e| panic!("legacy fallback must keep independent budget: {e}"));
 
-    assert_eq!(outcome.key_set.master_key, Some(master_key));
+    assert_eq!(
+        outcome.key_set.master_key,
+        Some(master_key.with_mode(KeyMode::Passphrase))
+    );
     assert!(outcome.candidates_tested >= 3);
 }
 
@@ -1292,5 +1297,85 @@ fn scan_with_source_controlled_bounds_pbkdf2_globally_and_reports_mismatch_hint(
     assert!(
         max_pbkdf2_seen <= 60,
         "unexpectedly high tested count: {max_pbkdf2_seen}"
+    );
+}
+
+#[test]
+fn external_provider_rejects_root_and_drive_relative_executable_paths() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    for (idx, bad_exec) in [r"\Windows\System32\cmd.exe", "C:evil.exe", "/bin/sh"].iter().enumerate() {
+        let pdir = workspace.join("providers").join(format!("bad_{idx}"));
+        if let Err(err) = fs::create_dir_all(&pdir) {
+            panic!("mkdir provider failed: {err}");
+        }
+        let manifest = format!(
+            r#"{{
+  "id": "bad_{idx}",
+  "name": "Bad Provider {idx}",
+  "version": "1.0.0",
+  "executable": "{}"
+}}"#,
+            bad_exec.replace('\\', r"\\")
+        );
+        if let Err(err) = fs::write(pdir.join("provider.json"), manifest) {
+            panic!("write provider.json failed: {err}");
+        }
+        let err = discover_providers(Some(&workspace), None)
+            .err()
+            .unwrap_or_else(|| panic!("bad executable `{bad_exec}` must be rejected"));
+        assert_eq!(err.code(), "PROVIDER_PROTOCOL_VIOLATION");
+        let _ = fs::remove_dir_all(&pdir);
+    }
+}
+
+#[test]
+fn legacy_pbkdf2_scan_preserves_passphrase_mode() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    if let Err(err) = fs::create_dir_all(&scratch) {
+        panic!("mkdir scratch failed: {err}");
+    }
+    let db_storage = dir.path().join("db_storage");
+    let master_key = KeyHex::from_passphrase_hex(MASTER_HEX_A)
+        .unwrap_or_else(|e| panic!("parse key A failed: {e}"));
+    let per_db_key = KeyHex::from_passphrase_hex(PER_DB_HEX_B)
+        .unwrap_or_else(|e| panic!("parse key B failed: {e}"));
+
+    if let Err(err) = write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("contact").join("contact.db"),
+        &master_key,
+        [0x11_u8; 16],
+        &["CREATE TABLE t(id INTEGER PRIMARY KEY);"],
+    ) {
+        panic!("write contact.db failed: {err}");
+    }
+    if let Err(err) = write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("message").join("message_0.db"),
+        &per_db_key,
+        [0x22_u8; 16],
+        &["CREATE TABLE t(id INTEGER PRIMARY KEY);"],
+    ) {
+        panic!("write message_0.db failed: {err}");
+    }
+
+    let source = InMemoryScanSource::new()
+        .with_region(0x1000_0000, format!("{MASTER_HEX_A} {PER_DB_HEX_B}").into_bytes());
+    let rules = ScanRuleSet::default_wechat4();
+    let outcome = scan_with_source(&source, &rules, &db_storage, None, &[])
+        .unwrap_or_else(|e| panic!("legacy scan must succeed: {e}"));
+
+    assert_eq!(
+        outcome.key_set.master_key.as_ref().map(KeyHex::mode),
+        Some(KeyMode::Passphrase)
+    );
+    assert_eq!(
+        outcome
+            .key_set
+            .resolve_for_db("message/message_0.db")
+            .map(KeyHex::mode),
+        Some(KeyMode::Passphrase)
     );
 }

@@ -8,7 +8,7 @@ use memotrace_core_db::{
     AccountBinding, AccountDb, DiscoverConfig, ParsedContent, RichMessageRecord,
     discover_accounts, open_offline_source,
 };
-use memotrace_core_key::validate_account_id;
+use memotrace_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
 
 use crate::parse_flag_value;
 
@@ -141,11 +141,26 @@ fn execute(args: &InspectDbArgs) -> Result<(), String> {
 
     let accounts_dir = workspace.join("accounts");
     let decrypted_db_dir = accounts_dir.join(account_id).join("db");
+    let vault_meta = read_vault_metadata_and_v2_key(workspace, account_id)
+        .ok()
+        .map(|(meta, _)| meta);
+    let resolved_wxid = vault_meta
+        .as_ref()
+        .map(|m| m.wxid.trim())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || extract_wxid_from_account_id(account_id),
+            ToOwned::to_owned,
+        );
 
     let db = match args.source.as_deref() {
-        Some(src) if is_direct_account_dir(src) => {
-            AccountDb::open_db_dir(&decrypted_db_dir, account_id, Some(src))
-        }
+        Some(src) if is_direct_account_dir(src) => AccountDb::open(AccountBinding {
+            account_id: account_id.to_owned(),
+            wxid: resolved_wxid.clone(),
+            display_name: resolved_wxid,
+            source_account_dir: Some(src.to_path_buf()),
+            decrypted_db_dir,
+        }),
         Some(src) => {
             let mut binding = open_offline_source(src, Some(account_id), &accounts_dir)
                 .map_err(|err| format!("绑定离线数据源失败: {err}"))?;
@@ -154,11 +169,48 @@ fn execute(args: &InspectDbArgs) -> Result<(), String> {
             }
             AccountDb::open(binding)
         }
-        None => AccountDb::open_db_dir(&decrypted_db_dir, account_id, None),
+        None => {
+            let inferred_source = vault_meta.as_ref().and_then(|meta| {
+                let p = Path::new(meta.db_storage_dir.trim());
+                if p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("db_storage"))
+                    && let Some(parent) = p.parent()
+                    && !parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("xwechat_files"))
+                    && parent.is_dir()
+                {
+                    return Some(parent.to_path_buf());
+                }
+                None
+            });
+            AccountDb::open(AccountBinding {
+                account_id: account_id.to_owned(),
+                wxid: resolved_wxid.clone(),
+                display_name: resolved_wxid,
+                source_account_dir: inferred_source,
+                decrypted_db_dir,
+            })
+        }
     }
     .map_err(|err| format!("只读打开账号库失败: {err}"))?;
 
     print_account_inspection(&db, args.session.as_deref(), limit)
+}
+
+fn extract_wxid_from_account_id(account_id: &str) -> String {
+    if account_id.starts_with("wxid_")
+        && let Some((head, tail)) = account_id.rsplit_once('_')
+        && tail.len() == 4
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+        && head.starts_with("wxid_")
+        && head.len() > "wxid_".len()
+    {
+        return head.to_owned();
+    }
+    account_id.to_owned()
 }
 
 fn is_direct_account_dir(path: &Path) -> bool {

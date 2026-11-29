@@ -129,9 +129,12 @@ fn parse_export_args(args: &[String], sub: ExportSubcommand) -> Result<ExportCli
                 parsed.out_dir = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--out")?));
             }
             "--session" => {
-                parsed
-                    .sessions
-                    .push(parse_flag_value(args, &mut idx, "--session")?);
+                let val = parse_flag_value(args, &mut idx, "--session")?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--session 不能为空或全空白字符串".to_owned());
+                }
+                parsed.sessions.push(trimmed.to_owned());
             }
             "--since" => {
                 let raw = parse_flag_value(args, &mut idx, "--since")?;

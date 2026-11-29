@@ -1118,3 +1118,52 @@ fn cli_export_markdown_and_incremental_json_cursor() {
     assert!(combined_output(&bad_overlap_res).contains("冲突"));
     assert!(!overlap_cursor.exists());
 }
+
+#[test]
+fn cli_export_rejects_blank_session_and_inspect_db_restores_wxid() {
+    let tmp = must_ok(TempDir::new(), "创建回归测试临时目录");
+    let synth = must_ok(
+        memotrace_core_db::synthetic::generate_synthetic_account(tmp.path()),
+        "生成合成账号",
+    );
+    let ws_s = tmp.path().join("workspace").to_string_lossy().into_owned();
+
+    let empty_sess_res = run_cli(&[
+        "export",
+        "json",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        tmp.path().join("json_empty_sess").to_string_lossy().as_ref(),
+        "--session",
+        "   ",
+        "--no-media",
+    ]);
+    assert!(!empty_sess_res.status.success());
+
+    let inspect_ws_only = run_cli(&[
+        "inspect-db",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--limit",
+        "5",
+    ]);
+    assert!(
+        inspect_ws_only.status.success(),
+        "{}",
+        combined_output(&inspect_ws_only)
+    );
+    let inspect_text = combined_output(&inspect_ws_only);
+    assert!(
+        inspect_text.contains("wxid=wxid_synthetic_self,"),
+        "workspace-only inspect-db must resolve real wxid: {inspect_text}"
+    );
+    assert!(
+        inspect_text.contains("self=true"),
+        "workspace-only inspect-db must preserve self=true: {inspect_text}"
+    );
+}

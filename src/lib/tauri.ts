@@ -468,7 +468,7 @@ export class BlobUrlPool {
     }
   }
 
-  private evictUnused(): void {
+  private evictUnused(protectedKey?: string): void {
     if (this.entries.size <= this.maxEntries) {
       return;
     }
@@ -476,7 +476,7 @@ export class BlobUrlPool {
       if (this.entries.size <= this.maxEntries) {
         break;
       }
-      if ((this.refCounts.get(key) ?? 0) === 0) {
+      if (key !== protectedKey && (this.refCounts.get(key) ?? 0) === 0) {
         this.entries.delete(key);
         this.refCounts.delete(key);
         safeRevokeObjectUrl(url);
@@ -493,7 +493,7 @@ export class BlobUrlPool {
     }
     const url = URL.createObjectURL(blob);
     this.entries.set(key, url);
-    this.evictUnused();
+    this.evictUnused(key);
     return url;
   }
 
@@ -997,6 +997,15 @@ export function validateProxyUrlInput(rawProxy: string): string | null {
   }
   if (!/^(https?|socks5h?):\/\/[^\s]+$/i.test(trimmed)) {
     return "代理地址需使用 http://、https://、socks5:// 或 socks5h:// 协议前缀。";
+  }
+  const normalizedForParse = trimmed.replace(/^socks5h?:\/\//i, "http://");
+  try {
+    const parsed = new URL(normalizedForParse);
+    if (!parsed.hostname) {
+      return "代理地址缺少有效主机名。";
+    }
+  } catch {
+    return "代理地址 URL 语法非法（请检查主机名、IPv6 方括号或端口格式）。";
   }
   return null;
 }

@@ -1,9 +1,12 @@
 //! `WxAM`（`wxgf`）容器拆包、外部可配置 `ffmpeg` 解帧与诚实缩略图降级。
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::WXAM_HEADER_PREFIX;
 use crate::cache::ensure_output_differs_from_input;
@@ -11,6 +14,10 @@ use crate::error::MediaError;
 use crate::{DecodeOutcome, MediaKind};
 
 const MIN_WXAM_CONTAINER_LEN: usize = 16;
+const FFMPEG_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FFMPEG_STDERR_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `WxAM` 解帧导出目标格式。
@@ -164,6 +171,15 @@ pub fn decode_wxam_bytes_to_file(
     output: &Path,
     options: &WxamDecodeOptions,
 ) -> Result<DecodeOutcome, MediaError> {
+    decode_wxam_bytes_to_file_with_timeout(wxam_bytes, output, options, FFMPEG_DECODE_TIMEOUT)
+}
+
+pub(crate) fn decode_wxam_bytes_to_file_with_timeout(
+    wxam_bytes: &[u8],
+    output: &Path,
+    options: &WxamDecodeOptions,
+    timeout: Duration,
+) -> Result<DecodeOutcome, MediaError> {
     let hevc_stream = match extract_wxam_hevc_annex_b(wxam_bytes) {
         Ok(stream) => stream,
         Err(err) => {
@@ -211,23 +227,21 @@ pub fn decode_wxam_bytes_to_file(
         ));
     }
 
-    let status_res = Command::new(ffmpeg_path)
-        .arg("-y")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-f")
-        .arg("hevc")
-        .arg("-i")
-        .arg(&tmp_hevc)
-        .arg("-frames:v")
-        .arg("1")
-        .arg(&tmp_out)
-        .output();
-
+    let run_result = run_ffmpeg_with_timeout(ffmpeg_path, &tmp_hevc, &tmp_out, timeout);
     let _ = fs::remove_file(&tmp_hevc);
 
-    let cmd_output = match status_res {
-        Ok(out) => out,
+    let (status, stderr_msg) = match run_result {
+        Ok(FfmpegRunOutcome::Exited { status, stderr }) => (status, stderr),
+        Ok(FfmpegRunOutcome::TimedOut) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Ok(fallback_outcome(
+                options,
+                format!(
+                    "ffmpeg 解帧 WxAM 超时（超过 {} ms），已终止子进程并回退缩略图",
+                    timeout.as_millis()
+                ),
+            ));
+        }
         Err(err) => {
             let _ = fs::remove_file(&tmp_out);
             return Ok(fallback_outcome(
@@ -237,11 +251,10 @@ pub fn decode_wxam_bytes_to_file(
         }
     };
 
-    if !cmd_output.status.success() {
+    if !status.success() {
         let _ = fs::remove_file(&tmp_out);
-        let stderr_msg = String::from_utf8_lossy(&cmd_output.stderr).trim().to_owned();
         let detail = if stderr_msg.is_empty() {
-            format!("退出码 {:?}", cmd_output.status.code())
+            format!("退出码 {:?}", status.code())
         } else {
             stderr_msg
         };
@@ -272,6 +285,76 @@ pub fn decode_wxam_bytes_to_file(
         kind: MediaKind::WxamHevcImage,
         output_path: output.to_string_lossy().into_owned(),
     })
+}
+
+enum FfmpegRunOutcome {
+    Exited {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    TimedOut,
+}
+
+fn run_ffmpeg_with_timeout(
+    ffmpeg_path: &Path,
+    tmp_hevc: &Path,
+    tmp_out: &Path,
+    timeout: Duration,
+) -> std::io::Result<FfmpegRunOutcome> {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.arg("-y")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-f")
+        .arg("hevc")
+        .arg("-i")
+        .arg(tmp_hevc)
+        .arg("-frames:v")
+        .arg("1")
+        .arg(tmp_out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    }
+
+    let mut child = cmd.spawn()?;
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_FFMPEG_STDERR_BYTES).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_owned()
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = stderr_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                return Ok(FfmpegRunOutcome::Exited { status, stderr });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(FfmpegRunOutcome::TimedOut);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    }
 }
 
 /// 从本地路径只读读取 `WxAM`（`wxgf`）原图并解帧；原图缺失、缺 `ffmpeg` 或头异常时返回 `FallbackThumbnail`。

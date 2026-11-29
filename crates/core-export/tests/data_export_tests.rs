@@ -751,3 +751,136 @@ fn reopen_source(orig: &ExportAccountSource) -> ExportAccountSource {
         workspace_db_dir: orig.workspace_db_dir.clone(),
     }
 }
+
+#[test]
+fn sanitize_rich_message_strips_xml_and_aeskey_across_media_and_cards() {
+    use memotrace_core_db::{CardCategory, InfoCard, ParsedContent, RichMessageRecord};
+    use memotrace_core_export::sanitize_rich_message;
+
+    let rich_video = RichMessageRecord {
+        shard: "message_0.db::Msg_demo".to_owned(),
+        raw_type: 43,
+        full_local_type: 43,
+        compress_flag: 0,
+        was_zstd_compressed: false,
+        record: MessageRecord {
+            local_id: 901,
+            server_id: 901,
+            session_id: "wxid_synthetic_alice".to_owned(),
+            sender_id: "wxid_synthetic_alice".to_owned(),
+            sender_name: "Alice".to_owned(),
+            is_self: false,
+            timestamp: 1_764_317_111,
+            kind: MessageKind::Video,
+            text: "<msg><videomsg aeskey=\"SECRET_VIDEO_AESKEY\" /></msg>".to_owned(),
+        },
+        content: ParsedContent::Video {
+            md5: None,
+            length: Some(1234),
+            play_length_sec: Some(5),
+            thumb_length: None,
+        },
+    };
+    let sanitized_video = sanitize_rich_message(rich_video, None, None);
+    assert!(!sanitized_video.text.contains("SECRET_VIDEO_AESKEY"));
+    assert!(!sanitized_video.text.contains("<msg"));
+
+    let details = vec![("aeskey".to_owned(), "SECRET_CARD_KEY".to_owned())];
+    let rich_card = RichMessageRecord {
+        shard: "message_0.db::Msg_demo".to_owned(),
+        raw_type: 49,
+        full_local_type: 49,
+        compress_flag: 0,
+        was_zstd_compressed: false,
+        record: MessageRecord {
+            local_id: 902,
+            server_id: 902,
+            session_id: "wxid_synthetic_alice".to_owned(),
+            sender_id: "wxid_synthetic_alice".to_owned(),
+            sender_name: "Alice".to_owned(),
+            is_self: false,
+            timestamp: 1_764_317_112,
+            kind: MessageKind::Link,
+            text: "<msg><appmsg aeskey=\"SECRET_LINK_KEY\"></appmsg></msg>".to_owned(),
+        },
+        content: ParsedContent::Card(InfoCard {
+            category: CardCategory::MiniProgram,
+            title: "小程序".to_owned(),
+            subtitle: Some("<msg>aeskey=LEAK</msg>".to_owned()),
+            details,
+        }),
+    };
+    let sanitized_card = sanitize_rich_message(rich_card, None, None);
+    assert!(!sanitized_card.text.contains("SECRET_LINK_KEY"));
+    assert!(!sanitized_card.text.contains("<msg"));
+}
+
+#[test]
+fn invalid_avatar_bytes_skip_broken_png_and_emit_warning() {
+    let tmp = must_ok(TempDir::new(), "创建临时目录");
+    let synth = must_ok(generate_synthetic_account(tmp.path()), "生成合成账号");
+
+    let head_conn = must_ok(
+        Connection::open(synth.decrypted_db_dir.join("head_image.db")),
+        "打开头像库",
+    );
+    must_ok(
+        head_conn.execute(
+            "UPDATE head_image SET image_buffer = ?1 WHERE username = 'wxid_synthetic_alice'",
+            [b"NOT_A_VALID_IMAGE_HEADER".as_slice()],
+        ),
+        "写入无效头像字节",
+    );
+    drop(head_conn);
+
+    let db = must_ok(
+        AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        ),
+        "打开库",
+    );
+    let media_cache = must_ok(
+        AccountMediaCache::open_existing(tmp.path().join("workspace"), &synth.account_id),
+        "打开缓存",
+    );
+    let out_dir = tmp.path().join("json_avatar_check");
+    let report = must_ok(
+        export_accounts_json(
+            &JsonExportRequest {
+                accounts: vec![ExportAccountSource {
+                    account_id: synth.account_id.clone(),
+                    wxid: synth.wxid.clone(),
+                    display_name: "我".to_owned(),
+                    db,
+                    media_cache,
+                    source_account_dir: Some(synth.source_account_dir.clone()),
+                    v2_key: None,
+                    emoticon_key: None,
+                    ffmpeg_path: None,
+                    workspace_db_dir: synth.decrypted_db_dir.clone(),
+                }],
+                output_dir: out_dir,
+                session_ids: Some(vec![synth.direct_session_id]),
+                start_timestamp: None,
+                end_timestamp: None,
+                since_timestamp: None,
+                cursor_path: None,
+                cursor_out_path: None,
+                media: MediaExportOptions {
+                    include_avatars: true,
+                    ..MediaExportOptions::none()
+                },
+            },
+            None,
+            None,
+        ),
+        "导出 JSON",
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("缺少合法图像魔数头")),
+        "无效头像字节应发出警告并回退首字母: {:?}",
+        report.warnings
+    );
+}

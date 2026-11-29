@@ -81,6 +81,7 @@ impl CachedDbHandle {
 }
 
 struct ShardHandleCache {
+    inventory_baseline: ShardPaths,
     manifest: ShardPaths,
     handles: HashMap<PathBuf, CachedDbHandle>,
     #[cfg(test)]
@@ -97,8 +98,10 @@ impl fmt::Debug for ShardHandleCache {
 
 impl ShardHandleCache {
     fn new(inventory: &AccountDbInventory) -> Self {
+        let initial = ShardPaths::from_inventory(inventory);
         Self {
-            manifest: ShardPaths::from_inventory(inventory),
+            inventory_baseline: initial.clone(),
+            manifest: initial,
             handles: HashMap::new(),
             #[cfg(test)]
             open_count: 0,
@@ -111,13 +114,19 @@ impl ShardHandleCache {
 
     fn ensure_manifest_consistent(&mut self, inventory: &AccountDbInventory) {
         let expected = ShardPaths::from_inventory(inventory);
-        if self.manifest != expected {
+        if self.inventory_baseline != expected {
             self.handles.clear();
+            self.inventory_baseline = expected.clone();
             self.manifest = expected;
         }
         match scan_shard_paths(&inventory.db_dir) {
-            Ok(disk_paths) if disk_paths == self.manifest => {}
-            _ => {
+            Ok(disk_paths) => {
+                if disk_paths != self.manifest {
+                    self.handles.clear();
+                    self.manifest = disk_paths;
+                }
+            }
+            Err(_) => {
                 self.handles.clear();
             }
         }
@@ -1097,7 +1106,11 @@ impl AccountDb {
             let shard_units = self.with_cached_db(shard_path, |handle| {
                 let mut out = Vec::new();
                 for (lower_name, schema) in &handle.schemas {
-                    if !lower_name.starts_with("msg_") {
+                    if !lower_name.starts_with("msg_")
+                        || schema
+                            .find_column(&["local_type", "type", "msg_type"])
+                            .is_none()
+                    {
                         continue;
                     }
                     let shard_key = format!("{shard_file}::{}", schema.name);
@@ -2637,6 +2650,12 @@ mod tests {
         {
             let guard = lock_cache_or_recover(&db.handle_cache);
             assert_eq!(guard.open_count, 8, "分片清单漂移后应清空旧句柄重新打开");
+        }
+        // 更新清单后的后续查询应继续命中缓存，不再每次冷开库
+        let _ = db.list_sessions()?;
+        {
+            let guard = lock_cache_or_recover(&db.handle_cache);
+            assert_eq!(guard.open_count, 8, "同步更新清单后后续查询应继续复用缓存句柄");
         }
 
         Ok(())

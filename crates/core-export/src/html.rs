@@ -641,6 +641,8 @@ html, body {
   padding: 5px 10px;
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .btn:hover { border-color: var(--accent); }
 .sidebar-controls {
@@ -756,6 +758,11 @@ html, body {
   align-items: center;
   gap: 6px;
   width: min(360px, 100%);
+}
+.chat-search-wrap .input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
 }
 .month-bar {
   background: var(--panel);
@@ -1164,14 +1171,19 @@ html, body {
   }
 
   function renderAvatar(srcPath, fallbackLabel) {
+    var ch = (fallbackLabel || "?").trim().charAt(0) || "?";
     if (isSafeAssetPath(srcPath)) {
       var img = el("img", "avatar");
       img.alt = fallbackLabel || "头像";
       img.loading = "lazy";
+      img.addEventListener("error", function () {
+        if (img.parentNode) {
+          img.parentNode.replaceChild(el("div", "avatar-fallback", ch.toUpperCase()), img);
+        }
+      });
       img.src = srcPath;
       return img;
     }
-    var ch = (fallbackLabel || "?").trim().charAt(0) || "?";
     return el("div", "avatar-fallback", ch.toUpperCase());
   }
 

@@ -212,7 +212,7 @@ pub fn detect_plaintext_image_format(data: &[u8]) -> Option<DetectedImageFormat>
         Some(DetectedImageFormat::Webp)
     } else if data.starts_with(WXAM_HEADER_PREFIX) {
         Some(DetectedImageFormat::Wxam)
-    } else if data.starts_with(b"BM") {
+    } else if data.len() >= 14 && data.starts_with(b"BM") && data[6..10] == [0, 0, 0, 0] {
         Some(DetectedImageFormat::Bmp)
     } else {
         None
@@ -289,12 +289,14 @@ pub fn probe_v1_xor_header(header: &[u8]) -> Result<V1XorProbe, MediaError> {
         }
     }
 
-    let bmp_key = header[0] ^ b'B';
-    if (header[1] ^ bmp_key) == b'M' {
-        return Ok(V1XorProbe {
-            xor_key: bmp_key,
-            format: DetectedImageFormat::Bmp,
-        });
+    if header.len() >= 14 {
+        let bmp_key = header[0] ^ b'B';
+        if (header[1] ^ bmp_key) == b'M' && header[6..10].iter().all(|&b| (b ^ bmp_key) == 0) {
+            return Ok(V1XorProbe {
+                xor_key: bmp_key,
+                format: DetectedImageFormat::Bmp,
+            });
+        }
     }
 
     Err(MediaError::InvalidV1XorHeader)

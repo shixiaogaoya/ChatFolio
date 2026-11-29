@@ -188,6 +188,26 @@ impl FtsState {
         ))
     }
 
+    /// 供已持有 `FtsDecryptGuard` 的增量同步流水线登记可取消的联动索引令牌。
+    pub(crate) fn register_sync_indexer_cancel(
+        &self,
+        account_id: &str,
+    ) -> (FtsIndexGuard, Arc<AtomicBool>) {
+        let mut inner = self.lock_inner();
+        let cancel = Arc::new(AtomicBool::new(false));
+        inner
+            .active_indexers
+            .insert(account_id.to_owned(), Arc::clone(&cancel));
+        (
+            FtsIndexGuard {
+                shared: Arc::clone(&self.shared),
+                account_id: account_id.to_owned(),
+                cancel: Arc::clone(&cancel),
+            },
+            cancel,
+        )
+    }
+
     /// 原子重建替换 `fts.db` 前阻塞新检索并等待该账号全部在途 `fts.db` 只读查询归零。
     pub(crate) fn acquire_rebuild_swap_guard(&self, account_id: &str) -> FtsRebuildSwapGuard {
         let mut inner = self.lock_inner();
