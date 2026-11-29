@@ -99,8 +99,42 @@ pub fn inspect_table_schemas(conn: &Connection) -> Result<BTreeMap<String, Table
     Ok(tables)
 }
 
-/// 扫描并探测账号 `db/` 目录下的全部明文数据库及表结构兼容性。
-pub fn scan_account_db_dir(db_dir: &Path) -> Result<AccountDbInventory, DbError> {
+/// 账号 `db/` 目录下不打开 `SQLite` 文件即可确定的分片路径清单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShardPaths {
+    pub contact_db: Option<PathBuf>,
+    pub session_db: Option<PathBuf>,
+    pub message_shards: Vec<(String, PathBuf)>,
+    pub media_shards: Vec<(String, PathBuf)>,
+    pub head_image_db: Option<PathBuf>,
+    pub hardlink_db: Option<PathBuf>,
+}
+
+impl ShardPaths {
+    pub(crate) fn from_inventory(inventory: &AccountDbInventory) -> Self {
+        Self {
+            contact_db: inventory.contact_db.clone(),
+            session_db: inventory.session_db.clone(),
+            message_shards: inventory.message_shards.clone(),
+            media_shards: inventory.media_shards.clone(),
+            head_image_db: inventory.head_image_db.clone(),
+            hardlink_db: inventory.hardlink_db.clone(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn contains_path(&self, path: &Path) -> bool {
+        self.contact_db.as_deref() == Some(path)
+            || self.session_db.as_deref() == Some(path)
+            || self.head_image_db.as_deref() == Some(path)
+            || self.hardlink_db.as_deref() == Some(path)
+            || self.message_shards.iter().any(|(_, p)| p == path)
+            || self.media_shards.iter().any(|(_, p)| p == path)
+    }
+}
+
+/// 轻量扫描账号 `db/` 目录的分片文件清单（不打开 `SQLite` 文件）。
+pub(crate) fn scan_shard_paths(db_dir: &Path) -> Result<ShardPaths, DbError> {
     if !db_dir.is_dir() {
         return Err(DbError::InvalidSource {
             path: db_dir.to_path_buf(),
@@ -156,25 +190,39 @@ pub fn scan_account_db_dir(db_dir: &Path) -> Result<AccountDbInventory, DbError>
     message_shards.sort_by(|a, b| natural_shard_cmp(&a.0, &b.0));
     media_shards.sort_by(|a, b| natural_shard_cmp(&a.0, &b.0));
 
-    let (msg_table_count, name2id_shard_count) = count_message_tables(&message_shards)?;
-    let voice_table_count = count_voice_tables(&media_shards)?;
-    let missing_auxiliary = collect_missing_auxiliary(
-        contact_db.is_some(),
-        session_db.is_some(),
-        !message_shards.is_empty(),
-        !media_shards.is_empty(),
-        head_image_db.is_some(),
-        hardlink_db.is_some(),
-    );
-
-    Ok(AccountDbInventory {
-        db_dir: db_dir.to_path_buf(),
+    Ok(ShardPaths {
         contact_db,
         session_db,
         message_shards,
         media_shards,
         head_image_db,
         hardlink_db,
+    })
+}
+
+/// 扫描并探测账号 `db/` 目录下的全部明文数据库及表结构兼容性。
+pub fn scan_account_db_dir(db_dir: &Path) -> Result<AccountDbInventory, DbError> {
+    let paths = scan_shard_paths(db_dir)?;
+
+    let (msg_table_count, name2id_shard_count) = count_message_tables(&paths.message_shards)?;
+    let voice_table_count = count_voice_tables(&paths.media_shards)?;
+    let missing_auxiliary = collect_missing_auxiliary(
+        paths.contact_db.is_some(),
+        paths.session_db.is_some(),
+        !paths.message_shards.is_empty(),
+        !paths.media_shards.is_empty(),
+        paths.head_image_db.is_some(),
+        paths.hardlink_db.is_some(),
+    );
+
+    Ok(AccountDbInventory {
+        db_dir: db_dir.to_path_buf(),
+        contact_db: paths.contact_db,
+        session_db: paths.session_db,
+        message_shards: paths.message_shards,
+        media_shards: paths.media_shards,
+        head_image_db: paths.head_image_db,
+        hardlink_db: paths.hardlink_db,
         missing_auxiliary,
         msg_table_count,
         name2id_shard_count,

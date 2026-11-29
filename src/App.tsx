@@ -20,6 +20,7 @@ import {
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
+import { ChatViewerWorkspace } from "@/components/viewer/ChatViewerWorkspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,6 +45,7 @@ import {
   pickDirectory,
   saveGlobalConfig,
   type ThemePreference,
+  validateFfmpegPathInput,
   validateProxyUrlInput,
   validateWorkspaceDirInput,
 } from "@/lib/tauri";
@@ -82,6 +84,12 @@ const PRIMARY_NAV: NavItem[] = [
     stage: "M1 已就绪",
   },
   {
+    id: "chat",
+    label: "聊天浏览",
+    icon: MessageSquare,
+    stage: "M2 已就绪",
+  },
+  {
     id: "capabilities",
     label: "M0 核心底座状态",
     icon: Cpu,
@@ -90,19 +98,6 @@ const PRIMARY_NAV: NavItem[] = [
 ];
 
 const PLANNED_NAV: NavItem[] = [
-  {
-    id: "chat",
-    label: "聊天浏览",
-    icon: MessageSquare,
-    stage: "M2 规划中",
-    slice: "add-chat-viewer",
-    placeholderSummary:
-      "三栏聊天浏览器、虚拟滚动消息流、合并转发与只读卡片渲染及媒体懒加载。",
-    placeholderScope: [
-      "基于 @tanstack/react-virtual 渲染万级消息流",
-      "对接 core-db 游标分页与 core-media 图片/SILK 解码缓存",
-    ],
-  },
   {
     id: "search",
     label: "全文检索",
@@ -160,7 +155,7 @@ function applyThemeClass(theme: ThemePreference, prefersDark: boolean): void {
   document.documentElement.classList.toggle("dark", shouldUseDark);
 }
 
-function normalizeProxyInput(value: string | null): string {
+function normalizeOptionalInput(value: string | null | undefined): string {
   return value ?? "";
 }
 
@@ -177,6 +172,7 @@ function configsEqual(
     a.active_account_id === b.active_account_id &&
     a.update_check_enabled === b.update_check_enabled &&
     (a.proxy_url ?? "") === (b.proxy_url ?? "") &&
+    (a.ffmpeg_path ?? "") === (b.ffmpeg_path ?? "") &&
     a.theme === b.theme
   );
 }
@@ -205,6 +201,7 @@ export default function App() {
   const [savedConfig, setSavedConfig] = useState<GlobalConfig | null>(null);
   const [draftConfig, setDraftConfig] = useState<GlobalConfig | null>(null);
   const [proxyInput, setProxyInput] = useState<string>("");
+  const [ffmpegInput, setFfmpegInput] = useState<string>("");
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshingStatus, setIsRefreshingStatus] = useState<boolean>(false);
@@ -227,7 +224,8 @@ export default function App() {
       setShellStatus(status);
       setSavedConfig(config);
       setDraftConfig(config);
-      setProxyInput(normalizeProxyInput(config.proxy_url));
+      setProxyInput(normalizeOptionalInput(config.proxy_url));
+      setFfmpegInput(normalizeOptionalInput(config.ffmpeg_path));
     } catch (err) {
       setLoadError(formatIpcError(err));
     } finally {
@@ -303,6 +301,7 @@ export default function App() {
                 ...prev,
                 theme: persisted.theme,
                 active_account_id: persisted.active_account_id,
+                ffmpeg_path: persisted.ffmpeg_path ?? null,
               }
             : persisted,
         );
@@ -329,6 +328,7 @@ export default function App() {
             ? {
                 ...prev,
                 active_account_id: latestConfig.active_account_id,
+                ffmpeg_path: latestConfig.ffmpeg_path ?? null,
               }
             : latestConfig,
         );
@@ -387,7 +387,8 @@ export default function App() {
       return;
     }
     setDraftConfig({ ...savedConfig });
-    setProxyInput(normalizeProxyInput(savedConfig.proxy_url));
+    setProxyInput(normalizeOptionalInput(savedConfig.proxy_url));
+    setFfmpegInput(normalizeOptionalInput(savedConfig.ffmpeg_path));
     setSaveFeedback(null);
   };
 
@@ -396,12 +397,14 @@ export default function App() {
       return null;
     }
     const trimmedProxy = proxyInput.trim();
+    const trimmedFfmpeg = ffmpegInput.trim();
     return {
       ...draftConfig,
       workspace_dir: draftConfig.workspace_dir.trim(),
       proxy_url: trimmedProxy ? trimmedProxy : null,
+      ffmpeg_path: trimmedFfmpeg ? trimmedFfmpeg : null,
     };
-  }, [draftConfig, proxyInput]);
+  }, [draftConfig, proxyInput, ffmpegInput]);
 
   const workspaceValidationError = useMemo(() => {
     if (!draftConfig) {
@@ -413,6 +416,11 @@ export default function App() {
   const proxyValidationError = useMemo(
     () => validateProxyUrlInput(proxyInput),
     [proxyInput],
+  );
+
+  const ffmpegValidationError = useMemo(
+    () => validateFfmpegPathInput(ffmpegInput),
+    [ffmpegInput],
   );
 
   const hasUnsavedChanges = useMemo(
@@ -442,13 +450,22 @@ export default function App() {
       return;
     }
 
+    if (ffmpegValidationError) {
+      setSaveFeedback({
+        type: "error",
+        message: ffmpegValidationError,
+      });
+      return;
+    }
+
     setIsSaving(true);
     setSaveFeedback(null);
     try {
       const persisted = await saveGlobalConfig(normalizedDraft);
       setSavedConfig(persisted);
       setDraftConfig(persisted);
-      setProxyInput(normalizeProxyInput(persisted.proxy_url));
+      setProxyInput(normalizeOptionalInput(persisted.proxy_url));
+      setFfmpegInput(normalizeOptionalInput(persisted.ffmpeg_path));
       const updatedStatus = await getAppShellStatus();
       setShellStatus(updatedStatus);
       setSaveFeedback({
@@ -615,8 +632,20 @@ export default function App() {
         </header>
 
         {/* 主内容区 */}
-        <main className="flex-1 overflow-y-auto p-6">
-          <div className="mx-auto max-w-4xl space-y-5">
+        {activeNav === "chat" ? (
+          <main className="flex min-w-0 flex-1 overflow-hidden">
+            <ChatViewerWorkspace
+              activeAccountId={
+                savedConfig?.active_account_id ??
+                draftConfig?.active_account_id ??
+                null
+              }
+              onNavigateToWizard={() => setActiveNav("wizard")}
+            />
+          </main>
+        ) : (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-4xl space-y-5">
             {!desktopHost && (
               <div className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -877,6 +906,41 @@ export default function App() {
 
                       <Separator />
 
+                      <div className="space-y-2">
+                        <label
+                          htmlFor="ffmpeg-path-input"
+                          className="text-sm font-medium"
+                        >
+                          本机 ffmpeg 可执行路径（ffmpeg_path，可选）
+                        </label>
+                        <Input
+                          id="ffmpeg-path-input"
+                          className={cn(
+                            "font-mono text-xs",
+                            ffmpegValidationError &&
+                              "border-destructive focus-visible:ring-destructive",
+                          )}
+                          placeholder="留空时 WxAM 原图诚实降级展示缩略图，例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
+                          value={ffmpegInput}
+                          disabled={isLoading || !draftConfig}
+                          onChange={(e) => {
+                            setSaveFeedback(null);
+                            setFfmpegInput(e.target.value);
+                          }}
+                        />
+                        {ffmpegValidationError ? (
+                          <p className="text-xs text-destructive">
+                            {ffmpegValidationError}
+                          </p>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            仅读取用户显式指定的本机绝对路径（禁止落入微信源目录），不自动下载或捆绑二进制。
+                          </p>
+                        )}
+                      </div>
+
+                      <Separator />
+
                       <div className="flex items-center justify-between gap-4">
                         <div className="space-y-0.5">
                           <div className="text-sm font-medium">
@@ -945,7 +1009,8 @@ export default function App() {
                             isSaving ||
                             !draftConfig ||
                             Boolean(workspaceValidationError) ||
-                            Boolean(proxyValidationError)
+                            Boolean(proxyValidationError) ||
+                            Boolean(ffmpegValidationError)
                           }
                         >
                           <Save className="h-3.5 w-3.5" />
@@ -1118,8 +1183,9 @@ export default function App() {
                 </CardFooter>
               </Card>
             )}
-          </div>
-        </main>
+            </div>
+          </main>
+        )}
       </div>
     </div>
   );

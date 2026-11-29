@@ -1,12 +1,14 @@
 //! 账号隔离只读 `SQLite` 读取器：聚合 `contact`、`session`、`message_*`、`media_*`、`head_image` 与 `hardlink`。
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::types::ValueRef;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, Row, params_from_iter};
+use walkdir::WalkDir;
 
 use crate::discovery::AccountBinding;
 use crate::error::DbError;
@@ -18,12 +20,19 @@ use crate::model::{
 };
 use crate::parser::parse_message_payload;
 use crate::schema::{
-    AccountDbInventory, TableSchema, inspect_table_schemas, open_readonly_sqlite, quote_ident,
-    scan_account_db_dir,
+    AccountDbInventory, ShardPaths, TableSchema, inspect_table_schemas, open_readonly_sqlite,
+    quote_ident, scan_account_db_dir, scan_shard_paths,
 };
 
 const SILK_HEADER_V3: &[u8] = b"#!SILK_V3";
 const SILK_HEADER_WECHAT: &[u8] = b"\x02#!SILK_V3";
+const STANDARD_THUMB_SUBDIRS: &[&str] = &[
+    "msg/attach",
+    "msg/video",
+    "FileStorage/MsgAttach",
+    "FileStorage/Image",
+    "FileStorage/Cache",
+];
 
 /// 单个账号的只读数据库聚合读取入口。
 #[derive(Debug, Clone)]
@@ -32,6 +41,138 @@ pub struct AccountDb {
     inventory: AccountDbInventory,
     contacts: BTreeMap<String, ContactInfo>,
     md5_to_session: HashMap<String, String>,
+    handle_cache: Arc<Mutex<ShardHandleCache>>,
+}
+
+struct CachedDbHandle {
+    conn: Connection,
+    schemas: BTreeMap<String, TableSchema>,
+    name2id: Option<HashMap<i64, String>>,
+    dir2id: Option<HashMap<i64, String>>,
+}
+
+impl CachedDbHandle {
+    fn open(path: &Path) -> Result<Self, DbError> {
+        let conn = open_readonly_sqlite(path)?;
+        let schemas = inspect_table_schemas(&conn)?;
+        Ok(Self {
+            conn,
+            schemas,
+            name2id: None,
+            dir2id: None,
+        })
+    }
+
+    fn populate_name2id(&mut self) -> Result<(), DbError> {
+        if self.name2id.is_none() {
+            let map = load_shard_name2id_from_schemas(&self.conn, &self.schemas)?;
+            self.name2id = Some(map);
+        }
+        Ok(())
+    }
+
+    fn populate_dir2id(&mut self) -> Result<(), DbError> {
+        if self.dir2id.is_none() {
+            let map = load_dir2id(&self.conn, &self.schemas)?;
+            self.dir2id = Some(map);
+        }
+        Ok(())
+    }
+}
+
+struct ShardHandleCache {
+    manifest: ShardPaths,
+    handles: HashMap<PathBuf, CachedDbHandle>,
+    #[cfg(test)]
+    open_count: usize,
+}
+
+impl fmt::Debug for ShardHandleCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardHandleCache")
+            .field("cached_connections", &self.handles.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardHandleCache {
+    fn new(inventory: &AccountDbInventory) -> Self {
+        Self {
+            manifest: ShardPaths::from_inventory(inventory),
+            handles: HashMap::new(),
+            #[cfg(test)]
+            open_count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.handles.clear();
+    }
+
+    fn ensure_manifest_consistent(&mut self, inventory: &AccountDbInventory) {
+        let expected = ShardPaths::from_inventory(inventory);
+        if self.manifest != expected {
+            self.handles.clear();
+            self.manifest = expected;
+        }
+        match scan_shard_paths(&inventory.db_dir) {
+            Ok(disk_paths) if disk_paths == self.manifest => {}
+            _ => {
+                self.handles.clear();
+            }
+        }
+    }
+
+    fn get_or_open(
+        &mut self,
+        inventory: &AccountDbInventory,
+        path: &Path,
+    ) -> Result<&mut CachedDbHandle, DbError> {
+        self.ensure_manifest_consistent(inventory);
+        if !self.manifest.contains_path(path) {
+            return Err(DbError::InvalidSource {
+                path: path.to_path_buf(),
+                reason: "请求的数据库路径不在当前账号分片清单内".to_owned(),
+            });
+        }
+        if !self.handles.contains_key(path) {
+            let handle = CachedDbHandle::open(path)?;
+            #[cfg(test)]
+            {
+                self.open_count = self.open_count.saturating_add(1);
+            }
+            self.handles.insert(path.to_path_buf(), handle);
+        }
+        self.handles.get_mut(path).ok_or_else(|| DbError::InvalidSource {
+            path: path.to_path_buf(),
+            reason: "只读数据库连接句柄缓存查找失败".to_owned(),
+        })
+    }
+}
+
+fn lock_cache_or_recover(cache: &Mutex<ShardHandleCache>) -> MutexGuard<'_, ShardHandleCache> {
+    match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            guard
+        }
+    }
+}
+
+fn with_cache_entry<T, F>(
+    cache: &Mutex<ShardHandleCache>,
+    inventory: &AccountDbInventory,
+    path: &Path,
+    f: F,
+) -> Result<T, DbError>
+where
+    F: FnOnce(&mut CachedDbHandle) -> Result<T, DbError>,
+{
+    let mut guard = lock_cache_or_recover(cache);
+    let handle = guard.get_or_open(inventory, path)?;
+    f(handle)
 }
 
 struct MessageTableUnit {
@@ -40,6 +181,16 @@ struct MessageTableUnit {
     table_name: String,
     shard_key: String,
     schema: TableSchema,
+}
+
+struct RawHardlinkRow {
+    category: AttachmentCategory,
+    md5: String,
+    file_name: String,
+    file_size: Option<u64>,
+    dir1: Option<String>,
+    dir2: Option<String>,
+    explicit_rel: Option<String>,
 }
 
 impl AccountDb {
@@ -60,16 +211,26 @@ impl AccountDb {
             md5_to_session.insert(md5_hex(username.as_bytes()), username.clone());
         }
 
+        let handle_cache = Arc::new(Mutex::new(ShardHandleCache::new(&inventory)));
+
         if let Some(session_path) = &inventory.session_db {
-            let conn = open_readonly_sqlite(session_path)?;
-            for username in collect_session_usernames(&conn)? {
+            let usernames = with_cache_entry(&handle_cache, &inventory, session_path, |handle| {
+                collect_session_usernames_from_schemas(&handle.conn, &handle.schemas)
+            })?;
+            for username in usernames {
                 md5_to_session.insert(md5_hex(username.as_bytes()), username);
             }
         }
 
         for (_, shard_path) in &inventory.message_shards {
-            let conn = open_readonly_sqlite(shard_path)?;
-            for username in load_shard_name2id(&conn)?.into_values() {
+            let usernames = with_cache_entry(&handle_cache, &inventory, shard_path, |handle| {
+                handle.populate_name2id()?;
+                Ok(handle
+                    .name2id
+                    .as_ref()
+                    .map_or_else(Vec::new, |map| map.values().cloned().collect()))
+            })?;
+            for username in usernames {
                 md5_to_session
                     .entry(md5_hex(username.as_bytes()))
                     .or_insert(username);
@@ -81,6 +242,7 @@ impl AccountDb {
             inventory,
             contacts,
             md5_to_session,
+            handle_cache,
         })
     }
 
@@ -98,6 +260,21 @@ impl AccountDb {
             decrypted_db_dir: decrypted_db_dir.to_path_buf(),
         };
         Self::open(binding)
+    }
+
+    /// 立即关闭并清空当前 `AccountDb` 缓存的全部只读 `SQLite` 连接与元数据句柄。
+    ///
+    /// 调用后释放所有文件句柄（便于 `Windows` 下重跑解密并原子替换明文库）；若后续继续查询将按需重新只读打开。
+    pub fn close_connections(&self) {
+        let mut guard = lock_cache_or_recover(&self.handle_cache);
+        guard.clear();
+    }
+
+    fn with_cached_db<T, F>(&self, path: &Path, f: F) -> Result<T, DbError>
+    where
+        F: FnOnce(&mut CachedDbHandle) -> Result<T, DbError>,
+    {
+        with_cache_entry(&self.handle_cache, &self.inventory, path, f)
     }
 
     /// 返回只读账号摘要信息。
@@ -144,40 +321,51 @@ impl AccountDb {
         let Some(session_path) = &self.inventory.session_db else {
             return Ok(Vec::new());
         };
-        let conn = open_readonly_sqlite(session_path)?;
-        let schemas = inspect_table_schemas(&conn)?;
-        let Some(schema) = schemas
-            .get("sessiontable")
-            .or_else(|| schemas.get("session"))
-        else {
-            return Ok(Vec::new());
-        };
+        let raw_rows = self.with_cached_db(session_path, |handle| {
+            let Some(schema) = handle
+                .schemas
+                .get("sessiontable")
+                .or_else(|| handle.schemas.get("session"))
+            else {
+                return Ok(Vec::new());
+            };
 
-        let Some(col_user) = schema.find_column(&["username", "user_name", "talker"]) else {
-            return Ok(Vec::new());
-        };
-        let col_ts = schema.find_column(&["last_timestamp", "sort_timestamp", "create_time"]);
-        let col_sender_name = schema.find_column(&["last_sender_display_name", "title"]);
+            let Some(col_user) = schema.find_column(&["username", "user_name", "talker"]) else {
+                return Ok(Vec::new());
+            };
+            let col_ts = schema.find_column(&["last_timestamp", "sort_timestamp", "create_time"]);
+            let col_sender_name = schema.find_column(&["last_sender_display_name", "title"]);
+            let col_preview = schema.find_column(&["summary", "digest"]);
 
-        let ts_expr = col_ts.map_or_else(|| "0".to_owned(), quote_ident);
-        let name_expr = col_sender_name.map_or_else(|| "''".to_owned(), quote_ident);
-        let sql = format!(
-            "SELECT {}, {ts_expr}, {name_expr} FROM {}",
-            quote_ident(col_user),
-            quote_ident(&schema.name)
-        );
+            let ts_expr = col_ts.map_or_else(|| "0".to_owned(), quote_ident);
+            let name_expr = col_sender_name.map_or_else(|| "''".to_owned(), quote_ident);
+            let preview_expr = col_preview.map_or_else(|| "NULL".to_owned(), quote_ident);
+            let sql = format!(
+                "SELECT {}, {ts_expr}, {name_expr}, {preview_expr} FROM {}",
+                quote_ident(col_user),
+                quote_ident(&schema.name)
+            );
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
-            let session_id = value_ref_to_string(row.get_ref(0)?).unwrap_or_default();
-            let last_timestamp = value_ref_to_i64(row.get_ref(1)?).unwrap_or(0);
-            let fallback_name = value_ref_to_string(row.get_ref(2)?).unwrap_or_default();
-            Ok((session_id, last_timestamp, fallback_name))
+            let mut stmt = handle.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |row| {
+                let session_id = value_ref_to_string(row.get_ref(0)?).unwrap_or_default();
+                let last_timestamp = value_ref_to_i64(row.get_ref(1)?).unwrap_or(0);
+                let fallback_name = value_ref_to_string(row.get_ref(2)?).unwrap_or_default();
+                let last_message_preview = value_ref_to_string(row.get_ref(3)?)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                Ok((
+                    session_id,
+                    last_timestamp,
+                    fallback_name,
+                    last_message_preview,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })?;
 
-        let mut sessions = Vec::new();
-        for row_res in rows {
-            let (session_id, last_timestamp, fallback_name) = row_res?;
+        let mut sessions = Vec::with_capacity(raw_rows.len());
+        for (session_id, last_timestamp, fallback_name, last_message_preview) in raw_rows {
             if session_id.is_empty() {
                 continue;
             }
@@ -194,6 +382,7 @@ impl AccountDb {
                 title,
                 is_group,
                 last_timestamp,
+                last_message_preview,
             });
         }
 
@@ -243,27 +432,32 @@ impl AccountDb {
         let target_lower = msg_table_name_for_session(session_id).to_ascii_lowercase();
         let per_shard_limit = limit.saturating_add(1);
         let mut combined = Vec::new();
+        let empty_name2id = HashMap::new();
 
         for (shard_file, shard_path) in &self.inventory.message_shards {
-            let conn = open_readonly_sqlite(shard_path)?;
-            let schemas = inspect_table_schemas(&conn)?;
-            let Some(schema) = schemas.get(&target_lower) else {
-                continue;
-            };
-            let name2id = load_shard_name2id(&conn)?;
-            let rows = query_session_rows(
-                &conn,
-                shard_file,
-                schema,
-                session_id,
-                cursor.as_ref(),
-                per_shard_limit,
-                descending,
-                &name2id,
-                &self.contacts,
-                &self.binding.wxid,
-                &self.binding.display_name,
-            )?;
+            let rows = self.with_cached_db(shard_path, |handle| {
+                if !handle.schemas.contains_key(&target_lower) {
+                    return Ok(Vec::new());
+                }
+                handle.populate_name2id()?;
+                let Some(schema) = handle.schemas.get(&target_lower) else {
+                    return Ok(Vec::new());
+                };
+                let name2id = handle.name2id.as_ref().unwrap_or(&empty_name2id);
+                query_session_rows(
+                    &handle.conn,
+                    shard_file,
+                    schema,
+                    session_id,
+                    cursor.as_ref(),
+                    per_shard_limit,
+                    descending,
+                    name2id,
+                    &self.contacts,
+                    &self.binding.wxid,
+                    &self.binding.display_name,
+                )
+            })?;
             combined.extend(rows);
         }
 
@@ -329,33 +523,29 @@ impl AccountDb {
         });
 
         let mut collected = Vec::new();
-        let mut name2id_cache: HashMap<String, HashMap<i64, String>> = HashMap::new();
         let target_need = limit.saturating_add(1);
+        let empty_name2id = HashMap::new();
 
         for unit in units {
             let min_local_id = watermarks.get(&unit.shard_key).copied();
-
-            let conn = open_readonly_sqlite(&unit.shard_path)?;
-            if !name2id_cache.contains_key(&unit.shard_file) {
-                name2id_cache.insert(unit.shard_file.clone(), load_shard_name2id(&conn)?);
-            }
-            let Some(name2id) = name2id_cache.get(&unit.shard_file) else {
-                continue;
-            };
-
             let session_id = self.resolve_session_for_msg_table(&unit.table_name);
             let remaining = target_need.saturating_sub(collected.len());
-            let batch = query_cursor_rows(
-                &conn,
-                &unit,
-                &session_id,
-                min_local_id,
-                remaining,
-                name2id,
-                &self.contacts,
-                &self.binding.wxid,
-                &self.binding.display_name,
-            )?;
+
+            let batch = self.with_cached_db(&unit.shard_path, |handle| {
+                handle.populate_name2id()?;
+                let name2id = handle.name2id.as_ref().unwrap_or(&empty_name2id);
+                query_cursor_rows(
+                    &handle.conn,
+                    &unit,
+                    &session_id,
+                    min_local_id,
+                    remaining,
+                    name2id,
+                    &self.contacts,
+                    &self.binding.wxid,
+                    &self.binding.display_name,
+                )
+            })?;
             collected.extend(batch);
             if collected.len() >= target_need {
                 break;
@@ -394,16 +584,21 @@ impl AccountDb {
     /// 列出全部 `media_*.db` 中可用的语音 `SILK` 条目索引；缺失 `media_*.db` 时返回空列表。
     pub fn list_voice_blobs(&self) -> Result<Vec<VoiceBlobEntry>, DbError> {
         let mut entries = Vec::new();
+        let empty_name2id = HashMap::new();
         for (shard_name, media_path) in &self.inventory.media_shards {
-            let conn = open_readonly_sqlite(media_path)?;
-            let schemas = inspect_table_schemas(&conn)?;
-            let name2id = load_shard_name2id(&conn)?;
-            for schema in schemas.values() {
-                if !is_voice_table(schema) {
-                    continue;
+            let shard_entries = self.with_cached_db(media_path, |handle| {
+                handle.populate_name2id()?;
+                let name2id = handle.name2id.as_ref().unwrap_or(&empty_name2id);
+                let mut shard_out = Vec::new();
+                for schema in handle.schemas.values() {
+                    if !is_voice_table(schema) {
+                        continue;
+                    }
+                    shard_out.extend(scan_voice_table(&handle.conn, shard_name, schema, name2id)?);
                 }
-                entries.extend(scan_voice_table(&conn, shard_name, schema, &name2id)?);
-            }
+                Ok(shard_out)
+            })?;
+            entries.extend(shard_entries);
         }
         entries.sort_by(|a, b| {
             a.shard
@@ -414,7 +609,7 @@ impl AccountDb {
         Ok(entries)
     }
 
-    /// 从 `media_*.db` 提取内嵌语音 `SILK` `BLOB` 字节切片（供 `core-media` 内存直转 `WAV`）。
+    /// 从 `media_*.db` 按 SQL `WHERE` 条件下推提取内嵌语音 `SILK` `BLOB` 字节切片（供 `core-media` 内存直转 `WAV`）。
     pub fn read_voice_silk_blob(
         &self,
         session_id: Option<&str>,
@@ -427,19 +622,30 @@ impl AccountDb {
             ));
         }
 
+        let empty_name2id = HashMap::new();
         for (_, media_path) in &self.inventory.media_shards {
-            let conn = open_readonly_sqlite(media_path)?;
-            let schemas = inspect_table_schemas(&conn)?;
-            let name2id = load_shard_name2id(&conn)?;
-            for schema in schemas.values() {
-                if !is_voice_table(schema) {
-                    continue;
+            let found = self.with_cached_db(media_path, |handle| {
+                handle.populate_name2id()?;
+                let name2id = handle.name2id.as_ref().unwrap_or(&empty_name2id);
+                for schema in handle.schemas.values() {
+                    if !is_voice_table(schema) {
+                        continue;
+                    }
+                    if let Some(bytes) = find_voice_blob_in_table(
+                        &handle.conn,
+                        schema,
+                        name2id,
+                        session_id,
+                        local_id,
+                        server_id,
+                    )? {
+                        return Ok(Some(bytes));
+                    }
                 }
-                if let Some(bytes) =
-                    find_voice_blob_in_table(&conn, schema, &name2id, session_id, local_id, server_id)?
-                {
-                    return Ok(Some(bytes));
-                }
+                Ok(None)
+            })?;
+            if found.is_some() {
+                return Ok(found);
             }
         }
 
@@ -451,55 +657,57 @@ impl AccountDb {
         let Some(head_path) = &self.inventory.head_image_db else {
             return Ok(None);
         };
-        let conn = open_readonly_sqlite(head_path)?;
-        let schemas = inspect_table_schemas(&conn)?;
-        let Some(schema) = schemas
-            .get("head_image")
-            .or_else(|| schemas.values().find(|s| s.name.to_ascii_lowercase().contains("head")))
-        else {
-            return Ok(None);
-        };
+        self.with_cached_db(head_path, |handle| {
+            let Some(schema) = handle.schemas.get("head_image").or_else(|| {
+                handle
+                    .schemas
+                    .values()
+                    .find(|s| s.name.to_ascii_lowercase().contains("head"))
+            }) else {
+                return Ok(None);
+            };
 
-        let Some(col_user) = schema.find_column(&["username", "user_name", "usrname"]) else {
-            return Ok(None);
-        };
-        let Some(col_blob) =
-            schema.find_column(&["image_buffer", "data", "head_img", "buffer", "image_data"])
-        else {
-            return Ok(None);
-        };
-        let col_md5 = schema.find_column(&["md5", "head_img_md5"]);
-        let col_ts = schema.find_column(&["update_time", "create_time"]);
+            let Some(col_user) = schema.find_column(&["username", "user_name", "usrname"]) else {
+                return Ok(None);
+            };
+            let Some(col_blob) =
+                schema.find_column(&["image_buffer", "data", "head_img", "buffer", "image_data"])
+            else {
+                return Ok(None);
+            };
+            let col_md5 = schema.find_column(&["md5", "head_img_md5"]);
+            let col_ts = schema.find_column(&["update_time", "create_time"]);
 
-        let md5_expr = col_md5.map_or_else(|| "NULL".to_owned(), quote_ident);
-        let ts_expr = col_ts.map_or_else(|| "NULL".to_owned(), quote_ident);
-        let sql = format!(
-            "SELECT {}, {md5_expr}, {}, {ts_expr} FROM {} WHERE {} = ?1 LIMIT 1",
-            quote_ident(col_user),
-            quote_ident(col_blob),
-            quote_ident(&schema.name),
-            quote_ident(col_user),
-        );
+            let md5_expr = col_md5.map_or_else(|| "NULL".to_owned(), quote_ident);
+            let ts_expr = col_ts.map_or_else(|| "NULL".to_owned(), quote_ident);
+            let sql = format!(
+                "SELECT {}, {md5_expr}, {}, {ts_expr} FROM {} WHERE {} = ?1 LIMIT 1",
+                quote_ident(col_user),
+                quote_ident(col_blob),
+                quote_ident(&schema.name),
+                quote_ident(col_user),
+            );
 
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query([username])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let user = value_ref_to_string(row.get_ref(0)?).unwrap_or_else(|| username.to_owned());
-        let md5 = value_ref_to_hex_or_string(row.get_ref(1)?);
-        let bytes = value_ref_to_bytes(row.get_ref(2)?).unwrap_or_default();
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let update_time = value_ref_to_i64(row.get_ref(3)?);
+            let mut stmt = handle.conn.prepare(&sql)?;
+            let mut rows = stmt.query([username])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let user = value_ref_to_string(row.get_ref(0)?).unwrap_or_else(|| username.to_owned());
+            let md5 = value_ref_to_hex_or_string(row.get_ref(1)?);
+            let bytes = value_ref_to_bytes(row.get_ref(2)?).unwrap_or_default();
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let update_time = value_ref_to_i64(row.get_ref(3)?);
 
-        Ok(Some(HeadImageEntry {
-            username: user,
-            md5,
-            bytes,
-            update_time,
-        }))
+            Ok(Some(HeadImageEntry {
+                username: user,
+                md5,
+                bytes,
+                update_time,
+            }))
+        })
     }
 
     /// 列出 `hardlink.db` 中的附件本地磁盘映射并核验本地文件存在性（绝不联网）。
@@ -510,63 +718,263 @@ impl AccountDb {
         let Some(hardlink_path) = &self.inventory.hardlink_db else {
             return Ok(Vec::new());
         };
-        let conn = open_readonly_sqlite(hardlink_path)?;
-        let schemas = inspect_table_schemas(&conn)?;
-        let dir2id = load_dir2id(&conn, &schemas)?;
-        let mut results = Vec::new();
-
-        for schema in schemas.values() {
-            let Some(category) = classify_hardlink_table(&schema.name) else {
-                continue;
-            };
-            if category_filter.is_some_and(|want| want != category) {
-                continue;
+        let empty_dir2id = HashMap::new();
+        let raw_rows = self.with_cached_db(hardlink_path, |handle| {
+            handle.populate_dir2id()?;
+            let dir2id = handle.dir2id.as_ref().unwrap_or(&empty_dir2id);
+            let mut rows = Vec::new();
+            for schema in handle.schemas.values() {
+                let Some(category) = classify_hardlink_table(&schema.name) else {
+                    continue;
+                };
+                if category_filter.is_some_and(|want| want != category) {
+                    continue;
+                }
+                rows.extend(query_hardlink_table_rows(
+                    &handle.conn,
+                    schema,
+                    category,
+                    dir2id,
+                    None,
+                )?);
             }
-            results.extend(read_hardlink_table(
-                &conn,
-                schema,
-                category,
-                &dir2id,
-                self.binding.source_account_dir.as_deref(),
-            )?);
-        }
+            Ok(rows)
+        })?;
 
-        results.sort_by(|a, b| {
-            a.relative_path
-                .cmp(&b.relative_path)
-                .then_with(|| a.md5.cmp(&b.md5))
-        });
-        Ok(results)
+        Ok(materialize_hardlink_attachments(
+            raw_rows,
+            self.binding.source_account_dir.as_deref(),
+        ))
     }
 
-    /// 按 `MD5` 从 `hardlink.db` 解析附件本地磁盘路径及存在状态，缺失时返回 `None` 或 `exists_locally = false`。
-    pub fn resolve_hardlink_by_md5(&self, md5: &str) -> Result<Option<HardlinkAttachment>, DbError> {
+    /// 按 `MD5` 通过 SQL `WHERE` 条件下推从 `hardlink.db` 解析同一 `MD5` 的全部本地磁盘候选（如原图与缩略图）。
+    ///
+    /// 返回路径严格限制在 `binding.source_account_dir` 安全边界内，越界或重解析点逃逸路径仅保留 `resolved_path = None`。
+    pub fn resolve_hardlinks_by_md5(&self, md5: &str) -> Result<Vec<HardlinkAttachment>, DbError> {
         let target = md5.trim().to_ascii_lowercase();
         if target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(hardlink_path) = &self.inventory.hardlink_db else {
+            return Ok(Vec::new());
+        };
+        let empty_dir2id = HashMap::new();
+        let raw_rows = self.with_cached_db(hardlink_path, |handle| {
+            handle.populate_dir2id()?;
+            let dir2id = handle.dir2id.as_ref().unwrap_or(&empty_dir2id);
+            let mut rows = Vec::new();
+            for schema in handle.schemas.values() {
+                let Some(category) = classify_hardlink_table(&schema.name) else {
+                    continue;
+                };
+                rows.extend(query_hardlink_table_rows(
+                    &handle.conn,
+                    schema,
+                    category,
+                    dir2id,
+                    Some(&target),
+                )?);
+            }
+            Ok(rows)
+        })?;
+
+        Ok(materialize_hardlink_attachments(
+            raw_rows,
+            self.binding.source_account_dir.as_deref(),
+        ))
+    }
+
+    /// 按 `MD5` 通过 SQL `WHERE` 条件下推从 `hardlink.db` 解析单个附件本地磁盘路径及存在状态，缺失时返回 `None` 或 `exists_locally = false`。
+    pub fn resolve_hardlink_by_md5(&self, md5: &str) -> Result<Option<HardlinkAttachment>, DbError> {
+        Ok(self.resolve_hardlinks_by_md5(md5)?.into_iter().next())
+    }
+
+    /// 在 `binding.source_account_dir` 规范化安全边界内只读探测指定 `MD5` 的本地缩略图候选。
+    ///
+    /// 优先检查 `hardlink.db` 关联缩略图路径及同目录 `*_t.dat`/`*_thumb.dat` 变体，必要时在标准附件子目录内受限深度只读探测；
+    /// 严格拒绝路径穿越、非十六进制 `MD5` 输入及符号链接/重解析点逃逸。
+    pub fn probe_local_thumbnail_by_md5(&self, md5: &str) -> Result<Option<PathBuf>, DbError> {
+        let target = md5.trim().to_ascii_lowercase();
+        if !is_safe_hex_md5(&target) {
             return Ok(None);
         }
-        let all = self.list_hardlink_attachments(None)?;
-        Ok(all.into_iter().find(|item| item.md5 == target))
+        let Some(source_root) = self.binding.source_account_dir.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(canonical_root) = fs::canonicalize(source_root) else {
+            return Ok(None);
+        };
+        if !canonical_root.is_dir() {
+            return Ok(None);
+        }
+
+        let candidates = self.resolve_hardlinks_by_md5(&target)?;
+
+        for att in &candidates {
+            if att.exists_locally
+                && is_thumbnail_filename(&att.file_name)
+                && let Some(path) = att.resolved_path.as_deref()
+                && let Some(verified) = verify_existing_file_within_root(&canonical_root, path)
+            {
+                return Ok(Some(verified));
+            }
+        }
+
+        for att in &candidates {
+            let Some(path) = att.resolved_path.as_deref() else {
+                continue;
+            };
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            if !is_path_within_root(&canonical_root, parent) {
+                continue;
+            }
+            if let Some(found) = probe_sibling_thumbnails(&canonical_root, parent, path, &target) {
+                return Ok(Some(found));
+            }
+        }
+
+        Ok(probe_thumbnail_in_standard_dirs(&canonical_root, &target))
+    }
+
+    /// 按 `packed_info_data` 提取出的本地图片 `stem` 在 `msg/attach/<md5(session_id)>/` 安全边界内只读探测原图与缩略图候选。
+    ///
+    /// 返回 `(original_path, thumb_path)`；严格校验 `stem` 为 16..=64 位十六进制并经 `canonical_root` 防穿越与重解析点逃逸。
+    pub fn probe_image_candidates_by_packed_stem(
+        &self,
+        session_id: &str,
+        timestamp: Option<i64>,
+        stem: &str,
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>), DbError> {
+        let clean_stem = stem.trim().to_ascii_lowercase();
+        if session_id.is_empty()
+            || !(16..=64).contains(&clean_stem.len())
+            || !clean_stem.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok((None, None));
+        }
+
+        let Some(source_root) = self.binding.source_account_dir.as_deref() else {
+            return Ok((None, None));
+        };
+        let Ok(canonical_root) = fs::canonicalize(source_root) else {
+            return Ok((None, None));
+        };
+        if !canonical_root.is_dir() {
+            return Ok((None, None));
+        }
+
+        let sess_md5 = md5_hex(session_id.as_bytes());
+        let sess_attach_raw = canonical_root.join("msg").join("attach").join(&sess_md5);
+        let Ok(sess_attach_dir) = fs::canonicalize(&sess_attach_raw) else {
+            return Ok((None, None));
+        };
+        if !sess_attach_dir.starts_with(&canonical_root)
+            || sess_attach_dir == canonical_root
+            || !sess_attach_dir.is_dir()
+        {
+            return Ok((None, None));
+        }
+
+        let orig_names = [
+            format!("{clean_stem}_h.dat"),
+            format!("{clean_stem}.dat"),
+            format!("{clean_stem}_c.dat"),
+            format!("{clean_stem}.jpg"),
+            format!("{clean_stem}.jpeg"),
+            format!("{clean_stem}.png"),
+            format!("{clean_stem}.webp"),
+        ];
+        let thumb_names = [
+            format!("{clean_stem}_t.dat"),
+            format!("{clean_stem}_thumb.dat"),
+            format!("{clean_stem}_t.jpg"),
+            format!("{clean_stem}_t.jpeg"),
+            format!("{clean_stem}_t.png"),
+            format!("{clean_stem}_t.webp"),
+        ];
+
+        let mut original_path: Option<PathBuf> = None;
+        let mut thumb_path: Option<PathBuf> = None;
+        let mut checked_subdirs: Vec<String> = Vec::new();
+
+        if let Some(ts) = timestamp.filter(|&ts| ts > 0) {
+            for ym in candidate_year_months_from_timestamp(ts) {
+                let sub = sess_attach_dir.join(&ym);
+                probe_image_pair_in_month_dir(
+                    &canonical_root,
+                    &sub,
+                    &orig_names,
+                    &thumb_names,
+                    &mut original_path,
+                    &mut thumb_path,
+                );
+                checked_subdirs.push(ym);
+                if original_path.is_some() && thumb_path.is_some() {
+                    return Ok((original_path, thumb_path));
+                }
+            }
+        }
+
+        let mut remaining_subdirs: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&sess_attach_dir) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains(['/', '\\', '\0'])
+                    || checked_subdirs.iter().any(|seen| seen == &name)
+                {
+                    continue;
+                }
+                remaining_subdirs.push(name);
+            }
+        }
+        remaining_subdirs.sort_by(|a, b| b.cmp(a));
+
+        for sub_name in remaining_subdirs {
+            let sub = sess_attach_dir.join(&sub_name);
+            probe_image_pair_in_month_dir(
+                &canonical_root,
+                &sub,
+                &orig_names,
+                &thumb_names,
+                &mut original_path,
+                &mut thumb_path,
+            );
+            if original_path.is_some() && thumb_path.is_some() {
+                break;
+            }
+        }
+
+        Ok((original_path, thumb_path))
     }
 
     fn collect_message_table_units(&self) -> Result<Vec<MessageTableUnit>, DbError> {
         let mut units = Vec::new();
         for (shard_file, shard_path) in &self.inventory.message_shards {
-            let conn = open_readonly_sqlite(shard_path)?;
-            let schemas = inspect_table_schemas(&conn)?;
-            for (lower_name, schema) in schemas {
-                if !lower_name.starts_with("msg_") {
-                    continue;
+            let shard_units = self.with_cached_db(shard_path, |handle| {
+                let mut out = Vec::new();
+                for (lower_name, schema) in &handle.schemas {
+                    if !lower_name.starts_with("msg_") {
+                        continue;
+                    }
+                    let shard_key = format!("{shard_file}::{}", schema.name);
+                    out.push(MessageTableUnit {
+                        shard_file: shard_file.clone(),
+                        shard_path: shard_path.clone(),
+                        table_name: schema.name.clone(),
+                        shard_key,
+                        schema: schema.clone(),
+                    });
                 }
-                let shard_key = format!("{shard_file}::{}", schema.name);
-                units.push(MessageTableUnit {
-                    shard_file: shard_file.clone(),
-                    shard_path: shard_path.clone(),
-                    table_name: schema.name.clone(),
-                    shard_key,
-                    schema,
-                });
-            }
+                Ok(out)
+            })?;
+            units.extend(shard_units);
         }
         Ok(units)
     }
@@ -640,8 +1048,10 @@ fn load_contacts(inventory: &AccountDbInventory) -> Result<BTreeMap<String, Cont
     Ok(contacts)
 }
 
-fn collect_session_usernames(conn: &Connection) -> Result<Vec<String>, DbError> {
-    let schemas = inspect_table_schemas(conn)?;
+fn collect_session_usernames_from_schemas(
+    conn: &Connection,
+    schemas: &BTreeMap<String, TableSchema>,
+) -> Result<Vec<String>, DbError> {
     let Some(schema) = schemas
         .get("sessiontable")
         .or_else(|| schemas.get("session"))
@@ -670,8 +1080,10 @@ fn collect_session_usernames(conn: &Connection) -> Result<Vec<String>, DbError> 
     Ok(out)
 }
 
-fn load_shard_name2id(conn: &Connection) -> Result<HashMap<i64, String>, DbError> {
-    let schemas = inspect_table_schemas(conn)?;
+fn load_shard_name2id_from_schemas(
+    conn: &Connection,
+    schemas: &BTreeMap<String, TableSchema>,
+) -> Result<HashMap<i64, String>, DbError> {
     let Some(schema) = schemas.get("name2id") else {
         return Ok(HashMap::new());
     };
@@ -1012,6 +1424,11 @@ fn scan_voice_table(
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
+fn push_param(params: &mut Vec<Value>, val: Value) -> usize {
+    params.push(val);
+    params.len()
+}
+
 fn find_voice_blob_in_table(
     conn: &Connection,
     schema: &TableSchema,
@@ -1028,55 +1445,80 @@ fn find_voice_blob_in_table(
     let col_local = schema.find_column(&["local_id", "msg_local_id"]);
     let col_server = schema.find_column(&["server_id", "svr_id", "msgsvrid"]);
 
-    let chat_expr = col_chat.map_or_else(|| "NULL".to_owned(), quote_ident);
-    let local_expr = col_local.map_or_else(|| "NULL".to_owned(), quote_ident);
-    let server_expr = col_server.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let mut conditions: Vec<String> = Vec::new();
+    let mut params: Vec<Value> = Vec::new();
 
-    let sql = format!(
-        "SELECT {chat_expr}, {local_expr}, {server_expr}, {} FROM {}",
-        quote_ident(col_data),
-        quote_ident(&schema.name)
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
-    let session_md5 = session_id.map(|s| md5_hex(s.as_bytes()));
-
-    while let Some(row) = rows.next()? {
-        let row_chat = match row.get_ref(0)? {
-            ValueRef::Integer(id) => name2id.get(&id).cloned(),
-            ValueRef::Text(b) => Some(String::from_utf8_lossy(b).into_owned()),
-            _ => None,
+    if let Some(want_svr) = server_id {
+        let Some(col) = col_server else {
+            return Ok(None);
         };
-        let row_local = value_ref_to_i64(row.get_ref(1)?);
-        let row_server = value_ref_to_i64(row.get_ref(2)?);
+        let q_col = quote_ident(col);
+        let p_int = push_param(&mut params, Value::Integer(want_svr));
+        let p_txt = push_param(&mut params, Value::Text(want_svr.to_string()));
+        conditions.push(format!("({q_col} = ?{p_int} OR {q_col} = ?{p_txt})"));
+    }
 
-        if let Some(want_svr) = server_id
-            && row_server != Some(want_svr)
-        {
-            continue;
-        }
-        if let Some(want_local) = local_id
-            && row_local != Some(want_local)
-        {
-            continue;
-        }
-        if let Some(want_session) = session_id {
-            let matched = row_chat.as_deref().is_some_and(|c| {
-                c == want_session || session_md5.as_deref().is_some_and(|m| c == m)
-            });
-            if !matched {
-                continue;
+    if let Some(want_local) = local_id {
+        let Some(col) = col_local else {
+            return Ok(None);
+        };
+        let q_col = quote_ident(col);
+        let p_int = push_param(&mut params, Value::Integer(want_local));
+        let p_txt = push_param(&mut params, Value::Text(want_local.to_string()));
+        conditions.push(format!("({q_col} = ?{p_int} OR {q_col} = ?{p_txt})"));
+    }
+
+    if let Some(want_session) = session_id {
+        let Some(col) = col_chat else {
+            return Ok(None);
+        };
+        let q_col = quote_ident(col);
+        let session_md5 = md5_hex(want_session.as_bytes());
+        let p_sess = push_param(&mut params, Value::Text(want_session.to_owned()));
+        let p_md5 = push_param(&mut params, Value::Text(session_md5.clone()));
+
+        let mut matching_ids: Vec<i64> = name2id
+            .iter()
+            .filter_map(|(&id, name)| {
+                (name == want_session || name == &session_md5).then_some(id)
+            })
+            .collect();
+        matching_ids.sort_unstable();
+
+        let text_branch = format!(
+            "(({q_col} = ?{p_sess} OR {q_col} = ?{p_md5}) AND typeof({q_col}) = 'text')"
+        );
+        if matching_ids.is_empty() {
+            conditions.push(text_branch);
+        } else {
+            let mut id_placeholders = Vec::with_capacity(matching_ids.len());
+            for id in matching_ids {
+                let p_id = push_param(&mut params, Value::Integer(id));
+                id_placeholders.push(format!("?{p_id}"));
             }
-        }
-
-        if let Some(bytes) = value_ref_to_bytes(row.get_ref(3)?)
-            && !bytes.is_empty()
-        {
-            return Ok(Some(bytes));
+            let int_branch = format!(
+                "({q_col} IN ({}) AND typeof({q_col}) = 'integer')",
+                id_placeholders.join(", ")
+            );
+            conditions.push(format!("({text_branch} OR {int_branch})"));
         }
     }
 
-    Ok(None)
+    let q_data = quote_ident(col_data);
+    conditions.push(format!("{q_data} IS NOT NULL AND length({q_data}) > 0"));
+
+    let sql = format!(
+        "SELECT {q_data} FROM {} WHERE {} LIMIT 1",
+        quote_ident(&schema.name),
+        conditions.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(params.iter()))?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let bytes = value_ref_to_bytes(row.get_ref(0)?).filter(|b| !b.is_empty());
+    Ok(bytes)
 }
 
 #[must_use]
@@ -1133,14 +1575,17 @@ fn classify_hardlink_table(table_name: &str) -> Option<AttachmentCategory> {
     }
 }
 
-fn read_hardlink_table(
+fn query_hardlink_table_rows(
     conn: &Connection,
     schema: &TableSchema,
     category: AttachmentCategory,
     dir2id: &HashMap<i64, String>,
-    source_account_dir: Option<&Path>,
-) -> Result<Vec<HardlinkAttachment>, DbError> {
+    md5_filter: Option<&str>,
+) -> Result<Vec<RawHardlinkRow>, DbError> {
     let col_md5 = schema.find_column(&["md5"]);
+    if md5_filter.is_some() && col_md5.is_none() {
+        return Ok(Vec::new());
+    }
     let col_name = schema.find_column(&["file_name", "filename", "name"]);
     let col_size = schema.find_column(&["file_size", "size"]);
     let col_dir1 = schema.find_column(&["dir1"]);
@@ -1154,12 +1599,31 @@ fn read_hardlink_table(
     let dir2_expr = col_dir2.map_or_else(|| "NULL".to_owned(), quote_ident);
     let rel_expr = col_rel.map_or_else(|| "NULL".to_owned(), quote_ident);
 
+    let mut params: Vec<Value> = Vec::new();
+    let where_clause = if let (Some(target_lower), Some(md5_col)) = (md5_filter, col_md5) {
+        let q_md5 = quote_ident(md5_col);
+        let p_lower = push_param(&mut params, Value::Text(target_lower.to_owned()));
+        let p_upper = push_param(&mut params, Value::Text(target_lower.to_ascii_uppercase()));
+        if let Some(raw_16) = decode_md5_hex_16(target_lower) {
+            let p_blob = push_param(&mut params, Value::Blob(raw_16.to_vec()));
+            format!(
+                " WHERE ({q_md5} = ?{p_lower} OR {q_md5} = ?{p_upper} OR ({q_md5} = ?{p_lower} COLLATE NOCASE) OR {q_md5} = ?{p_blob} OR (typeof({q_md5}) = 'blob' AND lower(trim(CAST({q_md5} AS TEXT))) = ?{p_lower}) OR (typeof({q_md5}) = 'text' AND lower(trim({q_md5})) = ?{p_lower}))"
+            )
+        } else {
+            format!(
+                " WHERE ({q_md5} = ?{p_lower} OR {q_md5} = ?{p_upper} OR ({q_md5} = ?{p_lower} COLLATE NOCASE) OR (typeof({q_md5}) = 'blob' AND lower(trim(CAST({q_md5} AS TEXT))) = ?{p_lower}) OR (typeof({q_md5}) = 'text' AND lower(trim({q_md5})) = ?{p_lower}))"
+            )
+        }
+    } else {
+        String::new()
+    };
+
     let sql = format!(
-        "SELECT {md5_expr}, {name_expr}, {size_expr}, {dir1_expr}, {dir2_expr}, {rel_expr} FROM {}",
+        "SELECT {md5_expr}, {name_expr}, {size_expr}, {dir1_expr}, {dir2_expr}, {rel_expr} FROM {}{where_clause}",
         quote_ident(&schema.name)
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
         let md5 = value_ref_to_hex_or_string(row.get_ref(0)?)
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -1168,30 +1632,539 @@ fn read_hardlink_table(
         let dir1 = resolve_dir_ref(row.get_ref(3)?, dir2id);
         let dir2 = resolve_dir_ref(row.get_ref(4)?, dir2id);
         let explicit_rel = value_ref_to_string(row.get_ref(5)?);
-        Ok((md5, file_name, file_size, dir1, dir2, explicit_rel))
+        Ok(RawHardlinkRow {
+            category,
+            md5,
+            file_name,
+            file_size,
+            dir1,
+            dir2,
+            explicit_rel,
+        })
     })?;
 
     let mut out = Vec::new();
     for r in rows {
-        let (md5, file_name, file_size, dir1, dir2, explicit_rel) = r?;
-        let relative_path =
-            compose_relative_path(explicit_rel.as_deref(), dir1.as_deref(), dir2.as_deref(), &file_name);
-        if relative_path.is_empty() && md5.is_empty() {
+        let row = r?;
+        if let Some(target_lower) = md5_filter
+            && row.md5 != target_lower
+        {
             continue;
         }
-        let (resolved_path, exists_locally) =
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn materialize_hardlink_attachments(
+    raw_rows: Vec<RawHardlinkRow>,
+    source_account_dir: Option<&Path>,
+) -> Vec<HardlinkAttachment> {
+    let mut results = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let mut relative_path = compose_relative_path(
+            row.explicit_rel.as_deref(),
+            row.dir1.as_deref(),
+            row.dir2.as_deref(),
+            &row.file_name,
+        );
+        if relative_path.is_empty() && row.md5.is_empty() {
+            continue;
+        }
+        let (mut resolved_path, mut exists_locally) =
             resolve_local_attachment_path(source_account_dir, &relative_path);
-        out.push(HardlinkAttachment {
-            category,
-            md5,
-            file_name,
+
+        if !exists_locally
+            && resolved_path.is_some()
+            && let Some(root) = source_account_dir
+        {
+            for candidate_rel in build_wechat4_hardlink_candidates(
+                row.category,
+                row.explicit_rel.as_deref(),
+                row.dir1.as_deref(),
+                row.dir2.as_deref(),
+                &row.file_name,
+                &relative_path,
+            ) {
+                let (cand_resolved, cand_exists) =
+                    resolve_local_attachment_path(Some(root), &candidate_rel);
+                if cand_exists && cand_resolved.is_some() {
+                    relative_path = candidate_rel;
+                    resolved_path = cand_resolved;
+                    exists_locally = true;
+                    break;
+                }
+            }
+        }
+
+        results.push(HardlinkAttachment {
+            category: row.category,
+            md5: row.md5,
+            file_name: row.file_name,
             relative_path,
             resolved_path,
             exists_locally,
-            file_size,
+            file_size: row.file_size,
         });
     }
-    Ok(out)
+
+    results.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then_with(|| a.md5.cmp(&b.md5))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    results
+}
+
+fn clean_hardlink_segment(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.starts_with('/') || s.starts_with('\\') || s.contains(':') {
+        return None;
+    }
+    let normalized = s.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn push_unique_candidate(candidates: &mut Vec<String>, direct_rel: &str, candidate: String) {
+    if !candidate.is_empty()
+        && candidate != direct_rel
+        && !candidates.iter().any(|existing| existing == &candidate)
+    {
+        candidates.push(candidate);
+    }
+}
+
+fn push_image_wechat4_candidates(
+    candidates: &mut Vec<String>,
+    direct_rel: &str,
+    d1: Option<&str>,
+    d2: Option<&str>,
+    file_name: &str,
+) {
+    match (d1, d2) {
+        (Some(a), Some(b)) => {
+            push_unique_candidate(
+                candidates,
+                direct_rel,
+                format!("msg/attach/{a}/{b}/Img/{file_name}"),
+            );
+            push_unique_candidate(
+                candidates,
+                direct_rel,
+                format!("msg/attach/{a}/{b}/{file_name}"),
+            );
+        }
+        (Some(d), None) | (None, Some(d)) => {
+            push_unique_candidate(candidates, direct_rel, format!("msg/attach/{d}/Img/{file_name}"));
+            push_unique_candidate(candidates, direct_rel, format!("msg/attach/{d}/{file_name}"));
+        }
+        (None, None) => {
+            push_unique_candidate(candidates, direct_rel, format!("msg/attach/Img/{file_name}"));
+            push_unique_candidate(candidates, direct_rel, format!("msg/attach/{file_name}"));
+        }
+    }
+}
+
+fn push_prefixed_wechat4_candidates(
+    candidates: &mut Vec<String>,
+    direct_rel: &str,
+    prefix: &str,
+    d1: Option<&str>,
+    d2: Option<&str>,
+    file_name: &str,
+) {
+    match (d1, d2) {
+        (Some(a), Some(b)) => {
+            push_unique_candidate(candidates, direct_rel, format!("{prefix}/{a}/{file_name}"));
+            push_unique_candidate(candidates, direct_rel, format!("{prefix}/{b}/{file_name}"));
+            push_unique_candidate(
+                candidates,
+                direct_rel,
+                format!("{prefix}/{a}/{b}/{file_name}"),
+            );
+        }
+        (Some(d), None) | (None, Some(d)) => {
+            push_unique_candidate(candidates, direct_rel, format!("{prefix}/{d}/{file_name}"));
+        }
+        (None, None) => {
+            push_unique_candidate(candidates, direct_rel, format!("{prefix}/{file_name}"));
+        }
+    }
+}
+
+fn build_wechat4_hardlink_candidates(
+    category: AttachmentCategory,
+    explicit_rel: Option<&str>,
+    dir1: Option<&str>,
+    dir2: Option<&str>,
+    file_name: &str,
+    direct_rel: &str,
+) -> Vec<String> {
+    let Some(clean_name) = clean_hardlink_segment(Some(file_name)) else {
+        return Vec::new();
+    };
+    let d1 = clean_hardlink_segment(dir1);
+    let d2 = clean_hardlink_segment(dir2);
+    let explicit = clean_hardlink_segment(explicit_rel);
+
+    let mut candidates = Vec::new();
+    match category {
+        AttachmentCategory::Image => {
+            push_image_wechat4_candidates(
+                &mut candidates,
+                direct_rel,
+                d1.as_deref(),
+                d2.as_deref(),
+                &clean_name,
+            );
+            if d1.is_none()
+                && d2.is_none()
+                && let Some(rel) = explicit.as_deref()
+            {
+                push_unique_candidate(&mut candidates, direct_rel, format!("msg/attach/{rel}"));
+            }
+        }
+        AttachmentCategory::File => {
+            push_prefixed_wechat4_candidates(
+                &mut candidates,
+                direct_rel,
+                "msg/file",
+                d1.as_deref(),
+                d2.as_deref(),
+                &clean_name,
+            );
+            if d1.is_none()
+                && d2.is_none()
+                && let Some(rel) = explicit.as_deref()
+            {
+                push_unique_candidate(&mut candidates, direct_rel, format!("msg/file/{rel}"));
+            }
+        }
+        AttachmentCategory::Video => {
+            push_prefixed_wechat4_candidates(
+                &mut candidates,
+                direct_rel,
+                "msg/video",
+                d1.as_deref(),
+                d2.as_deref(),
+                &clean_name,
+            );
+            if d1.is_none()
+                && d2.is_none()
+                && let Some(rel) = explicit.as_deref()
+            {
+                push_unique_candidate(&mut candidates, direct_rel, format!("msg/video/{rel}"));
+            }
+        }
+        AttachmentCategory::Other => {
+            push_image_wechat4_candidates(
+                &mut candidates,
+                direct_rel,
+                d1.as_deref(),
+                d2.as_deref(),
+                &clean_name,
+            );
+            push_prefixed_wechat4_candidates(
+                &mut candidates,
+                direct_rel,
+                "msg/file",
+                d1.as_deref(),
+                d2.as_deref(),
+                &clean_name,
+            );
+            push_prefixed_wechat4_candidates(
+                &mut candidates,
+                direct_rel,
+                "msg/video",
+                d1.as_deref(),
+                d2.as_deref(),
+                &clean_name,
+            );
+        }
+    }
+    candidates
+}
+
+fn decode_md5_hex_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_safe_hex_md5(md5: &str) -> bool {
+    !md5.is_empty() && md5.len() <= 64 && md5.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_thumbnail_filename(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    let stem = Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    stem.ends_with("_t")
+        || stem.ends_with("_thumb")
+        || Path::new(stem)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("t"))
+        || stem.ends_with("-t")
+        || stem.ends_with("_thum")
+}
+
+fn is_path_within_root(canonical_root: &Path, candidate: &Path) -> bool {
+    let Ok(resolved) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    resolved.starts_with(canonical_root)
+}
+
+fn verify_existing_file_within_root(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(candidate).is_err() {
+        return None;
+    }
+    let Ok(resolved) = fs::canonicalize(candidate) else {
+        return None;
+    };
+    if !resolved.starts_with(canonical_root) || resolved == canonical_root {
+        return None;
+    }
+    let is_file = fs::metadata(&resolved).is_ok_and(|meta| meta.is_file());
+    is_file.then_some(resolved)
+}
+
+fn push_thumbnail_variants(out: &mut Vec<String>, stem: &str) {
+    for suffix in ["_t.dat", "_thumb.dat", "_t.jpg", "_t.jpeg", "_t.png", "_t.webp"] {
+        let name = format!("{stem}{suffix}");
+        if !out.iter().any(|existing| existing == &name) {
+            out.push(name);
+        }
+    }
+}
+
+fn strip_image_size_suffix(stem: &str) -> Option<&str> {
+    let bytes = stem.as_bytes();
+    if bytes.len() > 2 && bytes[bytes.len() - 2] == b'_' {
+        let last = bytes[bytes.len() - 1];
+        if matches!(last, b'h' | b'H' | b'c' | b'C') {
+            return Some(&stem[..stem.len() - 2]);
+        }
+    }
+    None
+}
+
+fn probe_sibling_thumbnails(
+    canonical_root: &Path,
+    parent: &Path,
+    anchor_path: &Path,
+    target_md5: &str,
+) -> Option<PathBuf> {
+    let mut candidate_names: Vec<String> = Vec::new();
+    if let Some(stem) = anchor_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+        && !is_thumbnail_filename(stem)
+    {
+        push_thumbnail_variants(&mut candidate_names, stem);
+        if let Some(base_stem) = strip_image_size_suffix(stem)
+            && !base_stem.is_empty()
+            && !is_thumbnail_filename(base_stem)
+        {
+            push_thumbnail_variants(&mut candidate_names, base_stem);
+        }
+    }
+    push_thumbnail_variants(&mut candidate_names, target_md5);
+
+    for name in candidate_names {
+        let candidate = parent.join(&name);
+        if let Some(verified) = verify_existing_file_within_root(canonical_root, &candidate) {
+            return Some(verified);
+        }
+    }
+    None
+}
+
+fn probe_image_pair_in_month_dir(
+    canonical_root: &Path,
+    month_dir: &Path,
+    orig_names: &[String],
+    thumb_names: &[String],
+    original_path: &mut Option<PathBuf>,
+    thumb_path: &mut Option<PathBuf>,
+) {
+    let Ok(canonical_month) = fs::canonicalize(month_dir) else {
+        return;
+    };
+    if !canonical_month.starts_with(canonical_root)
+        || canonical_month == canonical_root
+        || !canonical_month.is_dir()
+    {
+        return;
+    }
+
+    let img_sub = canonical_month.join("Img");
+    if let Ok(canonical_img) = fs::canonicalize(&img_sub)
+        && canonical_img.starts_with(canonical_root)
+        && canonical_img != canonical_root
+        && canonical_img.is_dir()
+    {
+        probe_image_pair_in_dir(
+            canonical_root,
+            &canonical_img,
+            orig_names,
+            thumb_names,
+            original_path,
+            thumb_path,
+        );
+        if original_path.is_some() && thumb_path.is_some() {
+            return;
+        }
+    }
+
+    probe_image_pair_in_dir(
+        canonical_root,
+        &canonical_month,
+        orig_names,
+        thumb_names,
+        original_path,
+        thumb_path,
+    );
+}
+
+fn probe_image_pair_in_dir(
+    canonical_root: &Path,
+    canonical_dir: &Path,
+    orig_names: &[String],
+    thumb_names: &[String],
+    original_path: &mut Option<PathBuf>,
+    thumb_path: &mut Option<PathBuf>,
+) {
+    if original_path.is_none() {
+        for name in orig_names {
+            let candidate = canonical_dir.join(name);
+            if let Some(verified) = verify_existing_file_within_root(canonical_root, &candidate) {
+                *original_path = Some(verified);
+                break;
+            }
+        }
+    }
+    if thumb_path.is_none() {
+        for name in thumb_names {
+            let candidate = canonical_dir.join(name);
+            if let Some(verified) = verify_existing_file_within_root(canonical_root, &candidate) {
+                *thumb_path = Some(verified);
+                break;
+            }
+        }
+    }
+}
+
+fn candidate_year_months_from_timestamp(timestamp_sec: i64) -> [String; 3] {
+    let secs = if timestamp_sec > 100_000_000_000 {
+        timestamp_sec / 1000
+    } else {
+        timestamp_sec
+    };
+    let local_secs = secs.saturating_add(8 * 3600);
+    let days = local_secs.div_euclid(86_400);
+    let (year, month) = civil_year_month_from_days(days);
+    let (prev_y, prev_m) = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    [
+        format!("{year:04}-{month:02}"),
+        format!("{prev_y:04}-{prev_m:02}"),
+        format!("{next_y:04}-{next_m:02}"),
+    ]
+}
+
+fn civil_year_month_from_days(days_since_epoch: i64) -> (i64, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let month = u32::try_from(m).unwrap_or(1);
+    (year, month)
+}
+
+fn probe_thumbnail_in_standard_dirs(canonical_root: &Path, target_md5: &str) -> Option<PathBuf> {
+    let preferred_names = [
+        format!("{target_md5}_t.dat"),
+        format!("{target_md5}_thumb.dat"),
+        format!("{target_md5}_t.jpg"),
+        format!("{target_md5}_t.jpeg"),
+        format!("{target_md5}_t.png"),
+        format!("{target_md5}_t.webp"),
+    ];
+
+    let mut matches: Vec<(usize, PathBuf)> = Vec::new();
+    for rel_dir in STANDARD_THUMB_SUBDIRS {
+        let mut dir_path = canonical_root.to_path_buf();
+        for seg in rel_dir.split('/') {
+            dir_path.push(seg);
+        }
+        let Ok(canonical_sub) = fs::canonicalize(&dir_path) else {
+            continue;
+        };
+        if !canonical_sub.starts_with(canonical_root) || !canonical_sub.is_dir() {
+            continue;
+        }
+
+        for entry in WalkDir::new(&canonical_sub)
+            .max_depth(5)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| is_path_within_root(canonical_root, e.path()))
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(file_name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            let Some(rank) = preferred_names.iter().position(|want| want == &lower) else {
+                continue;
+            };
+            if let Some(verified) = verify_existing_file_within_root(canonical_root, entry.path()) {
+                matches.push((rank, verified));
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().next().map(|(_, p)| p)
 }
 
 fn resolve_dir_ref(val: ValueRef<'_>, dir2id: &HashMap<i64, String>) -> Option<String> {
@@ -1365,5 +2338,119 @@ fn value_ref_to_hex_or_string(val: ValueRef<'_>) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::generate_synthetic_account;
+    use tempfile::tempdir;
+
+    #[test]
+    fn shard_handle_cache_reuses_connections_across_clones_and_invalidates_on_close_or_manifest_drift()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let synth = generate_synthetic_account(tmp.path())?;
+        let db = AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        )?;
+        let db_clone = db.clone();
+
+        // open() 已预热 session.db + message_0.db + message_1.db（共 3 次只读打开）
+        let open_after_init = {
+            let guard = lock_cache_or_recover(&db.handle_cache);
+            assert_eq!(guard.handles.len(), 3);
+            guard.open_count
+        };
+        assert_eq!(open_after_init, 3);
+
+        // 通过原句柄与克隆句柄重复查询会话、跨分片消息，不应再次打开 SQLite 连接
+        let sessions = db.list_sessions()?;
+        assert_eq!(sessions.len(), 2);
+        let _ = db_clone.read_session_messages_desc(&synth.group_session_id, None, 10)?;
+        let _ = db.read_session_messages(&synth.direct_session_id, None, 10)?;
+        {
+            let guard = lock_cache_or_recover(&db.handle_cache);
+            assert_eq!(guard.open_count, 3, "重复查询应复用已打开的只读连接与元数据");
+            assert_eq!(guard.handles.len(), 3);
+        }
+
+        // 首次访问 hardlink / head_image / media 各自仅打开一次，二次访问直接命中缓存
+        let _ = db.resolve_hardlinks_by_md5(&synth.existing_image_md5)?;
+        let _ = db_clone.resolve_hardlink_by_md5(&synth.existing_image_md5)?;
+        let _ = db.read_head_image("wxid_synthetic_alice")?;
+        let _ = db_clone.read_head_image("wxid_synthetic_alice")?;
+        let _ = db.read_voice_silk_blob(
+            Some(&synth.direct_session_id),
+            Some(synth.voice_local_id),
+            Some(synth.voice_server_id),
+        )?;
+        let _ = db_clone.read_voice_silk_blob(None, None, Some(synth.voice_server_id))?;
+        {
+            let guard = lock_cache_or_recover(&db.handle_cache);
+            assert_eq!(guard.open_count, 6);
+            assert_eq!(guard.handles.len(), 6);
+        }
+
+        // 显式关闭后立即清空全部连接句柄，克隆句柄同步可见
+        db.close_connections();
+        {
+            let guard = lock_cache_or_recover(&db_clone.handle_cache);
+            assert_eq!(guard.handles.len(), 0);
+        }
+
+        // 关闭后再次查询会按需重新只读打开并重新缓存
+        let _ = db_clone.list_sessions()?;
+        {
+            let guard = lock_cache_or_recover(&db.handle_cache);
+            assert_eq!(guard.handles.len(), 1);
+            assert_eq!(guard.open_count, 7);
+        }
+
+        // 磁盘分片清单发生变化（新增 message_2.db）时，复用前核验清单不一致会清空旧缓存并重新打开
+        fs::copy(
+            synth.decrypted_db_dir.join("message_0.db"),
+            synth.decrypted_db_dir.join("message_2.db"),
+        )?;
+        let _ = db.list_sessions()?;
+        {
+            let guard = lock_cache_or_recover(&db.handle_cache);
+            assert_eq!(guard.open_count, 8, "分片清单漂移后应清空旧句柄重新打开");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn shard_handle_cache_recovers_cleanly_from_mutex_poison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempdir()?;
+        let synth = generate_synthetic_account(tmp.path())?;
+        let db = AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        )?;
+
+        let poisoned_cache = Arc::clone(&db.handle_cache);
+        let join_res = std::thread::spawn(move || {
+            if let Ok(_guard) = poisoned_cache.lock() {
+                panic!("simulated panic while holding ShardHandleCache lock");
+            }
+        })
+        .join();
+        assert!(join_res.is_err());
+
+        // Mutex 处于 poisoned 状态时，close_connections 与常规只读查询均应安全恢复而不 panic
+        db.close_connections();
+        let sessions = db.list_sessions()?;
+        assert_eq!(sessions.len(), 2);
+        let debug_str = format!("{db:?}");
+        assert!(debug_str.contains("AccountDb"));
+
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use memotrace_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
-use memotrace_core_db::{MAX_FORWARD_DEPTH, ZSTD_MAGIC};
+use memotrace_core_db::{ContactInfo, MAX_FORWARD_DEPTH, ZSTD_MAGIC};
 use memotrace_core_export::ExportFormat;
 use memotrace_core_key::{
     DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS, ScanControl,
@@ -18,10 +18,16 @@ use serde::Serialize;
 use tauri::Emitter;
 
 use crate::config::{self, GlobalConfig};
+use crate::error::AppError;
 use crate::setup::{
     self, DecryptRunSummaryDto, ExternalProviderItem, ImportManualKeyInput,
     RunExternalProviderInput, RunInitialDecryptInput, ScanAccountKeyInput, ScanProgressDto,
     SetupAccountItem, SetupErrorDto, VaultSummaryDto,
+};
+use crate::viewer::{
+    self, AttachmentMetaDto, GetSessionMessagesInput, ResolveViewerImageInput,
+    ResolveViewerVoiceInput, ResolvedMediaDto, ViewerAccountContextDto, ViewerMessagePageDto,
+    ViewerSessionDto, ViewerState,
 };
 
 /// 管理正在运行中的只读扫 Key 取消句柄，避免重复并发扫描并支持协作式中止。
@@ -175,24 +181,24 @@ pub fn load_global_config() -> Result<GlobalConfig, String> {
     config::load_global_config()
 }
 
-/// 校验并原子持久化 `GlobalConfig`。
+/// 校验并原子持久化 `GlobalConfig`（保持 `Result<GlobalConfig, String>` 兼容签名，关键配置变更时释放旧 `ViewerSession`）。
 #[tauri::command]
-pub fn save_global_config(config: GlobalConfig) -> Result<GlobalConfig, String> {
-    config::save_global_config(config)
+#[allow(clippy::needless_pass_by_value)]
+pub fn save_global_config(
+    viewer_state: tauri::State<'_, ViewerState>,
+    config: GlobalConfig,
+) -> Result<GlobalConfig, String> {
+    viewer::save_global_config_with_viewer(config, viewer_state.inner())
 }
 
-async fn run_blocking_setup<F, T>(task: F) -> Result<T, SetupErrorDto>
+async fn run_blocking_setup<F, T>(task: F) -> Result<T, AppError>
 where
-    F: FnOnce() -> Result<T, SetupErrorDto> + Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
     T: Send + 'static,
 {
     tauri::async_runtime::spawn_blocking(task)
         .await
-        .map_err(|err| SetupErrorDto {
-            code: "INTERNAL_TASK_ERROR".to_owned(),
-            message: format!("后台任务执行异常终止: {err}"),
-            hint: "请重试操作；若持续出现该错误，请重启 MemoTrace 桌面端。".to_owned(),
-        })?
+        .map_err(|err| AppError::internal_task_error(err.to_string()))?
 }
 
 /// 聚合探测本机多账号、可选离线 `xwechat_files` 目录与已有保险库账号。
@@ -293,18 +299,133 @@ pub async fn inspect_account_vault(
     .await
 }
 
-/// 基于 `vault.dpapi` 复验执行首次（或全量）并行增量解密并原子激活当前账号。
+/// 基于 `vault.dpapi` 复验执行首次（或全量）并行增量解密并原子激活当前账号；
+/// 执行前先获取目标账号 `AccountWriteGuard` 排空在途只读请求并释放 `ViewerSession` 句柄。
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub async fn run_initial_decrypt(
+    viewer_state: tauri::State<'_, ViewerState>,
     input: RunInitialDecryptInput,
 ) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
-    run_blocking_setup(move || setup::run_initial_decrypt(&input)).await
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || setup::run_initial_decrypt_with_viewer(&input, &viewer)).await
 }
 
-/// 校验并原子切换 `GlobalConfig.active_account_id`。
+/// 校验并原子切换 `GlobalConfig.active_account_id`，同时释放旧 `ViewerSession` 只读句柄。
 #[tauri::command]
-pub async fn switch_active_account(account_id: String) -> Result<GlobalConfig, SetupErrorDto> {
-    run_blocking_setup(move || setup::switch_active_account(&account_id)).await
+#[allow(clippy::needless_pass_by_value)]
+pub async fn switch_active_account(
+    viewer_state: tauri::State<'_, ViewerState>,
+    account_id: String,
+) -> Result<GlobalConfig, SetupErrorDto> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || setup::switch_active_account_with_viewer(&account_id, &viewer)).await
+}
+
+// ---------------------------------------------------------------------------
+// add-chat-viewer 9 个只读聊天浏览与受控二进制媒体 IPC 命令
+// ---------------------------------------------------------------------------
+
+/// 获取当前激活账号只读浏览上下文摘要与附属库就绪状态。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_viewer_account_context(
+    viewer_state: tauri::State<'_, ViewerState>,
+) -> Result<ViewerAccountContextDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::get_viewer_account_context(&viewer)).await
+}
+
+/// 列出当前激活账号的聊天会话列表（支持本地关键字过滤）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_viewer_sessions(
+    viewer_state: tauri::State<'_, ViewerState>,
+    query: Option<String>,
+) -> Result<Vec<ViewerSessionDto>, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::list_viewer_sessions(&viewer, query.as_deref())).await
+}
+
+/// 跨分片稳定倒序分页查询会话消息并输出剥离 `aes_key` 的脱敏 DTO。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_session_messages(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: GetSessionMessagesInput,
+) -> Result<ViewerMessagePageDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::get_session_messages(&viewer, &input)).await
+}
+
+/// 查询联系人备注、昵称与头像元数据。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_viewer_contact(
+    viewer_state: tauri::State<'_, ViewerState>,
+    username: String,
+) -> Result<Option<ContactInfo>, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::get_viewer_contact(&viewer, &username)).await
+}
+
+/// 查询脱敏附件元数据（绝不向前端暴露磁盘绝对路径）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_attachment_metadata(
+    viewer_state: tauri::State<'_, ViewerState>,
+    md5: String,
+) -> Result<Option<AttachmentMetaDto>, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::get_attachment_metadata(&viewer, &md5)).await
+}
+
+/// 从 `head_image.db` 读取联系人本地头像原始二进制字节流。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_contact_avatar(
+    viewer_state: tauri::State<'_, ViewerState>,
+    username: String,
+) -> Result<tauri::ipc::Response, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let bytes =
+        run_blocking_setup(move || viewer::get_contact_avatar_bytes(&viewer, &username)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// 按需懒解码图片或本地 `Emoji`（支持 `variant = "thumb" | "original"`、V2 样本验真与 `WxAM` 诚实降级）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn resolve_viewer_image(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ResolveViewerImageInput,
+) -> Result<ResolvedMediaDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::resolve_viewer_image(&viewer, &input)).await
+}
+
+/// 按需懒解码语音 `SILK v3` 为 `24kHz WAV` 并去重缓存。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn resolve_viewer_voice(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ResolveViewerVoiceInput,
+) -> Result<ResolvedMediaDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::resolve_viewer_voice(&viewer, &input)).await
+}
+
+/// 经严格白名单校验从当前激活账号 `media-cache/` 读取已解码媒体原始字节流。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn read_cached_media(
+    viewer_state: tauri::State<'_, ViewerState>,
+    cache_key: String,
+) -> Result<tauri::ipc::Response, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let bytes =
+        run_blocking_setup(move || viewer::read_cached_media_bytes(&viewer, &cache_key)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[cfg(test)]

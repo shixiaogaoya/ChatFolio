@@ -31,7 +31,8 @@ pub use scanner::{
 };
 pub use vault::{
     AccountSourceKind, LoadedVault, VaultMetadata, list_vault_accounts, load_and_verify_vault,
-    remove_vault, save_verified_vault, validate_account_id, vault_file_path,
+    read_vault_metadata_and_v2_key, remove_vault, save_verified_vault, validate_account_id,
+    vault_file_path,
 };
 pub use verify::{
     VerifiedKeySetReport, discover_db_files, find_anchor_db, verify_keyset_against_db_storage,

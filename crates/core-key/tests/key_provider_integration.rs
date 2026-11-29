@@ -14,7 +14,8 @@ use memotrace_core_key::{
     MIN_PROCESS_READ_ACCESS, ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey,
     PeFeatureRule, ProviderSource, ScanControl, ScanPhase, ScanProgress, ScanRuleSet,
     VaultMetadata, discover_providers, inspect_pe_bytes, list_vault_accounts,
-    load_and_verify_vault, remove_vault, save_verified_vault, scan_with_source,
+    load_and_verify_vault, read_vault_metadata_and_v2_key, remove_vault, save_verified_vault,
+    scan_with_source,
     scan_with_source_controlled, vault_file_path,
 };
 use tempfile::tempdir;
@@ -386,6 +387,51 @@ fn dpapi_vault_preserved_when_db_unavailable_or_target_missing() {
         loaded.key_set.resolve_for_db("message/message_0.db"),
         Some(&key_b)
     );
+}
+
+#[test]
+fn dpapi_read_vault_metadata_and_v2_key_works_without_db_storage() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    let scratch = dir.path().join("scratch");
+    let offline_root = dir.path().join("offline_backup").join("xwechat_files");
+    let db_offline = offline_root.join("wxid_synthetic_offline").join("db_storage");
+
+    let key_b = parse_key(PER_DB_HEX_B);
+    create_synthetic_db(
+        &scratch,
+        &db_offline.join("message").join("message_0.db"),
+        &key_b,
+        0x36,
+    );
+
+    let meta = VaultMetadata::new(
+        "offline_ro_01",
+        "wxid_synthetic_offline",
+        AccountSourceKind::OfflineDirectory,
+        db_offline.to_string_lossy().as_ref(),
+    )
+    .with_xwechat_files_dir(offline_root.to_string_lossy().as_ref());
+    let mut key_set = KeySet::new();
+    key_set.insert_db_key("message/message_0.db", key_b);
+    let expected_v2 = parse_v2();
+    key_set.v2_media_key = Some(expected_v2.clone());
+
+    let vault_path = save_verified_vault(&workspace, &meta, &key_set, &[])
+        .unwrap_or_else(|e| panic!("save offline vault must succeed: {e}"));
+
+    // 移除原始 db_storage 模拟纯离线浏览场景，read_vault_metadata_and_v2_key 仍可只读解封且不删除保险库。
+    fs::remove_dir_all(&db_offline).unwrap_or_else(|e| panic!("remove db_storage failed: {e}"));
+    let (loaded_meta, loaded_v2) = read_vault_metadata_and_v2_key(&workspace, "offline_ro_01")
+        .unwrap_or_else(|e| panic!("read_vault_metadata_and_v2_key must succeed offline: {e}"));
+    assert_eq!(loaded_meta.account_id, "offline_ro_01");
+    assert_eq!(loaded_meta.wxid, "wxid_synthetic_offline");
+    assert_eq!(
+        loaded_meta.xwechat_files_dir.as_deref(),
+        Some(offline_root.to_string_lossy().as_ref())
+    );
+    assert_eq!(loaded_v2.as_ref(), Some(&expected_v2));
+    assert!(vault_path.is_file());
 }
 
 #[test]

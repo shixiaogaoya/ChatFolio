@@ -293,10 +293,14 @@ fn parse_image_xml(
         md5 = img.attr("md5").map(str::to_owned);
         aes_key = img.attr("aeskey").map(str::to_owned);
         length = img.attr("length").and_then(|v| v.parse::<u64>().ok());
-        thumb_length = img.attr("hdlength").or_else(|| img.attr("thumblength")).and_then(|v| v.parse::<u64>().ok());
+        thumb_length = img
+            .attr("hdlength")
+            .or_else(|| img.attr("thumblength"))
+            .and_then(|v| v.parse::<u64>().ok());
     }
+    let local_file_stem = packed_hints.and_then(|h| h.md5.clone());
     if md5.is_none() {
-        md5 = packed_hints.and_then(|h| h.md5.clone());
+        md5.clone_from(&local_file_stem);
     }
 
     let text = match md5.as_deref() {
@@ -311,6 +315,7 @@ fn parse_image_xml(
             aes_key,
             length,
             thumb_length,
+            local_file_stem,
         },
         raw_type,
         sub_type,
@@ -599,6 +604,26 @@ fn parse_appmsg_xml(
     was_zstd_compressed: bool,
     group_sender_prefix: Option<String>,
 ) -> DecodedMessagePayload {
+    parse_appmsg_xml_inner(
+        raw_type,
+        packed_sub_type,
+        xml,
+        packed_hints,
+        was_zstd_compressed,
+        group_sender_prefix,
+        true,
+    )
+}
+
+fn parse_appmsg_xml_inner(
+    raw_type: i32,
+    packed_sub_type: i32,
+    xml: &str,
+    packed_hints: Option<&PackedInfoHints>,
+    was_zstd_compressed: bool,
+    group_sender_prefix: Option<String>,
+    allow_quote_recurse: bool,
+) -> DecodedMessagePayload {
     let Ok(doc) = parse_xml_tree(xml) else {
         return build_unknown_payload(
             raw_type,
@@ -638,7 +663,29 @@ fn parse_appmsg_xml(
         6 => parse_appmsg_file(raw_type, app_type, title, appmsg, packed_hints, was_zstd_compressed, group_sender_prefix),
         19 => parse_merged_forward_appmsg(raw_type, app_type, &title, appmsg, was_zstd_compressed, group_sender_prefix),
         33 | 36 => parse_appmsg_miniprogram(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
-        57 => parse_appmsg_quote(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
+        57 if allow_quote_recurse => parse_appmsg_quote(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
+        57 => {
+            let summary = if title.is_empty() || contains_xml_or_sensitive_markers(&title) {
+                "[引用消息]".to_owned()
+            } else {
+                format!("[引用消息] {title}")
+            };
+            DecodedMessagePayload {
+                kind: MessageKind::Quote,
+                text: summary.clone(),
+                content: ParsedContent::Quote {
+                    text: summary,
+                    quoted_sender: None,
+                    quoted_content: String::new(),
+                    quoted_server_id: None,
+                    quoted_type: None,
+                },
+                raw_type,
+                sub_type: app_type,
+                was_zstd_compressed,
+                group_sender_prefix,
+            }
+        }
         2000 => parse_appmsg_transfer(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
         2001 => parse_appmsg_red_packet(raw_type, app_type, title, appmsg, was_zstd_compressed, group_sender_prefix),
         other_sub => {
@@ -827,7 +874,7 @@ fn parse_appmsg_quote(
     let quoted_sender = refer
         .and_then(|r| r.child_text("displayname"))
         .filter(|s| !s.is_empty());
-    let quoted_content = refer
+    let raw_quoted_content = refer
         .and_then(|r| r.child_text("content"))
         .unwrap_or_default();
     let quoted_server_id = refer
@@ -836,7 +883,8 @@ fn parse_appmsg_quote(
     let quoted_type = refer
         .and_then(|r| r.child_text("type"))
         .and_then(|v| v.parse::<i32>().ok());
-    let clean_text = if title.is_empty() {
+    let quoted_content = summarize_quoted_content(quoted_type, &raw_quoted_content);
+    let clean_text = if title.is_empty() || contains_xml_or_sensitive_markers(&title) {
         "[引用消息]".to_owned()
     } else {
         title
@@ -860,6 +908,96 @@ fn parse_appmsg_quote(
         was_zstd_compressed,
         group_sender_prefix,
     }
+}
+
+fn summarize_quoted_content(quoted_type: Option<i32>, raw_content: &str) -> String {
+    let trimmed = raw_content.trim();
+    let xml_candidate = split_group_sender_prefix(trimmed).1.trim();
+
+    match quoted_type {
+        Some(3) => "[图片]".to_owned(),
+        Some(34) => {
+            if let Ok(doc) = parse_xml_tree(xml_candidate)
+                && let Some(voice) = doc.find_first("voicemsg")
+                && let Some(ms) = voice
+                    .attr("voicelength")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&ms| ms > 0)
+            {
+                let secs = ms.div_ceil(1000);
+                return format!("[语音 {secs}s]");
+            }
+            "[语音]".to_owned()
+        }
+        Some(43) => "[视频]".to_owned(),
+        Some(47) => "[表情]".to_owned(),
+        Some(48) => {
+            if let Ok(doc) = parse_xml_tree(xml_candidate)
+                && let Some(loc) = doc.find_first("location")
+            {
+                let place = loc
+                    .attr("poiname")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| loc.attr("label").map(str::trim).filter(|s| !s.is_empty()));
+                if let Some(name) = place
+                    && !contains_xml_or_sensitive_markers(name)
+                {
+                    return format!("[位置] {name}");
+                }
+            }
+            "[位置]".to_owned()
+        }
+        Some(49) => {
+            if xml_candidate.to_ascii_lowercase().contains("<appmsg") {
+                let decoded = parse_appmsg_xml_inner(49, 0, xml_candidate, None, false, None, false);
+                if !matches!(decoded.kind, MessageKind::Unknown(_))
+                    && !decoded.text.trim().is_empty()
+                    && !contains_xml_or_sensitive_markers(&decoded.text)
+                {
+                    return decoded.text;
+                }
+            }
+            sanitize_quoted_fallback(trimmed, xml_candidate)
+        }
+        _ => {
+            if contains_xml_or_sensitive_markers(trimmed) {
+                sanitize_quoted_fallback(trimmed, xml_candidate)
+            } else {
+                raw_content.to_owned()
+            }
+        }
+    }
+}
+
+fn contains_xml_or_sensitive_markers(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<?xml")
+        || lower.contains("<msg")
+        || lower.contains("</msg>")
+        || lower.contains("<appmsg")
+        || lower.contains("aeskey")
+        || lower.contains("<img")
+        || lower.contains("<videomsg")
+        || lower.contains("<voicemsg")
+        || lower.contains("<emoji")
+        || lower.contains("<location")
+        || (text.trim_start().starts_with('<') && text.contains('>'))
+}
+
+fn sanitize_quoted_fallback(trimmed: &str, xml_candidate: &str) -> String {
+    if xml_candidate.contains('<')
+        && let Some(plain) = extract_xml_plain_text(xml_candidate)
+    {
+        let clean = plain.trim();
+        if !clean.is_empty() && !contains_xml_or_sensitive_markers(clean) {
+            return truncate_preview(clean, 200);
+        }
+    }
+    if !trimmed.is_empty() && !contains_xml_or_sensitive_markers(trimmed) {
+        return trimmed.to_owned();
+    }
+    "[引用消息]".to_owned()
 }
 
 fn parse_appmsg_transfer(
@@ -1161,8 +1299,10 @@ pub fn extract_packed_info_hints(bytes: &[u8]) -> PackedInfoHints {
     hints
 }
 
+const MAX_PROTOBUF_DEPTH: usize = 6;
+
 fn collect_protobuf_utf8_strings(bytes: &[u8], depth: usize) -> Vec<String> {
-    if depth >= 4 || bytes.is_empty() {
+    if depth >= MAX_PROTOBUF_DEPTH || bytes.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -1209,16 +1349,7 @@ fn collect_protobuf_utf8_strings(bytes: &[u8], depth: usize) -> Vec<String> {
                     return Vec::new();
                 }
                 let slice = &bytes[np..end];
-                if let Ok(text) = std::str::from_utf8(slice) {
-                    let clean = text.trim();
-                    if !clean.is_empty() && clean.chars().all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t') {
-                        out.push(clean.to_owned());
-                    } else {
-                        out.extend(collect_protobuf_utf8_strings(slice, depth + 1));
-                    }
-                } else {
-                    out.extend(collect_protobuf_utf8_strings(slice, depth + 1));
-                }
+                extract_protobuf_len_delimited_strings(slice, depth, &mut out);
                 pos = end;
                 valid_fields += 1;
             }
@@ -1234,6 +1365,103 @@ fn collect_protobuf_utf8_strings(bytes: &[u8], depth: usize) -> Vec<String> {
     }
 
     out
+}
+
+fn extract_protobuf_len_delimited_strings(slice: &[u8], depth: usize, out: &mut Vec<String>) {
+    if slice.is_empty() {
+        return;
+    }
+    let looks_like_xml = slice.trim_ascii_start().starts_with(b"<");
+    let has_ctrl_byte = slice.iter().any(|&b| b < 0x20);
+    let utf8_text = std::str::from_utf8(slice).ok();
+
+    if !looks_like_xml
+        && let Some(nested) = parse_strict_protobuf_utf8_strings(slice, depth + 1)
+        && !nested.is_empty()
+        && (utf8_text.is_none()
+            || has_ctrl_byte
+            || nested.len() >= 2
+            || nested
+                .iter()
+                .any(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        out.extend(nested);
+        return;
+    }
+
+    if let Some(text) = utf8_text {
+        let clean = text.trim();
+        if !clean.is_empty()
+            && clean
+                .chars()
+                .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
+        {
+            out.push(clean.to_owned());
+        } else {
+            out.extend(collect_protobuf_utf8_strings(slice, depth + 1));
+        }
+    } else {
+        out.extend(collect_protobuf_utf8_strings(slice, depth + 1));
+    }
+}
+
+/// 严格校验整个字节切片是否完全符合合法嵌套 Protobuf 线格式，并在完整消费时返回提取出的 UTF-8 字符串列表。
+fn parse_strict_protobuf_utf8_strings(bytes: &[u8], depth: usize) -> Option<Vec<String>> {
+    if depth >= MAX_PROTOBUF_DEPTH || bytes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut valid_fields = 0usize;
+
+    while pos < bytes.len() {
+        let (tag, next_pos) = read_varint(bytes, pos)?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_num == 0 || field_num > 536_870_911 {
+            return None;
+        }
+        pos = next_pos;
+
+        match wire_type {
+            0 => {
+                let (_, np) = read_varint(bytes, pos)?;
+                pos = np;
+                valid_fields += 1;
+            }
+            1 => {
+                let end = pos.checked_add(8)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                pos = end;
+                valid_fields += 1;
+            }
+            2 => {
+                let (len_u64, np) = read_varint(bytes, pos)?;
+                let len = usize::try_from(len_u64).ok()?;
+                let end = np.checked_add(len)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                let slice = &bytes[np..end];
+                extract_protobuf_len_delimited_strings(slice, depth, &mut out);
+                pos = end;
+                valid_fields += 1;
+            }
+            5 => {
+                let end = pos.checked_add(4)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                pos = end;
+                valid_fields += 1;
+            }
+            _ => return None,
+        }
+    }
+
+    (valid_fields > 0).then_some(out)
 }
 
 fn read_varint(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
@@ -1447,4 +1675,169 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_wechat4_packed_info_with_stem(stem: &str) -> Vec<u8> {
+        let stem_bytes = stem.as_bytes();
+        let mut inner = Vec::with_capacity(2 + stem_bytes.len());
+        inner.push(0x0a); // field 1, wire_type 2
+        inner.push(u8::try_from(stem_bytes.len()).unwrap_or(0));
+        inner.extend_from_slice(stem_bytes);
+
+        let mut outer = Vec::with_capacity(2 + inner.len());
+        outer.push(0x1a); // field 3, wire_type 2
+        outer.push(u8::try_from(inner.len()).unwrap_or(0));
+        outer.extend_from_slice(&inner);
+        outer
+    }
+
+    #[test]
+    fn extract_packed_info_nested_field3_stem_and_preserves_image_xml_md5()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let xml_md5 = "11112222333344445555666677778888";
+        let packed_stem = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let packed = build_wechat4_packed_info_with_stem(packed_stem);
+
+        let hints = extract_packed_info_hints(&packed);
+        assert_eq!(hints.md5.as_deref(), Some(packed_stem));
+        assert_eq!(hints.strings, vec![packed_stem.to_owned()]);
+
+        // 全 0 的 32 位十六进制字符串不应被嵌套 varint 误吞为空
+        let zero_stem = "00000000000000000000000000000000";
+        let zero_packed = build_wechat4_packed_info_with_stem(zero_stem);
+        let zero_hints = extract_packed_info_hints(&zero_packed);
+        assert_eq!(zero_hints.md5.as_deref(), Some(zero_stem));
+
+        // 含非空白长度字节（如 0x24 = '$'）的嵌套 protobuf 亦能准确递归拆包
+        let mut inner_36 = vec![0x0a, 0x24];
+        inner_36.extend_from_slice(b"report_2026_11_synthetic_archive.pdf");
+        let mut outer_36 = vec![0x1a, u8::try_from(inner_36.len()).unwrap_or(0)];
+        outer_36.extend_from_slice(&inner_36);
+        let hints_36 = extract_packed_info_hints(&outer_36);
+        assert_eq!(
+            hints_36.file_name.as_deref(),
+            Some("report_2026_11_synthetic_archive.pdf")
+        );
+
+        // parse_image_xml 保留 XML md5 且同时填充 local_file_stem
+        let img_xml = format!(
+            r#"<msg><img md5="{xml_md5}" aeskey="synthetic_aes" length="8192" hdlength="1024" /></msg>"#
+        );
+        let decoded = parse_message_payload(3, img_xml.as_bytes(), 0, Some(&packed), false);
+        assert_eq!(decoded.kind, MessageKind::Image);
+        assert_eq!(
+            decoded.content,
+            ParsedContent::Image {
+                md5: Some(xml_md5.to_owned()),
+                aes_key: Some("synthetic_aes".to_owned()),
+                length: Some(8192),
+                thumb_length: Some(1024),
+                local_file_stem: Some(packed_stem.to_owned()),
+            }
+        );
+
+        // 旧版 JSON 反序列化向后兼容（缺失 local_file_stem 时默认为 None）
+        let legacy_json =
+            r#"{"Image":{"md5":"11112222333344445555666677778888","aes_key":null,"length":100,"thumb_length":50}}"#;
+        let parsed_legacy: ParsedContent = serde_json::from_str(legacy_json)?;
+        assert!(matches!(
+            parsed_legacy,
+            ParsedContent::Image {
+                local_file_stem: None,
+                ..
+            }
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn quote_summarizes_media_appmsg_and_strips_raw_xml_and_aeskey() {
+        let assert_clean_quote = |decoded: &DecodedMessagePayload, expected_quoted: &str| {
+            assert_eq!(decoded.kind, MessageKind::Quote);
+            let lower_text = decoded.text.to_ascii_lowercase();
+            assert!(!lower_text.contains("aeskey"), "text 泄漏 aeskey: {}", decoded.text);
+            assert!(!lower_text.contains("<?xml"), "text 泄漏 <?xml: {}", decoded.text);
+            assert!(!lower_text.contains("<msg"), "text 泄漏 <msg: {}", decoded.text);
+            if let ParsedContent::Quote { quoted_content, .. } = &decoded.content {
+                assert_eq!(quoted_content, expected_quoted);
+                let lower_q = quoted_content.to_ascii_lowercase();
+                assert!(!lower_q.contains("aeskey"));
+                assert!(!lower_q.contains("<?xml"));
+                assert!(!lower_q.contains("<msg"));
+            } else {
+                panic!("expected ParsedContent::Quote");
+            }
+        };
+
+        // 1. 引用图片（含 <?xml、aeskey、cdnthumbaeskey 与群聊前缀）
+        let quote_img = r"<msg><appmsg><type>57</type><title>这张很清晰</title><refermsg><type>3</type><svrid>101</svrid><displayname>Alice</displayname><content>wxid_synthetic_alice:
+&lt;?xml version=&quot;1.0&quot;?&gt;&lt;msg&gt;&lt;img aeskey=&quot;SECRET_IMG_KEY&quot; cdnthumbaeskey=&quot;SECRET_THUMB_KEY&quot; md5=&quot;1111&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_img.as_bytes(), 0, None, false),
+            "[图片]",
+        );
+
+        // 2. 引用语音（含 voicelength -> 秒数 & 缺失 -> [语音]）
+        let quote_voice = r"<msg><appmsg><type>57</type><title>听完了</title><refermsg><type>34</type><displayname>Bob</displayname><content>&lt;msg&gt;&lt;voicemsg voicelength=&quot;3000&quot; voiceformat=&quot;4&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_voice.as_bytes(), 0, None, false),
+            "[语音 3s]",
+        );
+        let quote_voice_no_len = r"<msg><appmsg><type>57</type><title>听完了</title><refermsg><type>34</type><displayname>Bob</displayname><content>&lt;msg&gt;&lt;voicemsg voiceformat=&quot;4&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_voice_no_len.as_bytes(), 0, None, false),
+            "[语音]",
+        );
+
+        // 3. 引用视频、表情、位置
+        let quote_video = r"<msg><appmsg><type>57</type><title>好看</title><refermsg><type>43</type><displayname>Alice</displayname><content>&lt;msg&gt;&lt;videomsg aeskey=&quot;SECRET_VID&quot; playlength=&quot;9&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_video.as_bytes(), 0, None, false),
+            "[视频]",
+        );
+        let quote_emoji = r"<msg><appmsg><type>57</type><title>哈哈</title><refermsg><type>47</type><displayname>Alice</displayname><content>&lt;msg&gt;&lt;emoji aeskey=&quot;SECRET_EMOJI&quot; md5=&quot;eeee&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_emoji.as_bytes(), 0, None, false),
+            "[表情]",
+        );
+        let quote_loc = r"<msg><appmsg><type>57</type><title>在这汇合</title><refermsg><type>48</type><displayname>Alice</displayname><content>&lt;msg&gt;&lt;location poiname=&quot;人民广场&quot; label=&quot;上海市黄浦区&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_loc.as_bytes(), 0, None, false),
+            "[位置] 人民广场",
+        );
+
+        // 4. 引用 appmsg（文件/链接/嵌套引用，单层禁止无限递归）
+        let quote_file = r"<msg><appmsg><type>57</type><title>已下载</title><refermsg><type>49</type><displayname>Alice</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;6&lt;/type&gt;&lt;title&gt;方案.pdf&lt;/title&gt;&lt;appattach&gt;&lt;aeskey&gt;SECRET_FILE_KEY&lt;/aeskey&gt;&lt;/appattach&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_file.as_bytes(), 0, None, false),
+            "[文件] 方案.pdf",
+        );
+        let quote_link = r"<msg><appmsg><type>57</type><title>好文章</title><refermsg><type>49</type><displayname>Alice</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;5&lt;/type&gt;&lt;title&gt;离线归档设计&lt;/title&gt;&lt;url&gt;https://example.invalid/a&lt;/url&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_link.as_bytes(), 0, None, false),
+            "[链接] 离线归档设计",
+        );
+        let quote_nested = r"<msg><appmsg><type>57</type><title>再回复一层</title><refermsg><type>49</type><displayname>Bob</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;57&lt;/type&gt;&lt;title&gt;第一层回复&lt;/title&gt;&lt;refermsg&gt;&lt;type&gt;3&lt;/type&gt;&lt;content&gt;&amp;lt;msg&amp;gt;&amp;lt;img aeskey=&amp;quot;DEEP_SECRET&amp;quot;/&amp;gt;&amp;lt;/msg&amp;gt;&lt;/content&gt;&lt;/refermsg&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_nested.as_bytes(), 0, None, false),
+            "[引用消息] 第一层回复",
+        );
+
+        // 5. 未知类型含 XML + aeskey 降级，与纯文本引用保持原样
+        let quote_unknown_xml = r"<msg><appmsg><type>57</type><title>看这个</title><refermsg><type>999</type><displayname>Alice</displayname><content>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;msg&gt;&lt;item aeskey=&quot;SECRET_UNK&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_unknown_xml.as_bytes(), 0, None, false),
+            "[引用消息]",
+        );
+        let quote_plain = r"<msg><appmsg><type>57</type><title>收到</title><refermsg><type>1</type><displayname>Alice</displayname><content>明早十点开会</content></refermsg></appmsg></msg>";
+        assert_clean_quote(
+            &parse_message_payload(49, quote_plain.as_bytes(), 0, None, false),
+            "明早十点开会",
+        );
+    }
 }

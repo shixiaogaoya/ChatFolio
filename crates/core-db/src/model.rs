@@ -21,6 +21,8 @@ pub struct ChatSession {
     pub title: String,
     pub is_group: bool,
     pub last_timestamp: i64,
+    #[serde(default)]
+    pub last_message_preview: Option<String>,
 }
 
 /// 支持渲染与导出的消息类型枚举。
@@ -103,6 +105,8 @@ pub enum ParsedContent {
         aes_key: Option<String>,
         length: Option<u64>,
         thumb_length: Option<u64>,
+        #[serde(default)]
+        local_file_stem: Option<String>,
     },
     Voice {
         length_ms: Option<u64>,

@@ -2,12 +2,15 @@
 
 pub mod commands;
 pub mod config;
+pub mod error;
 pub mod setup;
+pub mod viewer;
 
 /// 启动 `MemoTrace` Tauri 桌面应用并注册 IPC 命令。
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(commands::ActiveScanState::default())
+        .manage(viewer::ViewerState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_shell_status,
             commands::get_default_workspace_dir,
@@ -23,6 +26,15 @@ pub fn run() {
             commands::inspect_account_vault,
             commands::run_initial_decrypt,
             commands::switch_active_account,
+            commands::get_viewer_account_context,
+            commands::list_viewer_sessions,
+            commands::get_session_messages,
+            commands::get_viewer_contact,
+            commands::get_attachment_metadata,
+            commands::get_contact_avatar,
+            commands::resolve_viewer_image,
+            commands::resolve_viewer_voice,
+            commands::read_cached_media,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

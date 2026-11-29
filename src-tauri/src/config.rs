@@ -39,6 +39,8 @@ pub struct GlobalConfig {
     pub update_check_enabled: bool,
     pub proxy_url: Option<String>,
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
 }
 
 impl Default for GlobalConfig {
@@ -53,6 +55,7 @@ impl Default for GlobalConfig {
             update_check_enabled: false,
             proxy_url: None,
             theme: ThemePreference::System,
+            ffmpeg_path: None,
         }
     }
 }
@@ -161,6 +164,7 @@ pub fn load_global_config_with_paths(paths: &ConfigPaths) -> Result<GlobalConfig
         }
         config.active_account_id = normalize_optional_text(config.active_account_id);
         config.proxy_url = normalize_optional_text(config.proxy_url);
+        config.ffmpeg_path = validate_and_normalize_optional_ffmpeg_path(config.ffmpeg_path)?;
         return Ok(config);
     }
 
@@ -171,6 +175,7 @@ pub fn load_global_config_with_paths(paths: &ConfigPaths) -> Result<GlobalConfig
         update_check_enabled: false,
         proxy_url: None,
         theme: ThemePreference::System,
+        ffmpeg_path: None,
     };
     save_global_config_with_paths(paths, initial)
 }
@@ -206,6 +211,7 @@ pub fn save_global_config_with_paths(
     config.workspace_dir = normalized_workspace.to_string_lossy().into_owned();
     config.active_account_id = normalize_optional_text(config.active_account_id);
     config.proxy_url = normalize_optional_text(config.proxy_url);
+    config.ffmpeg_path = validate_and_normalize_optional_ffmpeg_path(config.ffmpeg_path)?;
 
     let config_path = normalized_workspace.join(CONFIG_FILE_NAME);
     atomic_write_json(&config_path, &config)?;
@@ -254,6 +260,56 @@ fn normalize_optional_text(value: Option<String>) -> Option<String> {
     })
 }
 
+/// 校验并规范化可选本机 `ffmpeg_path`：
+/// - `None` 或空白字符串归一化为 `Ok(None)`；
+/// - 非空值必须为绝对路径、不含 NUL 字节，且不得指向或落入 `xwechat_files` / `db_storage` 路径段（含规范化祖先）；
+/// - 若目标路径已存在且为目录则拒绝（目标文件不存在时仍允许保存，运行期自动降级为 `FallbackThumbnail`）。
+pub fn validate_and_normalize_ffmpeg_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("本机 ffmpeg_path 不能为空".to_owned());
+    }
+    if trimmed.contains('\0') {
+        return Err("本机 ffmpeg_path 包含非法空字符".to_owned());
+    }
+
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err(format!("本机 ffmpeg_path 必须为绝对路径，拒绝相对路径: {trimmed}"));
+    }
+
+    ensure_not_wechat_source_path_labeled(candidate, "本机 ffmpeg_path")?;
+    let normalized = normalize_lexical_path(candidate)?;
+    ensure_not_wechat_source_path_labeled(&normalized, "本机 ffmpeg_path")?;
+    ensure_canonical_ancestor_not_wechat_source_labeled(&normalized, "本机 ffmpeg_path")?;
+
+    if normalized.is_dir() {
+        return Err(format!(
+            "本机 ffmpeg_path 必须指向可执行文件而非目录: {}",
+            normalized.display()
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn validate_and_normalize_optional_ffmpeg_path(
+    value: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.contains('\0') {
+        return Err("本机 ffmpeg_path 包含非法空字符".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = validate_and_normalize_ffmpeg_path(trimmed)?;
+    Ok(Some(normalized.to_string_lossy().into_owned()))
+}
+
 /// 校验并规范化工作目录路径：
 /// - 拒绝空路径、含 NUL 字节路径、相对路径（含盘符相对路径）；
 /// - 拒绝任何指向或落入 `xwechat_files` / `db_storage` 路径段内的目录（含符号链接/目录联接目标）。
@@ -272,8 +328,8 @@ pub fn validate_and_normalize_workspace_dir(raw: &str) -> Result<PathBuf, String
     }
 
     let normalized = normalize_lexical_path(candidate)?;
-    ensure_not_wechat_source_path(&normalized)?;
-    ensure_canonical_ancestor_not_wechat_source(&normalized)?;
+    ensure_not_wechat_source_path_labeled(&normalized, "工作目录")?;
+    ensure_canonical_ancestor_not_wechat_source_labeled(&normalized, "工作目录")?;
 
     Ok(normalized)
 }
@@ -311,13 +367,13 @@ fn is_forbidden_wechat_segment(segment: &str) -> bool {
     segment.eq_ignore_ascii_case("xwechat_files") || segment.eq_ignore_ascii_case("db_storage")
 }
 
-fn ensure_not_wechat_source_path(path: &Path) -> Result<(), String> {
+fn ensure_not_wechat_source_path_labeled(path: &Path, field_label: &str) -> Result<(), String> {
     for component in path.components() {
         if let Component::Normal(seg) = component {
             let seg_str = seg.to_string_lossy();
             if is_forbidden_wechat_segment(&seg_str) {
                 return Err(format!(
-                    "红线拦截：工作目录禁止指向或落入微信源数据目录 `{seg_str}` ({})",
+                    "红线拦截：{field_label}禁止指向或落入微信源数据目录 `{seg_str}` ({})",
                     path.display()
                 ));
             }
@@ -326,12 +382,15 @@ fn ensure_not_wechat_source_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_canonical_ancestor_not_wechat_source(path: &Path) -> Result<(), String> {
+fn ensure_canonical_ancestor_not_wechat_source_labeled(
+    path: &Path,
+    field_label: &str,
+) -> Result<(), String> {
     let mut probe = Some(path);
     while let Some(current) = probe {
         if current.exists() {
             if let Ok(canonical) = fs::canonicalize(current) {
-                ensure_not_wechat_source_path(&canonical)?;
+                ensure_not_wechat_source_path_labeled(&canonical, field_label)?;
             }
             break;
         }
@@ -449,6 +508,7 @@ mod tests {
         assert!(!loaded.update_check_enabled);
         assert_eq!(loaded.proxy_url, None);
         assert_eq!(loaded.theme, ThemePreference::System);
+        assert_eq!(loaded.ffmpeg_path, None);
 
         assert!(paths.default_workspace_dir.join("config.json").is_file());
         assert!(paths.bootstrap_file().is_file());
@@ -459,6 +519,7 @@ mod tests {
         let temp = must_ok(TempDir::new(), "create temp dir");
         let paths = test_paths(&temp);
         let initial = must_ok(load_global_config_with_paths(&paths), "load initial");
+        let ffmpeg_bin = temp.path().join("tools").join("ffmpeg.exe");
 
         let updated = GlobalConfig {
             schema_version: 1,
@@ -467,6 +528,7 @@ mod tests {
             update_check_enabled: true,
             proxy_url: Some(" http://127.0.0.1:7897 ".to_owned()),
             theme: ThemePreference::Dark,
+            ffmpeg_path: Some(format!(" {} ", ffmpeg_bin.display())),
         };
 
         let saved = must_ok(save_global_config_with_paths(&paths, updated), "save config");
@@ -474,6 +536,10 @@ mod tests {
         assert!(saved.update_check_enabled);
         assert_eq!(saved.proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
         assert_eq!(saved.theme, ThemePreference::Dark);
+        assert_eq!(
+            saved.ffmpeg_path.as_deref(),
+            Some(ffmpeg_bin.to_string_lossy().as_ref())
+        );
 
         let reloaded = must_ok(load_global_config_with_paths(&paths), "reload config");
         assert_eq!(reloaded, saved);
@@ -493,6 +559,7 @@ mod tests {
             update_check_enabled: false,
             proxy_url: Some("   ".to_owned()),
             theme: ThemePreference::Light,
+            ffmpeg_path: Some("   ".to_owned()),
         };
 
         let saved = must_ok(
@@ -500,6 +567,7 @@ mod tests {
             "switch workspace",
         );
         assert_eq!(saved.proxy_url, None);
+        assert_eq!(saved.ffmpeg_path, None);
         assert!(new_workspace.join("config.json").is_file());
 
         let active_cfg_path = must_ok(
@@ -643,5 +711,74 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "temp file should be cleaned up");
+    }
+
+    #[test]
+    fn legacy_config_without_ffmpeg_path_loads_cleanly_and_validates_ffmpeg_paths() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+        must_ok(
+            fs::create_dir_all(&paths.default_workspace_dir),
+            "mkdir workspace",
+        );
+
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "workspace_dir": paths.default_workspace_dir.to_string_lossy(),
+            "active_account_id": "wxid_synthetic_legacy",
+            "update_check_enabled": false,
+            "proxy_url": null,
+            "theme": "light"
+        });
+        must_ok(
+            fs::write(
+                paths.default_workspace_dir.join("config.json"),
+                legacy_json.to_string(),
+            ),
+            "write legacy config.json",
+        );
+
+        let loaded = must_ok(load_global_config_with_paths(&paths), "load legacy config");
+        assert_eq!(loaded.active_account_id.as_deref(), Some("wxid_synthetic_legacy"));
+        assert_eq!(loaded.theme, ThemePreference::Light);
+        assert_eq!(loaded.ffmpeg_path, None);
+
+        // 非法 ffmpeg_path：相对路径、含 NUL、指向微信源目录段、指向既有目录
+        let existing_dir = temp.path().join("existing_dir");
+        must_ok(fs::create_dir_all(&existing_dir), "mkdir existing dir");
+        let invalid_ffmpeg = [
+            "ffmpeg.exe".to_owned(),
+            "./tools/ffmpeg.exe".to_owned(),
+            r"C:tools\ffmpeg.exe".to_owned(),
+            "C:\\tools\\ff\0mpeg.exe".to_owned(),
+            r"C:\Users\demo\Documents\xwechat_files\ffmpeg.exe".to_owned(),
+            r"D:\WeChat\acct\db_storage\ffmpeg.exe".to_owned(),
+            r"D:\safe\..\xwechat_files\ffmpeg.exe".to_owned(),
+            r"D:\xwechat_files\..\tools\ffmpeg.exe".to_owned(),
+            existing_dir.to_string_lossy().into_owned(),
+        ];
+
+        for bad in invalid_ffmpeg {
+            let mut candidate = loaded.clone();
+            candidate.ffmpeg_path = Some(bad.clone());
+            let err = must_err(
+                save_global_config_with_paths(&paths, candidate),
+                &format!("invalid ffmpeg_path `{bad}` must be rejected"),
+            );
+            assert_ne!(err, "");
+        }
+
+        // 合法绝对路径（即使磁盘上暂不存在也允许保存，由运行期降级为 FallbackThumbnail）
+        let valid_bin = temp.path().join("bin").join("ffmpeg.exe");
+        let mut ok_cfg = loaded;
+        ok_cfg.ffmpeg_path = Some(valid_bin.to_string_lossy().into_owned());
+        let saved = must_ok(
+            save_global_config_with_paths(&paths, ok_cfg),
+            "save valid ffmpeg_path",
+        );
+        assert_eq!(
+            saved.ffmpeg_path.as_deref(),
+            Some(valid_bin.to_string_lossy().as_ref())
+        );
     }
 }

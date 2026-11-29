@@ -212,6 +212,54 @@ impl AccountMediaCache {
             output_path: target.to_string_lossy().into_owned(),
         })
     }
+
+    /// 严格校验白名单缓存键并从当前账号 `media-cache/` 只读读取字节与对应 MIME 类型。
+    pub fn read_cached_bytes(&self, cache_key: &str) -> Result<(Vec<u8>, &'static str), MediaError> {
+        let mime_type = validate_cache_key_mime(cache_key)?;
+        let target = self.cache_dir.join(cache_key);
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(MediaError::CachedMediaNotFound(cache_key.to_owned()));
+            }
+            Err(err) => {
+                return Err(MediaError::io(
+                    format!("检查缓存媒体文件 {}", target.display()),
+                    &err,
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(MediaError::InvalidCacheKey(cache_key.to_owned()));
+        }
+        let canon_cache_dir = normalize_path_for_compare(&self.cache_dir);
+        let canon_target = normalize_path_for_compare(&target);
+        if !canon_target.starts_with(&canon_cache_dir) {
+            return Err(MediaError::InvalidCacheKey(cache_key.to_owned()));
+        }
+        let bytes = fs::read(&canon_target).map_err(|err| {
+            MediaError::io(format!("读取缓存媒体文件 {}", canon_target.display()), &err)
+        })?;
+        Ok((bytes, mime_type))
+    }
+}
+
+fn validate_cache_key_mime(cache_key: &str) -> Result<&'static str, MediaError> {
+    let Some((hash, ext)) = cache_key.split_once('.') else {
+        return Err(MediaError::InvalidCacheKey(cache_key.to_owned()));
+    };
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(MediaError::InvalidCacheKey(cache_key.to_owned()));
+    }
+    match ext {
+        "jpg" => Ok("image/jpeg"),
+        "png" => Ok("image/png"),
+        "gif" => Ok("image/gif"),
+        "webp" => Ok("image/webp"),
+        "bmp" => Ok("image/bmp"),
+        "wav" => Ok("audio/wav"),
+        _ => Err(MediaError::InvalidCacheKey(cache_key.to_owned())),
+    }
 }
 
 fn validate_account_id(account_id: &str) -> Result<(), MediaError> {
