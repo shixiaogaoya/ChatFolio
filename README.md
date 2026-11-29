@@ -70,7 +70,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    M0["M0 核心底座"]:::done --> M1["M1 桌面壳层"]:::done --> M2["M2 浏览检索"]:::doing --> M3["M3 离线导出"]:::todo --> M4["M4 构建更新"]:::todo
+    M0["M0 核心底座"]:::done --> M1["M1 桌面壳层"]:::done --> M2["M2 浏览检索"]:::done --> M3["M3 离线导出"]:::todo --> M4["M4 构建更新"]:::todo
 
     classDef done fill:#dcfce7,stroke:#16a34a,color:#14532d;
     classDef doing fill:#fef9c3,stroke:#ca8a04,color:#713f12;
@@ -81,7 +81,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **M0 核心底座** | 数据库并行解密、分级密钥获取、分片消息读取、离线媒体解码与 CI 门禁 | 6 个切片已归档（`add-db-decrypt`、`fix-v42-key` 含未实测留痕） |
 | **M1 桌面壳层** | Tauri v2 + React 宿主骨架（[`init-tauri-shell`](./openspec/changes/archive/2026-11-29-init-tauri-shell/proposal.md)）、初始化引导与离线目录导入（[`add-setup-wizard`](./openspec/changes/archive/2026-11-29-add-setup-wizard/proposal.md)） | 2 个切片均已归档（本机窗口实测与 CI 通过） |
-| **M2 浏览检索** | 三栏聊天浏览器（[`add-chat-viewer`](./openspec/changes/archive/2026-11-29-add-chat-viewer/proposal.md)）、独立全文检索与日常一键增量刷新 | 进行中（`add-chat-viewer` 已归档，含 6.2 桌面人工连测留痕；`add-fts-search` 与 `add-sync-manager` 规划中） |
+| **M2 浏览检索** | 三栏聊天浏览器（[`add-chat-viewer`](./openspec/changes/archive/2026-11-29-add-chat-viewer/proposal.md)）、独立全文检索（[`add-fts-search`](./openspec/changes/archive/2026-11-29-add-fts-search/proposal.md)）与日常一键增量刷新（[`add-sync-manager`](./openspec/changes/archive/2026-11-29-add-sync-manager/proposal.md)） | 3 个切片均已归档（均含 6.2 桌面人工实测留痕） |
 | **M3 离线导出** | `file://` 分片 HTML 导出（媒体去重）与 Markdown / 游标 JSON 导出 | 规划中 |
 | **M4 构建更新** | CI 集成裁剪版 LGPL `ffmpeg`、签名自动更新与 Windows 安装包/便携版打包 | 规划中 |
 
