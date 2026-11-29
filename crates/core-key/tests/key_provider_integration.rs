@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use memotrace_core_crypto::test_support::{
@@ -10,9 +12,10 @@ use memotrace_core_key::{
     AccountSourceKind, CandidateKeyEncoding, ConfigCipherRule, ExternalKeyProvider,
     InMemoryScanSource, KeyError, KeyHex, KeyMode, KeyProvider, KeyRequest, KeyResponse, KeySet,
     MIN_PROCESS_READ_ACCESS, ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey,
-    PeFeatureRule, ProviderSource, ScanRuleSet, VaultMetadata, discover_providers,
-    inspect_pe_bytes, list_vault_accounts, load_and_verify_vault, remove_vault,
-    save_verified_vault, scan_with_source, vault_file_path,
+    PeFeatureRule, ProviderSource, ScanControl, ScanPhase, ScanProgress, ScanRuleSet,
+    VaultMetadata, discover_providers, inspect_pe_bytes, list_vault_accounts,
+    load_and_verify_vault, remove_vault, save_verified_vault, scan_with_source,
+    scan_with_source_controlled, vault_file_path,
 };
 use tempfile::tempdir;
 
@@ -1125,4 +1128,123 @@ fn legacy_fallback_keeps_independent_budget_after_noisy_config_cipher() {
 
     assert_eq!(outcome.key_set.master_key, Some(master_key));
     assert!(outcome.candidates_tested >= 3);
+}
+
+#[test]
+fn scan_with_source_controlled_aborts_immediately_when_cancelled() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+
+    let key = parse_key(MASTER_HEX_A);
+    create_synthetic_db(&scratch, &db_storage.join("contact/contact.db"), &key, 0x81);
+
+    let source = InMemoryScanSource::new()
+        .with_region(0x3000_0000, format!("x'{MASTER_HEX_A}'").into_bytes());
+    let rules = ScanRuleSet::default_wechat4();
+    let cancelled = AtomicBool::new(true);
+    let control = ScanControl::with_cancel_and_progress(Some(&cancelled), None);
+
+    let err = scan_with_source_controlled(&source, &rules, &db_storage, None, &[], &control)
+        .err()
+        .unwrap_or_else(|| panic!("pre-cancelled scan must return SCAN_CANCELLED"));
+    assert_eq!(err.code(), "SCAN_CANCELLED");
+    assert_eq!(err, KeyError::ScanCancelled { tested: 0 });
+}
+
+#[test]
+fn scan_with_source_controlled_bounds_pbkdf2_globally_and_reports_mismatch_hint() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+
+    let key = parse_key(MASTER_HEX_A);
+    for (rel, seed) in [
+        ("contact/contact.db", 0x91_u8),
+        ("session/session.db", 0x92_u8),
+        ("message/message_0.db", 0x93_u8),
+    ] {
+        create_synthetic_db(&scratch, &db_storage.join(rel), &key, seed);
+    }
+
+    let anchor = b"com.Tencent.WCDB.Config.Cipher\0";
+    let pe_bytes = build_minimal_pe64_with_rdata(anchor);
+    let mod_base: usize = 0x1_8000_0000;
+    let heap_base: usize = 0x2_0000_0000;
+    let xor_mask = &ConfigCipherRule::default_wechat42().xor_masks[0];
+    let lit_decoy = format!("x'{PSEUDO_HEX_C}{}'", format_salt_hex(&[0x99_u8; 16]));
+    let blob_decoy_xor: Vec<u8> = lit_decoy
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ xor_mask[i % xor_mask.len()])
+        .collect();
+
+    let mut noisy_heap = vec![0_u8; 0x1000];
+    let cfg_va = u64::try_from(heap_base + 0x100).unwrap_or(0);
+    let blob_va = u64::try_from(heap_base + 0x200).unwrap_or(0);
+    let blob_len_u64 = u64::try_from(blob_decoy_xor.len()).unwrap_or(0);
+    let anchor_va_u64 = u64::try_from(mod_base + 0x1000).unwrap_or(0);
+    noisy_heap[0x10..0x18].copy_from_slice(&anchor_va_u64.to_le_bytes());
+    noisy_heap[0x18..0x20].copy_from_slice(&30_u64.to_le_bytes());
+    noisy_heap[0x28..0x30].copy_from_slice(&cfg_va.to_le_bytes());
+    noisy_heap[0x100 + 0x88 + 0x08..0x100 + 0x88 + 0x10].copy_from_slice(&blob_va.to_le_bytes());
+    noisy_heap[0x100 + 0x88 + 0x10..0x100 + 0x88 + 0x18]
+        .copy_from_slice(&blob_len_u64.to_le_bytes());
+    noisy_heap[0x200..0x200 + blob_decoy_xor.len()].copy_from_slice(&blob_decoy_xor);
+
+    let mut noise_ascii = String::new();
+    for idx in 0..16_u8 {
+        use core::fmt::Write as _;
+        let _ = write!(noise_ascii, " {:02x}{} ", idx, "aa".repeat(31));
+    }
+
+    let source = InMemoryScanSource::new()
+        .with_pe_bytes(pe_bytes)
+        .with_module_base_addr(mod_base)
+        .with_region(mod_base + 0x1000, anchor.to_vec())
+        .with_region(heap_base, noisy_heap)
+        .with_region(0x3000_0000, noise_ascii.into_bytes());
+
+    let rules = ScanRuleSet {
+        max_pbkdf2_candidates: 4,
+        ..ScanRuleSet::default_wechat4()
+    };
+
+    let events: Arc<Mutex<Vec<ScanProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let on_progress = move |progress: ScanProgress| {
+        if let Ok(mut guard) = events_sink.lock() {
+            guard.push(progress);
+        }
+    };
+    let control = ScanControl::with_cancel_and_progress(None, Some(&on_progress));
+
+    let err = scan_with_source_controlled(&source, &rules, &db_storage, None, &[], &control)
+        .err()
+        .unwrap_or_else(|| panic!("mismatched process must return SCAN_NOT_FOUND"));
+    assert_eq!(err.code(), "SCAN_NOT_FOUND");
+    let msg = err.to_string();
+    assert!(msg.contains("Config.Cipher"), "unexpected msg: {msg}");
+
+    let recorded = events
+        .lock()
+        .unwrap_or_else(|e| panic!("lock events failed: {e}"));
+    assert!(recorded.iter().any(|p| p.phase == ScanPhase::ConfigCipher));
+    assert!(
+        recorded
+            .iter()
+            .any(|p| p.phase == ScanPhase::LegacyPbkdf2Fallback && p.candidates_budget == Some(4))
+    );
+    // 确认未对 3 个库重复叠加 PBKDF2 预算（仅单次预算上限）。
+    let max_pbkdf2_seen = recorded
+        .iter()
+        .filter(|p| p.phase == ScanPhase::LegacyPbkdf2Fallback)
+        .map(|p| p.candidates_tested)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_pbkdf2_seen <= 60,
+        "unexpectedly high tested count: {max_pbkdf2_seen}"
+    );
 }

@@ -9,6 +9,8 @@ use memotrace_core_crypto::CryptoError;
 pub enum KeyError {
     /// 只读扫描未命中可通过首页 `HMAC-SHA512` 校验的密钥。
     ScanNotFound { detail: String },
+    /// 只读扫描被用户协作式请求中止。
+    ScanCancelled { tested: usize },
     /// 密钥未能通过真实数据库首页 `HMAC-SHA512` 校验（仅记录脱敏指纹）。
     HmacVerifyFailed { rel_path: String, key_tag: String },
     /// 未提供或解析出任何可用数据库密钥。
@@ -87,6 +89,7 @@ impl KeyError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::ScanNotFound { .. } => "SCAN_NOT_FOUND",
+            Self::ScanCancelled { .. } => "SCAN_CANCELLED",
             Self::HmacVerifyFailed { .. } => "HMAC_VERIFY_FAILED",
             Self::MissingKey { .. } => "MISSING_KEY",
             Self::InvalidKeyFormat { .. } => "INVALID_KEY_FORMAT",
@@ -121,6 +124,10 @@ impl fmt::Display for KeyError {
             Self::ScanNotFound { detail } => write!(
                 f,
                 "[SCAN_NOT_FOUND] 只读内存扫描未命中有效密钥（{detail}）；请确认微信已完整登录，或改用手动导入/外部 KeyProvider"
+            ),
+            Self::ScanCancelled { tested } => write!(
+                f,
+                "[SCAN_CANCELLED] 已按用户请求中止只读内存扫描（已检测 {tested} 个候选）"
             ),
             Self::HmacVerifyFailed { rel_path, key_tag } => write!(
                 f,

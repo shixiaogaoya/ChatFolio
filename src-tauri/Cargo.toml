@@ -20,9 +20,11 @@ memotrace-core-db = { path = "../crates/core-db" }
 memotrace-core-export = { path = "../crates/core-export" }
 memotrace-core-key = { path = "../crates/core-key" }
 memotrace-core-media = { path = "../crates/core-media" }
+rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+zeroize = "1.8"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,19 +1,88 @@
 //! Tauri v2 IPC 命令定义与 M0 核心底座状态汇总。
 
-use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use memotrace_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
 use memotrace_core_db::{MAX_FORWARD_DEPTH, ZSTD_MAGIC};
 use memotrace_core_export::ExportFormat;
 use memotrace_core_key::{
-    DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS,
+    DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS, ScanControl,
 };
 use memotrace_core_media::{
     SILK_WAV_BITS_PER_SAMPLE, SILK_WAV_CHANNELS, SILK_WAV_SAMPLE_RATE, V2_HEADER_PREFIX,
     WXAM_HEADER_PREFIX,
 };
+use serde::Serialize;
+use tauri::Emitter;
 
 use crate::config::{self, GlobalConfig};
+use crate::setup::{
+    self, DecryptRunSummaryDto, ExternalProviderItem, ImportManualKeyInput,
+    RunExternalProviderInput, RunInitialDecryptInput, ScanAccountKeyInput, ScanProgressDto,
+    SetupAccountItem, SetupErrorDto, VaultSummaryDto,
+};
+
+/// 管理正在运行中的只读扫 Key 取消句柄，避免重复并发扫描并支持协作式中止。
+#[derive(Default)]
+pub struct ActiveScanState {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl ActiveScanState {
+    fn begin(&self) -> Result<ScanSlotGuard, SetupErrorDto> {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return Err(SetupErrorDto {
+                code: "SCAN_IN_PROGRESS".to_owned(),
+                message: "当前已有只读内存扫描任务正在运行。".to_owned(),
+                hint: "请等待当前扫描完成，或先点击「中止扫描」后再重新发起。".to_owned(),
+            });
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        *guard = Some(Arc::clone(&flag));
+        Ok(ScanSlotGuard {
+            slot: Arc::clone(&self.slot),
+            flag,
+        })
+    }
+
+    fn cancel(&self) -> bool {
+        let guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct ScanSlotGuard {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for ScanSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(current) = guard.as_ref()
+            && Arc::ptr_eq(current, &self.flag)
+        {
+            *guard = None;
+        }
+    }
+}
 
 /// 单个 M0 核心 crate 的就绪状态描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -110,6 +179,132 @@ pub fn load_global_config() -> Result<GlobalConfig, String> {
 #[tauri::command]
 pub fn save_global_config(config: GlobalConfig) -> Result<GlobalConfig, String> {
     config::save_global_config(config)
+}
+
+async fn run_blocking_setup<F, T>(task: F) -> Result<T, SetupErrorDto>
+where
+    F: FnOnce() -> Result<T, SetupErrorDto> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|err| SetupErrorDto {
+            code: "INTERNAL_TASK_ERROR".to_owned(),
+            message: format!("后台任务执行异常终止: {err}"),
+            hint: "请重试操作；若持续出现该错误，请重启 MemoTrace 桌面端。".to_owned(),
+        })?
+}
+
+/// 聚合探测本机多账号、可选离线 `xwechat_files` 目录与已有保险库账号。
+#[tauri::command]
+pub async fn discover_setup_accounts(
+    offline_dir: Option<String>,
+) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
+    run_blocking_setup(move || setup::discover_setup_accounts(offline_dir.as_deref())).await
+}
+
+/// 扫描 `<workspace_dir>/providers/` 与安装目录 `providers/` 下外部扩展清单。
+#[tauri::command]
+pub async fn list_external_providers() -> Result<Vec<ExternalProviderItem>, SetupErrorDto> {
+    run_blocking_setup(setup::list_external_providers).await
+}
+
+/// 执行本机 `0x0410` 只读内存扫 Key，支持进度事件推送与协作式中止，验真通过后保存至 `vault.dpapi`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn scan_account_key(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, ActiveScanState>,
+    input: ScanAccountKeyInput,
+) -> Result<VaultSummaryDto, SetupErrorDto> {
+    let slot_guard = state.begin()?;
+    run_blocking_setup(move || {
+        let active_guard = slot_guard;
+        let cancel_flag = Arc::clone(&active_guard.flag);
+        let emitter_handle = app_handle.clone();
+        let on_progress = move |progress: memotrace_core_key::ScanProgress| {
+            let dto = ScanProgressDto::from(progress);
+            let _ = emitter_handle.emit("setup:scan-progress", &dto);
+        };
+        let control = ScanControl::with_cancel_and_progress(Some(&cancel_flag), Some(&on_progress));
+        let result = setup::scan_account_key_with_control(&input, &control);
+        drop(active_guard);
+        result
+    })
+    .await
+}
+
+/// 协作式中止正在运行中的只读内存扫 Key 任务；若当前无任务则返回 `false`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn cancel_account_key_scan(state: tauri::State<'_, ActiveScanState>) -> Result<bool, SetupErrorDto> {
+    Ok(state.cancel())
+}
+
+/// 弹出原生系统文件夹选择框并返回选定的本地绝对路径（取消选择返回 `Ok(None)`）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn pick_directory(
+    window: tauri::WebviewWindow,
+    title: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    if let Some(title_text) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        dialog = dialog.set_title(title_text);
+    }
+    if let Some(dir_text) = initial_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(dir_text);
+        if candidate.is_dir() {
+            dialog = dialog.set_directory(candidate);
+        }
+    }
+    Ok(dialog
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_string_lossy().into_owned()))
+}
+
+/// 手动导入单主密钥或 `KeySet` JSON（及可选离线 V2 媒体密钥），验真后保存至 `vault.dpapi`。
+#[tauri::command]
+pub async fn import_manual_key(
+    input: ImportManualKeyInput,
+) -> Result<VaultSummaryDto, SetupErrorDto> {
+    run_blocking_setup(move || setup::import_manual_key(&input)).await
+}
+
+/// 在用户显式确认后调用外部 `KeyProvider` CLI 扩展获取密钥并验真入库。
+#[tauri::command]
+pub async fn run_external_key_provider(
+    input: RunExternalProviderInput,
+) -> Result<VaultSummaryDto, SetupErrorDto> {
+    run_blocking_setup(move || setup::run_external_key_provider(&input)).await
+}
+
+/// 读取并复验指定账号的 `vault.dpapi`，不存在时返回 `Ok(None)`。
+#[tauri::command]
+pub async fn inspect_account_vault(
+    account_id: String,
+    db_storage_dir: Option<String>,
+) -> Result<Option<VaultSummaryDto>, SetupErrorDto> {
+    run_blocking_setup(move || {
+        setup::inspect_account_vault(&account_id, db_storage_dir.as_deref())
+    })
+    .await
+}
+
+/// 基于 `vault.dpapi` 复验执行首次（或全量）并行增量解密并原子激活当前账号。
+#[tauri::command]
+pub async fn run_initial_decrypt(
+    input: RunInitialDecryptInput,
+) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
+    run_blocking_setup(move || setup::run_initial_decrypt(&input)).await
+}
+
+/// 校验并原子切换 `GlobalConfig.active_account_id`。
+#[tauri::command]
+pub async fn switch_active_account(account_id: String) -> Result<GlobalConfig, SetupErrorDto> {
+    run_blocking_setup(move || setup::switch_active_account(&account_id)).await
 }
 
 #[cfg(test)]

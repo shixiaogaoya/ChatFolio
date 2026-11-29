@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use goblin::pe::PE;
 use memotrace_core_crypto::{
@@ -21,7 +22,8 @@ use crate::win32_ffi::{
 
 const DEFAULT_MAX_REGION_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_MAX_PBKDF2_CANDIDATES: usize = 4096;
+const DEFAULT_MAX_PBKDF2_CANDIDATES: usize = 128;
+const DEFAULT_CONFIG_CIPHER_MISMATCH_PBKDF2_CAP: usize = 32;
 const DEFAULT_MIN_UNIQUE_BYTES: usize = 12;
 const WINDOWS_MIN_USER_ADDR: usize = 0x10000;
 const WINDOWS_MAX_USER_ADDR: usize = 0x0000_8000_0000_0000;
@@ -650,6 +652,98 @@ impl MemoryScanSource for LiveWin32ScanSource {
     }
 }
 
+/// 只读内存扫描运行阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    /// 加载目标数据库首页与规则预处理。
+    Preparing,
+    /// `Config.Cipher` 对象链扫描（`raw_enc_key` 直解）。
+    ConfigCipher,
+    /// 传统候选零 `PBKDF2` 快速校验路径。
+    LegacyRawFastPath,
+    /// 传统候选 `PBKDF2-HMAC-SHA512` 回退路径。
+    LegacyPbkdf2Fallback,
+    /// 最终逐库 `HMAC-SHA512` 验真闸门。
+    FinalVerify,
+}
+
+impl ScanPhase {
+    /// 返回稳定机器可读阶段标识。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::ConfigCipher => "config_cipher",
+            Self::LegacyRawFastPath => "legacy_raw_fast",
+            Self::LegacyPbkdf2Fallback => "legacy_pbkdf2",
+            Self::FinalVerify => "final_verify",
+        }
+    }
+}
+
+/// 内存只读扫描实时阶段进度快照（不包含任何明文密钥或个人路径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanProgress {
+    /// 当前阶段。
+    pub phase: ScanPhase,
+    /// 累计已检测候选验证次数。
+    pub candidates_tested: usize,
+    /// 当前或 `PBKDF2` 阶段预算上限（可选）。
+    pub candidates_budget: Option<usize>,
+    /// 当前已匹配的必选数据库数。
+    pub matched_dbs: usize,
+    /// 必选数据库总数。
+    pub total_dbs: usize,
+    /// 面向 UI 展示的阶段说明。
+    pub message: String,
+}
+
+/// 只读扫描协作式取消与进度回调控制句柄。
+#[derive(Default)]
+pub struct ScanControl<'a> {
+    /// 协作式取消标志；一旦置为 `true`，扫描器立即短路并返回 `SCAN_CANCELLED`。
+    pub cancel_flag: Option<&'a AtomicBool>,
+    /// 可选阶段进度回调。
+    pub on_progress: Option<&'a dyn Fn(ScanProgress)>,
+}
+
+impl<'a> ScanControl<'a> {
+    /// 创建无取消标志、无回调的默认控制句柄。
+    #[must_use]
+    pub const fn noop() -> Self {
+        Self {
+            cancel_flag: None,
+            on_progress: None,
+        }
+    }
+
+    /// 绑定取消标志与进度回调创建控制句柄。
+    #[must_use]
+    pub const fn with_cancel_and_progress(
+        cancel_flag: Option<&'a AtomicBool>,
+        on_progress: Option<&'a dyn Fn(ScanProgress)>,
+    ) -> Self {
+        Self {
+            cancel_flag,
+            on_progress,
+        }
+    }
+
+    /// 检查是否收到协作式取消请求。
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// 上报当前扫描进度（若已绑定回调）。
+    pub fn report(&self, progress: ScanProgress) {
+        if let Some(cb) = self.on_progress {
+            cb(progress);
+        }
+    }
+}
+
 /// 内存只读扫描返回结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryScanOutcome {
@@ -676,6 +770,46 @@ impl DbProbeTarget {
     }
 }
 
+fn count_matched_required_dbs(targets: &[DbProbeTarget]) -> (usize, usize) {
+    let mut matched = 0_usize;
+    let mut total = 0_usize;
+    for target in targets {
+        if target.required {
+            total += 1;
+            if target.is_covered() {
+                matched += 1;
+            }
+        }
+    }
+    (matched, total)
+}
+
+fn emit_phase_progress(
+    control: &ScanControl<'_>,
+    phase: ScanPhase,
+    tested: usize,
+    budget: Option<usize>,
+    targets: &[DbProbeTarget],
+    message: impl Into<String>,
+) {
+    let (matched_dbs, total_dbs) = count_matched_required_dbs(targets);
+    control.report(ScanProgress {
+        phase,
+        candidates_tested: tested,
+        candidates_budget: budget,
+        matched_dbs,
+        total_dbs,
+        message: message.into(),
+    });
+}
+
+fn check_cancelled(control: &ScanControl<'_>, tested: usize) -> Result<(), KeyError> {
+    if control.is_cancelled() {
+        return Err(KeyError::ScanCancelled { tested });
+    }
+    Ok(())
+}
+
 /// 执行内存候选提取、首页 `PBKDF2`/`HMAC-SHA512` 筛选与强制逐库文件验真闸门。
 pub fn scan_with_source(
     source: &dyn MemoryScanSource,
@@ -684,6 +818,27 @@ pub fn scan_with_source(
     preferred_sample_db: Option<&str>,
     target_dbs: &[String],
 ) -> Result<MemoryScanOutcome, KeyError> {
+    scan_with_source_controlled(
+        source,
+        rules,
+        db_storage_dir,
+        preferred_sample_db,
+        target_dbs,
+        &ScanControl::noop(),
+    )
+}
+
+/// 带协作式中止与阶段进度回调的内存只读扫描入口。
+pub fn scan_with_source_controlled(
+    source: &dyn MemoryScanSource,
+    rules: &ScanRuleSet,
+    db_storage_dir: &Path,
+    preferred_sample_db: Option<&str>,
+    target_dbs: &[String],
+    control: &ScanControl<'_>,
+) -> Result<MemoryScanOutcome, KeyError> {
+    check_cancelled(control, 0)?;
+
     let pe_summary = source
         .pe_bytes()
         .map(|bytes| inspect_pe_bytes(bytes, rules))
@@ -696,15 +851,37 @@ pub fn scan_with_source(
         build_db_probe_targets(db_storage_dir, &anchor_rel, has_explicit_sample, target_dbs)?;
 
     let mut tested = 0_usize;
+    emit_phase_progress(
+        control,
+        ScanPhase::Preparing,
+        tested,
+        None,
+        &targets,
+        format!(
+            "已加载 {} 个目标数据库首页（锚点库 {anchor_rel}），准备启动只读扫描...",
+            count_matched_required_dbs(&targets).1
+        ),
+    );
+    check_cancelled(control, tested)?;
 
     // 阶段 1：优先走微信 4.1.10+ / 4.2 Config.Cipher 对象链只读扫描（raw_enc_key）。
+    let mut config_blobs_found = 0_usize;
     if !rules.config_cipher_rules.is_empty() {
-        scan_config_cipher_rules(
+        emit_phase_progress(
+            control,
+            ScanPhase::ConfigCipher,
+            tested,
+            None,
+            &targets,
+            "正在扫描微信 4.1.10+/4.2 Config.Cipher 对象链（零 PBKDF2）...",
+        );
+        config_blobs_found = scan_config_cipher_rules(
             source,
             pe_summary.as_ref(),
             rules,
             &mut targets,
             &mut tested,
+            control,
         )?;
     }
 
@@ -719,26 +896,42 @@ pub fn scan_with_source(
 
     // 阶段 2：若阶段 1 未覆盖全部必选库（或为旧版 4.0.x–4.1.9 内存形态），回退传统流式扫描。
     if !all_required_covered {
-        run_legacy_fallback_scan(
+        let mut legacy_ctx = LegacyFallbackContext {
             source,
             rules,
-            &anchor_rel,
-            &anchor_page0,
-            &mut targets,
-            &mut key_set,
-            &mut tested,
-        )?;
+            anchor_rel: &anchor_rel,
+            anchor_page0: &anchor_page0,
+            config_blobs_found,
+            control,
+            targets: &mut targets,
+            key_set: &mut key_set,
+            tested: &mut tested,
+        };
+        run_legacy_fallback_scan(&mut legacy_ctx)?;
     }
 
     if key_set.master_key.is_none() && key_set.db_keys.is_empty() {
-        return Err(KeyError::ScanNotFound {
-            detail: format!(
-                "已检测 {tested} 个内存候选，但均未通过锚点库 {anchor_rel} 的首页 HMAC-SHA512 校验"
-            ),
-        });
+        let detail = if config_blobs_found > 0 {
+            format!(
+                "已从运行中的微信进程解析到 {config_blobs_found} 个 Config.Cipher 密钥对象，但均不匹配当前所选账号（已检测 {tested} 次候选，请确认微信当前登录的正是所选账号）"
+            )
+        } else {
+            format!("已检测 {tested} 个内存候选，但均未通过锚点库 {anchor_rel} 的首页 HMAC-SHA512 校验")
+        };
+        return Err(KeyError::ScanNotFound { detail });
     }
 
     ensure_required_targets_covered(&targets, tested)?;
+    check_cancelled(control, tested)?;
+
+    emit_phase_progress(
+        control,
+        ScanPhase::FinalVerify,
+        tested,
+        None,
+        &targets,
+        "候选密钥已命中，正在执行最终逐库 HMAC-SHA512 验真...",
+    );
 
     let has_explicit_targets = target_dbs.iter().any(|t| !t.trim().is_empty());
     let gate_targets: Vec<String> = if has_explicit_targets {
@@ -759,50 +952,196 @@ pub fn scan_with_source(
     })
 }
 
-fn run_legacy_fallback_scan(
-    source: &dyn MemoryScanSource,
-    rules: &ScanRuleSet,
-    anchor_rel: &str,
-    anchor_page0: &[u8; SQLCIPHER4_PAGE_SIZE],
-    targets: &mut [DbProbeTarget],
-    key_set: &mut KeySet,
-    tested: &mut usize,
-) -> Result<(), KeyError> {
-    let fallback = extract_legacy_candidates_streaming(source, rules)?;
+struct LegacyFallbackContext<'a> {
+    source: &'a dyn MemoryScanSource,
+    rules: &'a ScanRuleSet,
+    anchor_rel: &'a str,
+    anchor_page0: &'a [u8; SQLCIPHER4_PAGE_SIZE],
+    config_blobs_found: usize,
+    control: &'a ScanControl<'a>,
+    targets: &'a mut [DbProbeTarget],
+    key_set: &'a mut KeySet,
+    tested: &'a mut usize,
+}
+
+fn run_legacy_fallback_scan(ctx: &mut LegacyFallbackContext<'_>) -> Result<(), KeyError> {
+    check_cancelled(ctx.control, *ctx.tested)?;
+    emit_phase_progress(
+        ctx.control,
+        ScanPhase::LegacyRawFastPath,
+        *ctx.tested,
+        None,
+        ctx.targets,
+        "正在提取传统内存候选并执行零 PBKDF2 快速校验...",
+    );
+
+    let fallback = extract_legacy_candidates_streaming(ctx.source, ctx.rules, ctx.control, *ctx.tested)?;
     if fallback.is_empty() {
-        if key_set.db_keys.is_empty() {
+        if ctx.key_set.db_keys.is_empty() {
             return Err(KeyError::ScanNotFound {
-                detail: format!("未从可读内存区域提取到任何候选密钥（锚点库 {anchor_rel}）"),
+                detail: format!("未从可读内存区域提取到任何候选密钥（锚点库 {}）", ctx.anchor_rel),
             });
         }
         return Ok(());
     }
 
-    let anchor_already_matched = targets
-        .iter()
-        .any(|t| t.rel_path == anchor_rel && t.matched.is_some());
+    // 阶段 2a：先使用 RawEncKey 对未覆盖目标执行零 PBKDF2 极速验证。
+    run_legacy_raw_fast_path(
+        fallback.as_slice(),
+        ctx.targets,
+        ctx.key_set,
+        ctx.tested,
+        ctx.control,
+    )?;
 
-    if !anchor_already_matched {
-        // 传统扫描与阶段 1 Config.Cipher 保持独立预算，避免噪声候选提前耗尽回退配额。
-        let mut master_found = None;
-        for candidate_item in fallback.as_slice().iter().take(rules.max_pbkdf2_candidates) {
-            *tested += 1;
-            let candidate = candidate_item.to_key_hex();
-            if verify_first_page(&candidate, anchor_page0)? == KeyVerifyStatus::Verified {
-                master_found = Some(candidate);
-                break;
-            }
-        }
-        if let Some(master_key) = master_found {
-            if let Some(anchor_target) = targets.iter_mut().find(|t| t.rel_path == anchor_rel) {
-                anchor_target.covered_by_master = true;
-            }
-            key_set.master_key = Some(master_key);
-        }
+    if ctx.targets.iter().all(|t| !t.required || t.is_covered()) {
+        return Ok(());
     }
 
-    // 为仍未命中的必选目标库按库逐一补齐 Per-DB Key（覆盖混用/独立键情况）。
-    populate_unmatched_targets_from_legacy(key_set, targets, &fallback, rules, tested)
+    // 阶段 2b：传统 PBKDF2 回退（全库共享单次预算；已检测到 Config.Cipher 对象时进一步收敛上限）。
+    let pbkdf2_budget = if ctx.config_blobs_found > 0 {
+        ctx.rules
+            .max_pbkdf2_candidates
+            .min(DEFAULT_CONFIG_CIPHER_MISMATCH_PBKDF2_CAP)
+    } else {
+        ctx.rules.max_pbkdf2_candidates
+    };
+    let mut pbkdf2_remaining = pbkdf2_budget;
+
+    emit_phase_progress(
+        ctx.control,
+        ScanPhase::LegacyPbkdf2Fallback,
+        *ctx.tested,
+        Some(pbkdf2_budget),
+        ctx.targets,
+        format!(
+            "快速路径未完全命中，开始对锚点库 {} 执行 PBKDF2 回退校验（上限 {pbkdf2_budget} 次）...",
+            ctx.anchor_rel
+        ),
+    );
+
+    let anchor_already_matched = ctx
+        .targets
+        .iter()
+        .any(|t| t.rel_path == ctx.anchor_rel && t.matched.is_some());
+
+    if !anchor_already_matched {
+        probe_anchor_with_pbkdf2(
+            fallback.as_slice(),
+            ctx,
+            pbkdf2_budget,
+            &mut pbkdf2_remaining,
+        )?;
+    }
+
+    // 若全库仍零命中（锚点库在独立预算下均未通过），直接返回避免对其余 20+ 个分片重复跑 PBKDF2。
+    if ctx.key_set.master_key.is_none() && ctx.key_set.db_keys.is_empty() {
+        return Ok(());
+    }
+
+    populate_unmatched_targets_from_legacy(
+        ctx.key_set,
+        ctx.targets,
+        fallback.as_slice(),
+        &mut pbkdf2_remaining,
+        pbkdf2_budget,
+        ctx.tested,
+        ctx.control,
+    )
+}
+
+fn run_legacy_raw_fast_path(
+    candidates: &[DecodedCandidate],
+    targets: &mut [DbProbeTarget],
+    key_set: &mut KeySet,
+    tested: &mut usize,
+    control: &ScanControl<'_>,
+) -> Result<(), KeyError> {
+    for (idx, cand) in candidates.iter().enumerate() {
+        if idx.is_multiple_of(64) {
+            check_cancelled(control, *tested)?;
+        }
+        if targets.iter().all(|t| !t.required || t.is_covered()) {
+            break;
+        }
+        let raw_key = KeyHex::from_raw_enc_bytes(cand.raw_key);
+        let mut matched_by_salt = false;
+        if let Some(emb_salt) = cand.embedded_salt {
+            for target in targets.iter_mut() {
+                if target.is_covered() || target.salt != emb_salt {
+                    continue;
+                }
+                *tested += 1;
+                if verify_first_page(&raw_key, &target.page0)? == KeyVerifyStatus::Verified {
+                    key_set.insert_db_key(&target.rel_path, raw_key.clone());
+                    target.matched = Some(raw_key.clone());
+                    matched_by_salt = true;
+                }
+            }
+            if matched_by_salt {
+                continue;
+            }
+        }
+        for target in targets.iter_mut() {
+            if target.is_covered() {
+                continue;
+            }
+            *tested += 1;
+            if verify_first_page(&raw_key, &target.page0)? == KeyVerifyStatus::Verified {
+                key_set.insert_db_key(&target.rel_path, raw_key.clone());
+                target.matched = Some(raw_key.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn probe_anchor_with_pbkdf2(
+    candidates: &[DecodedCandidate],
+    ctx: &mut LegacyFallbackContext<'_>,
+    pbkdf2_budget: usize,
+    pbkdf2_remaining: &mut usize,
+) -> Result<(), KeyError> {
+    let mut probed = 0_usize;
+    for candidate_item in candidates {
+        if *pbkdf2_remaining == 0 {
+            break;
+        }
+        if candidate_item.embedded_salt.is_some() {
+            continue;
+        }
+        check_cancelled(ctx.control, *ctx.tested)?;
+        *pbkdf2_remaining -= 1;
+        *ctx.tested += 1;
+        probed += 1;
+        if probed == 1 || probed.is_multiple_of(4) {
+            emit_phase_progress(
+                ctx.control,
+                ScanPhase::LegacyPbkdf2Fallback,
+                *ctx.tested,
+                Some(pbkdf2_budget),
+                ctx.targets,
+                format!(
+                    "正在使用 PBKDF2 校验锚点库 {}（{probed}/{pbkdf2_budget}）...",
+                    ctx.anchor_rel
+                ),
+            );
+        }
+        let pass_candidate = KeyHex::from_passphrase_bytes(candidate_item.raw_key);
+        if verify_first_page(&pass_candidate, ctx.anchor_page0)? == KeyVerifyStatus::Verified {
+            let stored = KeyHex::from_bytes(candidate_item.raw_key);
+            if let Some(anchor_target) = ctx
+                .targets
+                .iter_mut()
+                .find(|t| t.rel_path == ctx.anchor_rel)
+            {
+                anchor_target.covered_by_master = true;
+            }
+            ctx.key_set.master_key = Some(stored);
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_required_targets_covered(
@@ -916,14 +1255,6 @@ impl DecodedCandidate {
         }
         hasher.finalize().into()
     }
-
-    fn to_key_hex(&self) -> KeyHex {
-        if self.embedded_salt.is_some() {
-            KeyHex::from_raw_enc_bytes(self.raw_key)
-        } else {
-            KeyHex::from_bytes(self.raw_key)
-        }
-    }
 }
 
 fn scan_config_cipher_rules(
@@ -932,102 +1263,140 @@ fn scan_config_cipher_rules(
     rules: &ScanRuleSet,
     targets: &mut [DbProbeTarget],
     tested: &mut usize,
-) -> Result<(), KeyError> {
+    control: &ScanControl<'_>,
+) -> Result<usize, KeyError> {
     if targets.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let mut seen_digests: HashSet<[u8; 32]> = HashSet::new();
+    let mut blobs_found = 0_usize;
 
     for rule in &rules.config_cipher_rules {
+        check_cancelled(control, *tested)?;
         if targets.iter().all(|t| !t.required || t.is_covered())
             && targets.iter().all(|t| t.matched.is_some())
         {
             break;
         }
-        if rule.anchor_string.is_empty() {
-            continue;
-        }
-
-        let anchor_addrs = locate_rule_anchor_addrs(source, pe_summary, rules, rule)?;
-        if anchor_addrs.is_empty() {
-            continue;
-        }
-
-        let Some(anchor_len_u64) = u64::try_from(rule.anchor_string.len()).ok() else {
-            continue;
-        };
-        let mut pair_patterns = Vec::with_capacity(anchor_addrs.len());
-        for &addr in &anchor_addrs {
-            if let Ok(addr_u64) = u64::try_from(addr) {
-                let mut pat = [0_u8; 16];
-                pat[..8].copy_from_slice(&addr_u64.to_le_bytes());
-                pat[8..16].copy_from_slice(&anchor_len_u64.to_le_bytes());
-                pair_patterns.push(pat);
-            }
-        }
-        if pair_patterns.is_empty() {
-            continue;
-        }
-
-        let mut seen_config_ptrs: HashSet<usize> = HashSet::new();
-        let mut scan_err: Option<KeyError> = None;
-
-        source.visit_region_chunks(
-            rules.max_region_bytes,
-            DEFAULT_SCAN_CHUNK_BYTES,
-            0x80,
-            &mut |chunk_base, chunk_bytes| {
-                if targets.iter().all(|t| t.matched.is_some()) {
-                    return false;
-                }
-                for qaddr in find_16byte_patterns(chunk_base, chunk_bytes, &pair_patterns) {
-                    let Some(blob) = read_config_cipher_blob(
-                        source,
-                        rule,
-                        qaddr,
-                        &anchor_addrs,
-                        &mut seen_config_ptrs,
-                    ) else {
-                        continue;
-                    };
-
-                    let mut should_continue = true;
-                    visit_config_blob_candidates(
-                        &blob,
-                        rule,
-                        rules.min_unique_bytes,
-                        &mut |cand| {
-                            if !seen_digests.insert(cand.dedup_digest()) {
-                                return true;
-                            }
-                            if let Err(err) =
-                                verify_raw_candidate_against_targets(&cand, targets, tested)
-                            {
-                                scan_err = Some(err);
-                                should_continue = false;
-                                return false;
-                            }
-                            if targets.iter().all(|t| t.matched.is_some()) {
-                                should_continue = false;
-                                return false;
-                            }
-                            true
-                        },
-                    );
-                    if !should_continue {
-                        return false;
-                    }
-                }
-                true
-            },
+        blobs_found += scan_single_config_cipher_rule(
+            source,
+            pe_summary,
+            rules,
+            rule,
+            targets,
+            tested,
+            control,
+            &mut seen_digests,
         )?;
-
-        if let Some(err) = scan_err {
-            return Err(err);
-        }
     }
 
-    Ok(())
+    Ok(blobs_found)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_single_config_cipher_rule(
+    source: &dyn MemoryScanSource,
+    pe_summary: Option<&PeScanSummary>,
+    rules: &ScanRuleSet,
+    rule: &ConfigCipherRule,
+    targets: &mut [DbProbeTarget],
+    tested: &mut usize,
+    control: &ScanControl<'_>,
+    seen_digests: &mut HashSet<[u8; 32]>,
+) -> Result<usize, KeyError> {
+    if rule.anchor_string.is_empty() {
+        return Ok(0);
+    }
+    let anchor_addrs = locate_rule_anchor_addrs(source, pe_summary, rules, rule, control, *tested)?;
+    if anchor_addrs.is_empty() {
+        return Ok(0);
+    }
+    let pair_patterns = build_anchor_pair_patterns(&anchor_addrs, rule.anchor_string.len());
+    if pair_patterns.is_empty() {
+        return Ok(0);
+    }
+
+    let mut seen_config_ptrs: HashSet<usize> = HashSet::new();
+    let mut scan_err: Option<KeyError> = None;
+    let mut blobs_found = 0_usize;
+
+    source.visit_region_chunks(
+        rules.max_region_bytes,
+        DEFAULT_SCAN_CHUNK_BYTES,
+        0x80,
+        &mut |chunk_base, chunk_bytes| {
+            if control.is_cancelled() {
+                scan_err = Some(KeyError::ScanCancelled { tested: *tested });
+                return false;
+            }
+            if targets.iter().all(|t| t.matched.is_some()) {
+                return false;
+            }
+            for qaddr in find_16byte_patterns(chunk_base, chunk_bytes, &pair_patterns) {
+                if control.is_cancelled() {
+                    scan_err = Some(KeyError::ScanCancelled { tested: *tested });
+                    return false;
+                }
+                let Some(blob) = read_config_cipher_blob(
+                    source,
+                    rule,
+                    qaddr,
+                    &anchor_addrs,
+                    &mut seen_config_ptrs,
+                ) else {
+                    continue;
+                };
+                blobs_found += 1;
+
+                let mut should_continue = true;
+                visit_config_blob_candidates(&blob, rule, rules.min_unique_bytes, &mut |cand| {
+                    if control.is_cancelled() {
+                        scan_err = Some(KeyError::ScanCancelled { tested: *tested });
+                        should_continue = false;
+                        return false;
+                    }
+                    if !seen_digests.insert(cand.dedup_digest()) {
+                        return true;
+                    }
+                    if let Err(err) = verify_raw_candidate_against_targets(&cand, targets, tested) {
+                        scan_err = Some(err);
+                        should_continue = false;
+                        return false;
+                    }
+                    if targets.iter().all(|t| t.matched.is_some()) {
+                        should_continue = false;
+                        return false;
+                    }
+                    true
+                });
+                if !should_continue {
+                    return false;
+                }
+            }
+            true
+        },
+    )?;
+
+    if let Some(err) = scan_err {
+        return Err(err);
+    }
+    Ok(blobs_found)
+}
+
+fn build_anchor_pair_patterns(anchor_addrs: &HashSet<usize>, anchor_len: usize) -> Vec<[u8; 16]> {
+    let Some(anchor_len_u64) = u64::try_from(anchor_len).ok() else {
+        return Vec::new();
+    };
+    let mut pair_patterns = Vec::with_capacity(anchor_addrs.len());
+    for &addr in anchor_addrs {
+        if let Ok(addr_u64) = u64::try_from(addr) {
+            let mut pat = [0_u8; 16];
+            pat[..8].copy_from_slice(&addr_u64.to_le_bytes());
+            pat[8..16].copy_from_slice(&anchor_len_u64.to_le_bytes());
+            pair_patterns.push(pat);
+        }
+    }
+    pair_patterns
 }
 
 fn locate_rule_anchor_addrs(
@@ -1035,6 +1404,8 @@ fn locate_rule_anchor_addrs(
     pe_summary: Option<&PeScanSummary>,
     rules: &ScanRuleSet,
     rule: &ConfigCipherRule,
+    control: &ScanControl<'_>,
+    tested: usize,
 ) -> Result<HashSet<usize>, KeyError> {
     let mut addrs = HashSet::new();
 
@@ -1055,17 +1426,26 @@ fn locate_rule_anchor_addrs(
     }
 
     let overlap = rule.anchor_string.len().saturating_sub(1);
+    let mut cancelled = false;
     source.visit_region_chunks(
         rules.max_region_bytes,
         DEFAULT_SCAN_CHUNK_BYTES,
         overlap,
         &mut |chunk_base, chunk_bytes| {
+            if control.is_cancelled() {
+                cancelled = true;
+                return false;
+            }
             for rel_off in find_subslice_offsets(chunk_bytes, &rule.anchor_string) {
                 addrs.insert(chunk_base.saturating_add(rel_off));
             }
             true
         },
     )?;
+
+    if cancelled {
+        return Err(KeyError::ScanCancelled { tested });
+    }
 
     Ok(addrs)
 }
@@ -1190,37 +1570,50 @@ fn populate_unmatched_targets_from_legacy(
     key_set: &mut KeySet,
     targets: &mut [DbProbeTarget],
     candidates: &[DecodedCandidate],
-    rules: &ScanRuleSet,
+    pbkdf2_remaining: &mut usize,
+    pbkdf2_budget: usize,
     tested: &mut usize,
+    control: &ScanControl<'_>,
 ) -> Result<(), KeyError> {
     for target in targets.iter_mut() {
         if !target.required || target.is_covered() {
             continue;
         }
+        check_cancelled(control, *tested)?;
         if let Some(master) = key_set.master_key.as_ref()
             && verify_first_page(master, &target.page0)? == KeyVerifyStatus::Verified
         {
             target.covered_by_master = true;
             continue;
         }
-        let mut local_tested = 0_usize;
         for cand in candidates {
-            if local_tested >= rules.max_pbkdf2_candidates {
+            if *pbkdf2_remaining == 0 {
                 break;
             }
-            if let Some(emb_salt) = cand.embedded_salt
-                && emb_salt != target.salt
-            {
+            if cand.embedded_salt.is_some() {
                 continue;
             }
-            local_tested += 1;
+            check_cancelled(control, *tested)?;
+            *pbkdf2_remaining -= 1;
             *tested += 1;
-            let key = cand.to_key_hex();
-            if verify_first_page(&key, &target.page0)? == KeyVerifyStatus::Verified {
-                key_set.insert_db_key(&target.rel_path, key.clone());
-                target.matched = Some(key);
+            let pass_key = KeyHex::from_passphrase_bytes(cand.raw_key);
+            if verify_first_page(&pass_key, &target.page0)? == KeyVerifyStatus::Verified {
+                let stored = KeyHex::from_bytes(cand.raw_key);
+                key_set.insert_db_key(&target.rel_path, stored.clone());
+                target.matched = Some(stored);
                 break;
             }
+        }
+        if *pbkdf2_remaining == 0 {
+            emit_phase_progress(
+                control,
+                ScanPhase::LegacyPbkdf2Fallback,
+                *tested,
+                Some(pbkdf2_budget),
+                targets,
+                format!("PBKDF2 回退预算（{pbkdf2_budget} 次）已用尽，终止剩余逐库探测。"),
+            );
+            break;
         }
     }
     Ok(())
@@ -1229,9 +1622,12 @@ fn populate_unmatched_targets_from_legacy(
 fn extract_legacy_candidates_streaming(
     source: &dyn MemoryScanSource,
     rules: &ScanRuleSet,
+    control: &ScanControl<'_>,
+    tested: usize,
 ) -> Result<Zeroizing<Vec<DecodedCandidate>>, KeyError> {
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     let mut candidates: Zeroizing<Vec<DecodedCandidate>> = Zeroizing::new(Vec::new());
+    let mut cancelled = false;
     let marker_overlap = rules
         .memory_markers
         .iter()
@@ -1246,6 +1642,10 @@ fn extract_legacy_candidates_streaming(
         DEFAULT_SCAN_CHUNK_BYTES,
         marker_overlap,
         &mut |_base, bytes| {
+            if control.is_cancelled() {
+                cancelled = true;
+                return false;
+            }
             for marker_rule in &rules.memory_markers {
                 extract_marker_candidates_decoded(
                     bytes,
@@ -1264,6 +1664,9 @@ fn extract_legacy_candidates_streaming(
             true
         },
     )?;
+    if cancelled {
+        return Err(KeyError::ScanCancelled { tested });
+    }
 
     // 2. 其次提取独立 64 位 ASCII 十六进制密钥串。
     if rules.scan_ascii_hex {
@@ -1272,10 +1675,17 @@ fn extract_legacy_candidates_streaming(
             DEFAULT_SCAN_CHUNK_BYTES,
             MASTER_KEY_BYTES * 2 + 2,
             &mut |_base, bytes| {
+                if control.is_cancelled() {
+                    cancelled = true;
+                    return false;
+                }
                 extract_ascii_hex_candidates(bytes, &mut seen, &mut candidates);
                 true
             },
         )?;
+        if cancelled {
+            return Err(KeyError::ScanCancelled { tested });
+        }
     }
 
     // 3. 最后执行对齐高熵 32 字节原始密钥滑窗扫描。
@@ -1286,6 +1696,10 @@ fn extract_legacy_candidates_streaming(
             DEFAULT_SCAN_CHUNK_BYTES,
             MASTER_KEY_BYTES,
             &mut |_base, bytes| {
+                if control.is_cancelled() {
+                    cancelled = true;
+                    return false;
+                }
                 extract_aligned_raw_candidates(
                     bytes,
                     step,
@@ -1296,6 +1710,9 @@ fn extract_legacy_candidates_streaming(
                 true
             },
         )?;
+        if cancelled {
+            return Err(KeyError::ScanCancelled { tested });
+        }
     }
 
     Ok(candidates)
@@ -1608,6 +2025,35 @@ impl ReadOnlyMemoryScanner {
     pub const fn rules(&self) -> &ScanRuleSet {
         &self.rules
     }
+
+    /// 带协作式取消与进度回调执行只读进程内存扫 Key。
+    pub fn acquire_verified_keyset_with_control(
+        &self,
+        request: &KeyRequest,
+        control: &ScanControl<'_>,
+    ) -> Result<KeySet, KeyError> {
+        check_cancelled(control, 0)?;
+        let sources = LiveWin32ScanSource::attach_all(&self.rules)?;
+        let mut last_err = None;
+        for source in sources {
+            check_cancelled(control, 0)?;
+            match scan_with_source_controlled(
+                &source,
+                &self.rules,
+                request.effective_db_storage_dir(),
+                request.preferred_sample_db(),
+                &request.target_dbs,
+                control,
+            ) {
+                Ok(outcome) => return Ok(outcome.key_set),
+                Err(err @ KeyError::ScanCancelled { .. }) => return Err(err),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| KeyError::ScanNotFound {
+            detail: "未在任何已加载目标模块的进程中定位到可通过首页校验的密钥".to_owned(),
+        }))
+    }
 }
 
 impl KeyProvider for ReadOnlyMemoryScanner {
@@ -1616,23 +2062,7 @@ impl KeyProvider for ReadOnlyMemoryScanner {
     }
 
     fn acquire_verified_keyset(&self, request: &KeyRequest) -> Result<KeySet, KeyError> {
-        let sources = LiveWin32ScanSource::attach_all(&self.rules)?;
-        let mut last_err = None;
-        for source in sources {
-            match scan_with_source(
-                &source,
-                &self.rules,
-                request.effective_db_storage_dir(),
-                request.preferred_sample_db(),
-                &request.target_dbs,
-            ) {
-                Ok(outcome) => return Ok(outcome.key_set),
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| KeyError::ScanNotFound {
-            detail: "未在任何已加载目标模块的进程中定位到可通过首页校验的密钥".to_owned(),
-        }))
+        self.acquire_verified_keyset_with_control(request, &ScanControl::noop())
     }
 }
 

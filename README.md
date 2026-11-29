@@ -80,7 +80,7 @@ flowchart LR
 | 阶段 | 核心目标 | 当前状态 |
 | :--- | :--- | :--- |
 | **M0 核心底座** | 数据库并行解密、分级密钥获取、分片消息读取、离线媒体解码与 CI 门禁 | 6 个切片已归档（`add-db-decrypt`、`fix-v42-key` 含未实测留痕） |
-| **M1 桌面壳层** | Tauri v2 + React 宿主骨架（[`init-tauri-shell`](./openspec/changes/archive/2026-11-29-init-tauri-shell/proposal.md)）、初始化引导与离线目录导入 | 进行中（`init-tauri-shell` 已归档，待推进 `add-setup-wizard`） |
+| **M1 桌面壳层** | Tauri v2 + React 宿主骨架（[`init-tauri-shell`](./openspec/changes/archive/2026-11-29-init-tauri-shell/proposal.md)）、初始化引导与离线目录导入（[`add-setup-wizard`](./openspec/changes/add-setup-wizard/proposal.md)） | 进行中（`init-tauri-shell` 已归档，`add-setup-wizard` 进行中） |
 | **M2 浏览检索** | 三栏聊天浏览器、独立全文检索与日常一键增量刷新 | 规划中 |
 | **M3 离线导出** | `file://` 分片 HTML 导出（媒体去重）与 Markdown / 游标 JSON 导出 | 规划中 |
 | **M4 构建更新** | CI 集成裁剪版 LGPL `ffmpeg`、签名自动更新与 Windows 安装包/便携版打包 | 规划中 |
