@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cpu,
   FolderCog,
+  FolderOpen,
   KeyRound,
   MessageSquare,
   Monitor,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { SetupWizardPanel } from "@/components/SetupWizardPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,6 +41,7 @@ import {
   getDefaultWorkspaceDir,
   isDesktopHost,
   loadGlobalConfig,
+  pickDirectory,
   saveGlobalConfig,
   type ThemePreference,
   validateProxyUrlInput,
@@ -73,6 +76,12 @@ const PRIMARY_NAV: NavItem[] = [
     stage: "M1 已就绪",
   },
   {
+    id: "wizard",
+    label: "引导与账号",
+    icon: KeyRound,
+    stage: "M1 已就绪",
+  },
+  {
     id: "capabilities",
     label: "M0 核心底座状态",
     icon: Cpu,
@@ -81,20 +90,6 @@ const PRIMARY_NAV: NavItem[] = [
 ];
 
 const PLANNED_NAV: NavItem[] = [
-  {
-    id: "wizard",
-    label: "引导与账号",
-    icon: KeyRound,
-    stage: "M1 规划中",
-    slice: "add-setup-wizard",
-    placeholderSummary:
-      "引导初始化界面、本机多账号切换、手动指定离线 xwechat_files 目录与密钥导入诊断。",
-    placeholderScope: [
-      "仅以 0x0410 只读权限扫描进程或加载外部 KeyProvider",
-      "支持离线目录 + 手填密钥导入，不修改源数据目录",
-      "将在下一切片 add-setup-wizard 中接入 core-key 与 core-crypto",
-    ],
-  },
   {
     id: "chat",
     label: "聊天浏览",
@@ -276,6 +271,24 @@ export default function App() {
     }
   };
 
+  const handleAccountActivated = useCallback(
+    async (updatedConfig?: GlobalConfig) => {
+      try {
+        const [status, latestConfig] = await Promise.all([
+          getAppShellStatus(),
+          updatedConfig ? Promise.resolve(updatedConfig) : loadGlobalConfig(),
+        ]);
+        setShellStatus(status);
+        setSavedConfig(latestConfig);
+        setDraftConfig(latestConfig);
+        setProxyInput(normalizeProxyInput(latestConfig.proxy_url));
+      } catch (err) {
+        setLoadError(formatIpcError(err));
+      }
+    },
+    [],
+  );
+
   const handleUseDefaultWorkspace = async () => {
     if (!draftConfig) {
       return;
@@ -291,6 +304,30 @@ export default function App() {
       setSaveFeedback({
         type: "error",
         message: `读取默认工作目录失败：${formatIpcError(err)}`,
+      });
+    }
+  };
+
+  const handlePickWorkspaceDir = async () => {
+    if (!draftConfig) {
+      return;
+    }
+    setSaveFeedback(null);
+    try {
+      const picked = await pickDirectory(
+        "选择 MemoTrace 独立工作目录",
+        draftConfig.workspace_dir,
+      );
+      if (picked) {
+        setDraftConfig({
+          ...draftConfig,
+          workspace_dir: picked,
+        });
+      }
+    } catch (err) {
+      setSaveFeedback({
+        type: "error",
+        message: formatIpcError(err),
       });
     }
   };
@@ -586,20 +623,29 @@ export default function App() {
                           所有解密副本、媒体缓存与检索库统一隔离存放在独立工作目录中。
                         </CardDescription>
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isLoading || isRefreshingStatus}
-                        onClick={() => void refreshShellStatus()}
-                      >
-                        <RefreshCw
-                          className={cn(
-                            "h-3.5 w-3.5",
-                            isRefreshingStatus && "animate-spin",
-                          )}
-                        />
-                        <span>刷新状态</span>
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          size="sm"
+                          onClick={() => setActiveNav("wizard")}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>前往引导与账号</span>
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={isLoading || isRefreshingStatus}
+                          onClick={() => void refreshShellStatus()}
+                        >
+                          <RefreshCw
+                            className={cn(
+                              "h-3.5 w-3.5",
+                              isRefreshingStatus && "animate-spin",
+                            )}
+                          />
+                          <span>刷新状态</span>
+                        </Button>
+                      </div>
                     </div>
                   </CardHeader>
                   <CardContent className="grid gap-3 sm:grid-cols-2">
@@ -609,7 +655,7 @@ export default function App() {
                       </div>
                       <div className="mt-1 font-mono text-xs font-medium">
                         {draftConfig?.active_account_id ??
-                          "未选择（待 M1 引导向导初始化）"}
+                          "未选择（请前往引导与账号初始化）"}
                       </div>
                     </div>
                     <div className="rounded-md border bg-background/60 p-3">
@@ -675,27 +721,39 @@ export default function App() {
                             恢复默认目录
                           </Button>
                         </div>
-                        <Input
-                          id="workspace-dir-input"
-                          className={cn(
-                            "font-mono text-xs",
-                            workspaceValidationError &&
-                              "border-destructive focus-visible:ring-destructive",
-                          )}
-                          placeholder="例如 D:\MemoTrace\workspace"
-                          value={draftConfig?.workspace_dir ?? ""}
-                          disabled={isLoading || !draftConfig}
-                          onChange={(e) => {
-                            if (!draftConfig) {
-                              return;
-                            }
-                            setSaveFeedback(null);
-                            setDraftConfig({
-                              ...draftConfig,
-                              workspace_dir: e.target.value,
-                            });
-                          }}
-                        />
+                        <div className="flex flex-col gap-2 sm:flex-row">
+                          <Input
+                            id="workspace-dir-input"
+                            className={cn(
+                              "font-mono text-xs",
+                              workspaceValidationError &&
+                                "border-destructive focus-visible:ring-destructive",
+                            )}
+                            placeholder="例如 D:\MemoTrace\workspace"
+                            value={draftConfig?.workspace_dir ?? ""}
+                            disabled={isLoading || !draftConfig}
+                            onChange={(e) => {
+                              if (!draftConfig) {
+                                return;
+                              }
+                              setSaveFeedback(null);
+                              setDraftConfig({
+                                ...draftConfig,
+                                workspace_dir: e.target.value,
+                              });
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="shrink-0"
+                            disabled={isLoading || !draftConfig}
+                            onClick={() => void handlePickWorkspaceDir()}
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            <span>选择目录</span>
+                          </Button>
+                        </div>
                         {workspaceValidationError ? (
                           <p className="text-xs text-destructive">
                             {workspaceValidationError}
@@ -868,6 +926,17 @@ export default function App() {
                   </form>
                 </Card>
               </div>
+            )}
+
+            {activeNav === "wizard" && (
+              <SetupWizardPanel
+                activeAccountId={
+                  savedConfig?.active_account_id ??
+                  draftConfig?.active_account_id ??
+                  null
+                }
+                onAccountActivated={handleAccountActivated}
+              />
             )}
 
             {activeNav === "capabilities" && (

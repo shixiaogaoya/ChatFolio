@@ -26,8 +26,8 @@ pub use model::{
 pub use scanner::{
     CandidateKeyEncoding, ConfigCipherRule, InMemoryScanSource, MemoryMarkerRule,
     MemoryRegionSlice, MemoryScanOutcome, MemoryScanSource, PeFeatureHit, PeFeatureRule,
-    PeScanSummary, PeSectionSummary, ReadOnlyMemoryScanner, ScanRuleSet, inspect_pe_bytes,
-    scan_with_source,
+    PeScanSummary, PeSectionSummary, ReadOnlyMemoryScanner, ScanControl, ScanPhase, ScanProgress,
+    ScanRuleSet, inspect_pe_bytes, scan_with_source, scan_with_source_controlled,
 };
 pub use vault::{
     AccountSourceKind, LoadedVault, VaultMetadata, list_vault_accounts, load_and_verify_vault,
