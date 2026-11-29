@@ -17,4 +17,4 @@
 ## 4. 本地全量门禁与远端触发验证
 
 - [x] 4.1 本地运行 `unittest`、`audit_redlines.py`（完整模式与 `--skip-cargo-metadata`）、`openspec validate --all --strict --no-interactive`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `cargo run -p memotrace-cli -- doctor` 全部通过
-- [ ] 4.2 推送至 GitHub 仓库并在远端 GitHub Actions 触发首次 CI 运行，确认 `openspec-and-policy` 与 `rust-windows` 双 Job 均绿色通过
+- [x] 4.2 推送至 GitHub 仓库并在远端 GitHub Actions 触发首次 CI 运行，确认 `openspec-and-policy` 与 `rust-windows` 双 Job 均绿色通过（CI Run #46233427175）
