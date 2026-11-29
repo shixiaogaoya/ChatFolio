@@ -1,0 +1,922 @@
+import {
+  AlertCircle,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  type DetailModalMode,
+  MessageDetailModal,
+} from "@/components/viewer/MessageDetailModal";
+import { MessageStreamPane } from "@/components/viewer/MessageStreamPane";
+import { SessionListPane } from "@/components/viewer/SessionListPane";
+import {
+  getViewerMessageKey,
+  type ViewerMediaLoader,
+  type VoicePlaybackState,
+} from "@/components/viewer/viewerUtils";
+import {
+  type AppError,
+  BlobUrlPool,
+  getContactAvatar,
+  getSessionMessages,
+  getViewerAccountContext,
+  listViewerSessions,
+  MediaLoadQueue,
+  parseAppError,
+  readCachedMedia,
+  type ResolvedMediaDto,
+  resolveViewerImage,
+  resolveViewerVoice,
+  type TimelineCursor,
+  type ViewerAccountContextDto,
+  type ViewerMessageDto,
+  type ViewerSessionDto,
+} from "@/lib/tauri";
+
+export interface ChatViewerWorkspaceProps {
+  activeAccountId: string | null;
+  onNavigateToWizard: () => void;
+}
+
+const MESSAGE_PAGE_SIZE = 25;
+
+const INITIAL_VOICE_STATE: VoicePlaybackState = {
+  activeKey: null,
+  loadingKey: null,
+  isPlaying: false,
+  currentTimeSec: 0,
+  durationSec: 0,
+  errorKey: null,
+  errorMessage: null,
+};
+
+export function ChatViewerWorkspace({
+  activeAccountId,
+  onNavigateToWizard,
+}: ChatViewerWorkspaceProps) {
+  const avatarPool = useMemo(() => new BlobUrlPool(256), []);
+  const messageMediaPool = useMemo(() => new BlobUrlPool(160), []);
+  const mediaQueue = useMemo(() => new MediaLoadQueue(4), []);
+  const missingAvatarsRef = useRef<Set<string>>(new Set());
+  const resolvedMediaCacheRef = useRef<Map<string, ResolvedMediaDto>>(
+    new Map(),
+  );
+  const avatarInFlightRef = useRef<Map<string, Promise<string | null>>>(
+    new Map(),
+  );
+  const imageInFlightRef = useRef<
+    Map<
+      string,
+      Promise<{
+        url: string | null;
+        resolved: ResolvedMediaDto;
+        poolKey: string;
+      } | null>
+    >
+  >(new Map());
+
+  const accountGenRef = useRef(0);
+  const [accountGeneration, setAccountGeneration] = useState(0);
+  const sessionGenRef = useRef(0);
+  const voiceReqSeqRef = useRef(0);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const activeVoiceBlobUrlRef = useRef<string | null>(null);
+
+  const [accountContext, setAccountContext] =
+    useState<ViewerAccountContextDto | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<AppError | null>(null);
+  const [busyBannerError, setBusyBannerError] = useState<AppError | null>(null);
+
+  const [sessions, setSessions] = useState<ViewerSessionDto[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    null,
+  );
+
+  const [messages, setMessages] = useState<ViewerMessageDto[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const nextCursorRef = useRef<TimelineCursor | null>(null);
+  const [isLoadingInitialMessages, setIsLoadingInitialMessages] =
+    useState(false);
+  const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState(false);
+  const [messagesError, setMessagesError] = useState<AppError | null>(null);
+
+  const [voiceState, setVoiceState] =
+    useState<VoicePlaybackState>(INITIAL_VOICE_STATE);
+  const [detailModal, setDetailModal] = useState<{
+    message: ViewerMessageDto;
+    mode: DetailModalMode;
+  } | null>(null);
+
+  const stopAndCleanupVoice = useCallback(() => {
+    voiceReqSeqRef.current += 1;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    if (activeVoiceBlobUrlRef.current) {
+      URL.revokeObjectURL(activeVoiceBlobUrlRef.current);
+      activeVoiceBlobUrlRef.current = null;
+    }
+    setVoiceState(INITIAL_VOICE_STATE);
+  }, []);
+
+  // 初始化单实例 HTMLAudioElement 并在卸载时清理全部资源
+  useEffect(() => {
+    const audio = new Audio();
+    audioRef.current = audio;
+
+    const handleEnded = () => {
+      setVoiceState((prev) => ({
+        ...prev,
+        isPlaying: false,
+        currentTimeSec: 0,
+      }));
+    };
+    const handleTimeUpdate = () => {
+      setVoiceState((prev) => ({
+        ...prev,
+        currentTimeSec: audio.currentTime,
+        durationSec: Number.isFinite(audio.duration) ? audio.duration : 0,
+      }));
+    };
+    const handleError = () => {
+      setVoiceState((prev) => ({
+        ...prev,
+        isPlaying: false,
+        loadingKey: null,
+        errorKey: prev.activeKey,
+        errorMessage: "音频播放失败（WAV 数据异常或当前浏览器不支持）。",
+      }));
+    };
+
+    audio.addEventListener("ended", handleEnded);
+    audio.addEventListener("timeupdate", handleTimeUpdate);
+    audio.addEventListener("error", handleError);
+
+    return () => {
+      audio.removeEventListener("ended", handleEnded);
+      audio.removeEventListener("timeupdate", handleTimeUpdate);
+      audio.removeEventListener("error", handleError);
+      stopAndCleanupVoice();
+      audioRef.current = null;
+      mediaQueue.bumpGeneration();
+      avatarInFlightRef.current.clear();
+      imageInFlightRef.current.clear();
+      avatarPool.clear();
+      messageMediaPool.clear();
+    };
+  }, [avatarPool, mediaQueue, messageMediaPool, stopAndCleanupVoice]);
+
+  const handleAccountBusy = useCallback((err: AppError) => {
+    setBusyBannerError(err);
+  }, []);
+
+  const loadContextAndSessions = useCallback(async () => {
+    const capturedAccGen = accountGenRef.current;
+    setContextLoading(true);
+    setContextError(null);
+    setBusyBannerError(null);
+
+    if (!activeAccountId) {
+      setAccountContext(null);
+      setSessions([]);
+      setSelectedSessionId(null);
+      setMessages([]);
+      setContextLoading(false);
+      return;
+    }
+
+    try {
+      const ctx = await getViewerAccountContext();
+      if (capturedAccGen !== accountGenRef.current) {
+        return;
+      }
+      setAccountContext(ctx);
+      setSessionsLoading(true);
+      const list = await listViewerSessions(null);
+      if (capturedAccGen !== accountGenRef.current) {
+        return;
+      }
+      setSessions(list);
+      setSelectedSessionId((prev) => {
+        if (prev && list.some((item) => item.session_id === prev)) {
+          return prev;
+        }
+        return list[0]?.session_id ?? null;
+      });
+    } catch (err) {
+      if (capturedAccGen !== accountGenRef.current) {
+        return;
+      }
+      const parsed = parseAppError(err);
+      setContextError(parsed);
+      if (parsed.code === "ACCOUNT_BUSY") {
+        setBusyBannerError(parsed);
+      }
+    } finally {
+      if (capturedAccGen === accountGenRef.current) {
+        setContextLoading(false);
+        setSessionsLoading(false);
+      }
+    }
+  }, [activeAccountId]);
+
+  // 账号切换时重置全部缓存、代际、Blob URL 池与音频
+  useEffect(() => {
+    const nextGen = mediaQueue.bumpGeneration();
+    accountGenRef.current = nextGen;
+    setAccountGeneration(nextGen);
+    sessionGenRef.current += 1;
+
+    avatarInFlightRef.current.clear();
+    imageInFlightRef.current.clear();
+    avatarPool.clear();
+    messageMediaPool.clear();
+    missingAvatarsRef.current.clear();
+    resolvedMediaCacheRef.current.clear();
+    stopAndCleanupVoice();
+    setDetailModal(null);
+    setSelectedSessionId(null);
+    setMessages([]);
+    nextCursorRef.current = null;
+    setHasMore(false);
+
+    void loadContextAndSessions();
+  }, [
+    activeAccountId,
+    avatarPool,
+    loadContextAndSessions,
+    mediaQueue,
+    messageMediaPool,
+    stopAndCleanupVoice,
+  ]);
+
+  const loadInitialSessionMessages = useCallback(
+    async (sessionId: string) => {
+      const capturedAccGen = accountGenRef.current;
+      const capturedSessionGen = sessionGenRef.current;
+      setIsLoadingInitialMessages(true);
+      setMessagesError(null);
+      setMessages([]);
+      nextCursorRef.current = null;
+      setHasMore(false);
+
+      try {
+        const page = await getSessionMessages({
+          session_id: sessionId,
+          before: null,
+          limit: MESSAGE_PAGE_SIZE,
+        });
+        if (
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        const chronological = [...page.messages].reverse();
+        setMessages(chronological);
+        nextCursorRef.current = page.next_cursor;
+        setHasMore(page.has_more);
+      } catch (err) {
+        if (
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        const parsed = parseAppError(err);
+        setMessagesError(parsed);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          setBusyBannerError(parsed);
+        }
+      } finally {
+        if (
+          capturedAccGen === accountGenRef.current &&
+          capturedSessionGen === sessionGenRef.current
+        ) {
+          setIsLoadingInitialMessages(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // 切换会话时回收旧会话媒体 Blob URL、丢弃过期请求并停止音频播放
+  useEffect(() => {
+    sessionGenRef.current += 1;
+    imageInFlightRef.current.clear();
+    messageMediaPool.clear();
+    stopAndCleanupVoice();
+    setDetailModal(null);
+
+    if (!selectedSessionId || !accountContext) {
+      setMessages([]);
+      nextCursorRef.current = null;
+      setHasMore(false);
+      setMessagesError(null);
+      return;
+    }
+
+    void loadInitialSessionMessages(selectedSessionId);
+  }, [
+    selectedSessionId,
+    accountContext,
+    messageMediaPool,
+    stopAndCleanupVoice,
+    loadInitialSessionMessages,
+  ]);
+
+  const handleLoadOlderMessages = useCallback(async (): Promise<boolean> => {
+    if (!selectedSessionId || !hasMore || !nextCursorRef.current) {
+      return false;
+    }
+    const capturedAccGen = accountGenRef.current;
+    const capturedSessionGen = sessionGenRef.current;
+    setIsLoadingOlderMessages(true);
+    setMessagesError(null);
+
+    try {
+      const page = await getSessionMessages({
+        session_id: selectedSessionId,
+        before: nextCursorRef.current,
+        limit: MESSAGE_PAGE_SIZE,
+      });
+      if (
+        capturedAccGen !== accountGenRef.current ||
+        capturedSessionGen !== sessionGenRef.current
+      ) {
+        return false;
+      }
+
+      const olderChrono = [...page.messages].reverse();
+      setMessages((prev) => {
+        if (olderChrono.length === 0) {
+          return prev;
+        }
+        const existingKeys = new Set(prev.map(getViewerMessageKey));
+        const uniqueOlder = olderChrono.filter(
+          (item) => !existingKeys.has(getViewerMessageKey(item)),
+        );
+        return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
+      });
+      nextCursorRef.current = page.next_cursor;
+      setHasMore(page.has_more);
+      return olderChrono.length > 0;
+    } catch (err) {
+      if (
+        capturedAccGen === accountGenRef.current &&
+        capturedSessionGen === sessionGenRef.current
+      ) {
+        const parsed = parseAppError(err);
+        setMessagesError(parsed);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          setBusyBannerError(parsed);
+        }
+      }
+      return false;
+    } finally {
+      if (
+        capturedAccGen === accountGenRef.current &&
+        capturedSessionGen === sessionGenRef.current
+      ) {
+        setIsLoadingOlderMessages(false);
+      }
+    }
+  }, [selectedSessionId, hasMore]);
+
+  const handleRefreshSessions = useCallback(async () => {
+    const capturedAccGen = accountGenRef.current;
+    setSessionsLoading(true);
+    setBusyBannerError(null);
+    try {
+      const list = await listViewerSessions(null);
+      if (capturedAccGen !== accountGenRef.current) {
+        return;
+      }
+      setSessions(list);
+    } catch (err) {
+      if (capturedAccGen !== accountGenRef.current) {
+        return;
+      }
+      const parsed = parseAppError(err);
+      if (parsed.code === "ACCOUNT_BUSY") {
+        setBusyBannerError(parsed);
+      }
+    } finally {
+      if (capturedAccGen === accountGenRef.current) {
+        setSessionsLoading(false);
+      }
+    }
+  }, []);
+
+  const mediaLoader = useMemo<ViewerMediaLoader>(
+    () => ({
+      loadImageUrl: async ({
+        md5,
+        localFileStem,
+        timestamp,
+        sessionId,
+        kind,
+        variant,
+      }) => {
+        const lookupKey = md5 || localFileStem;
+        if (!lookupKey) {
+          return null;
+        }
+        const cacheMapKey = `${kind}:${variant}:${lookupKey}`;
+        const poolKey = `${kind}:${variant}:${lookupKey}`;
+        const cachedResolved = resolvedMediaCacheRef.current.get(cacheMapKey);
+        const existingUrl = messageMediaPool.get(poolKey);
+        if (cachedResolved && (existingUrl || !cachedResolved.cache_key)) {
+          return {
+            url: existingUrl ?? null,
+            resolved: cachedResolved,
+            poolKey,
+          };
+        }
+
+        const capturedAccGen = accountGenRef.current;
+        const capturedSessionGen = sessionGenRef.current;
+        const inFlightKey = `${capturedAccGen}:${capturedSessionGen}:${kind}:${variant}:${lookupKey}`;
+        const pending = imageInFlightRef.current.get(inFlightKey);
+        if (pending) {
+          return pending;
+        }
+
+        const checkSharedStale = () =>
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current;
+
+        const taskPromise = (async () => {
+          const outcome = await mediaQueue.enqueue(
+            capturedAccGen,
+            async () => {
+              const resolved =
+                resolvedMediaCacheRef.current.get(cacheMapKey) ??
+                (await resolveViewerImage({
+                  md5,
+                  local_file_stem: localFileStem ?? null,
+                  timestamp: timestamp ?? null,
+                  session_id: sessionId,
+                  kind,
+                  variant,
+                }));
+              if (checkSharedStale()) {
+                return null;
+              }
+              resolvedMediaCacheRef.current.set(cacheMapKey, resolved);
+
+              if (!resolved.cache_key) {
+                return { url: null, resolved, poolKey };
+              }
+              const pooled = messageMediaPool.get(poolKey);
+              if (pooled) {
+                return { url: pooled, resolved, poolKey };
+              }
+              const bytes = await readCachedMedia(resolved.cache_key);
+              if (checkSharedStale()) {
+                return null;
+              }
+              const url = messageMediaPool.setBytes(
+                poolKey,
+                bytes,
+                resolved.mime_type || "image/png",
+              );
+              return { url, resolved, poolKey };
+            },
+            checkSharedStale,
+          );
+
+          if (outcome.stale || !outcome.value) {
+            return null;
+          }
+          return outcome.value;
+        })().finally(() => {
+          if (imageInFlightRef.current.get(inFlightKey) === taskPromise) {
+            imageInFlightRef.current.delete(inFlightKey);
+          }
+        });
+
+        imageInFlightRef.current.set(inFlightKey, taskPromise);
+        return taskPromise;
+      },
+
+      loadAvatarUrl: async ({ username }) => {
+        const existing = avatarPool.get(username);
+        if (existing) {
+          return existing;
+        }
+        if (missingAvatarsRef.current.has(username)) {
+          return null;
+        }
+        const capturedAccGen = accountGenRef.current;
+        const inFlightKey = `${capturedAccGen}:${username}`;
+        const pending = avatarInFlightRef.current.get(inFlightKey);
+        if (pending) {
+          return pending;
+        }
+
+        const taskPromise = (async () => {
+          const outcome = await mediaQueue.enqueue(
+            capturedAccGen,
+            async () => {
+              const res = await getContactAvatar(username);
+              if (capturedAccGen !== accountGenRef.current) {
+                return null;
+              }
+              return avatarPool.setBytes(username, res.bytes, res.mimeType);
+            },
+            () => capturedAccGen !== accountGenRef.current,
+          );
+          if (outcome.stale) {
+            return null;
+          }
+          return outcome.value;
+        })()
+          .catch((err: unknown) => {
+            if (capturedAccGen !== accountGenRef.current) {
+              return null;
+            }
+            const parsed = parseAppError(err);
+            if (parsed.code === "ACCOUNT_BUSY") {
+              throw err;
+            }
+            missingAvatarsRef.current.add(username);
+            return null;
+          })
+          .finally(() => {
+            if (avatarInFlightRef.current.get(inFlightKey) === taskPromise) {
+              avatarInFlightRef.current.delete(inFlightKey);
+            }
+          });
+
+        avatarInFlightRef.current.set(inFlightKey, taskPromise);
+        return taskPromise;
+      },
+
+      retainImage: (poolKey: string) => {
+        messageMediaPool.retain(poolKey);
+      },
+
+      releaseImage: (poolKey: string) => {
+        messageMediaPool.release(poolKey);
+      },
+    }),
+    [avatarPool, mediaQueue, messageMediaPool],
+  );
+
+  const handleToggleVoice = useCallback(
+    async (msg: ViewerMessageDto) => {
+      if (msg.content.type !== "voice") {
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio) {
+        return;
+      }
+      const msgKey = getViewerMessageKey(msg);
+
+      if (voiceState.activeKey === msgKey && activeVoiceBlobUrlRef.current) {
+        if (voiceState.isPlaying) {
+          audio.pause();
+          setVoiceState((prev) => ({ ...prev, isPlaying: false }));
+        } else {
+          try {
+            await audio.play();
+            setVoiceState((prev) => ({
+              ...prev,
+              isPlaying: true,
+              errorKey: null,
+              errorMessage: null,
+            }));
+          } catch {
+            setVoiceState((prev) => ({
+              ...prev,
+              isPlaying: false,
+              errorKey: msgKey,
+              errorMessage: "无法恢复音频播放。",
+            }));
+          }
+        }
+        return;
+      }
+
+      // 切换语音：立即停止前一条并释放旧 Blob URL
+      stopAndCleanupVoice();
+      const reqSeq = ++voiceReqSeqRef.current;
+      const capturedAccGen = accountGenRef.current;
+      const capturedSessionGen = sessionGenRef.current;
+
+      setVoiceState({
+        ...INITIAL_VOICE_STATE,
+        activeKey: msgKey,
+        loadingKey: msgKey,
+      });
+
+      try {
+        const resolved = await resolveViewerVoice({
+          session_id: msg.session_id,
+          local_id: msg.local_id,
+          server_id: msg.server_id,
+          client_msg_id: msg.content.client_msg_id,
+        });
+        if (
+          reqSeq !== voiceReqSeqRef.current ||
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        if (!resolved.cache_key) {
+          setVoiceState({
+            ...INITIAL_VOICE_STATE,
+            activeKey: msgKey,
+            errorKey: msgKey,
+            errorMessage:
+              resolved.fallback_reason || "本地未找到可用语音 SILK 数据。",
+          });
+          return;
+        }
+
+        const bytes = await readCachedMedia(resolved.cache_key);
+        if (
+          reqSeq !== voiceReqSeqRef.current ||
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+
+        const blob = new Blob([bytes], {
+          type: resolved.mime_type || "audio/wav",
+        });
+        const url = URL.createObjectURL(blob);
+        activeVoiceBlobUrlRef.current = url;
+        audio.src = url;
+        await audio.play();
+
+        if (
+          reqSeq !== voiceReqSeqRef.current ||
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          stopAndCleanupVoice();
+          return;
+        }
+
+        setVoiceState({
+          activeKey: msgKey,
+          loadingKey: null,
+          isPlaying: true,
+          currentTimeSec: 0,
+          durationSec: Number.isFinite(audio.duration) ? audio.duration : 0,
+          errorKey: null,
+          errorMessage: null,
+        });
+      } catch (err) {
+        if (reqSeq !== voiceReqSeqRef.current) {
+          return;
+        }
+        const parsed = parseAppError(err);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          setBusyBannerError(parsed);
+        }
+        setVoiceState({
+          ...INITIAL_VOICE_STATE,
+          activeKey: msgKey,
+          errorKey: msgKey,
+          errorMessage: `[${parsed.code}] ${parsed.message}`,
+        });
+      }
+    },
+    [stopAndCleanupVoice, voiceState.activeKey, voiceState.isPlaying],
+  );
+
+  const selectedSession = useMemo(
+    () => sessions.find((item) => item.session_id === selectedSessionId) ?? null,
+    [sessions, selectedSessionId],
+  );
+
+  // 无激活账号或明文数据库缺失空态
+  if (
+    !activeAccountId ||
+    contextError?.code === "ACCOUNT_NOT_ACTIVE" ||
+    contextError?.code === "DECRYPTED_DB_MISSING"
+  ) {
+    const isMissingDb = contextError?.code === "DECRYPTED_DB_MISSING";
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <Card className="w-full max-w-lg">
+          <CardHeader>
+            <div className="flex items-center gap-2.5">
+              <KeyRound className="h-5 w-5 text-primary" />
+              <CardTitle>
+                {isMissingDb
+                  ? "当前账号尚未生成明文数据库"
+                  : "尚未激活可浏览账号"}
+              </CardTitle>
+            </div>
+            <CardDescription>
+              {contextError?.message ||
+                "请先在「引导与账号」中探测或导入密钥，并执行首次并行只读解密。"}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs text-muted-foreground">
+            <p>
+              {contextError?.hint ||
+                "所有解密与媒体解码产物统一保存在独立工作目录中，微信原始目录 xwechat_files 全程保持只读。"}
+            </p>
+          </CardContent>
+          <CardFooter className="justify-between border-t pt-4">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void loadContextAndSessions()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>重新检查</span>
+            </Button>
+            <Button size="sm" onClick={onNavigateToWizard}>
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>前往引导与账号</span>
+            </Button>
+          </CardFooter>
+        </Card>
+      </div>
+    );
+  }
+
+  // 账号忙碌全屏只读拦截（解密/切号期间禁止抢占句柄）
+  if (contextError?.code === "ACCOUNT_BUSY") {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <Card className="w-full max-w-lg border-amber-500/40">
+          <CardHeader>
+            <div className="flex items-center gap-2.5 text-amber-700 dark:text-amber-300">
+              <ShieldAlert className="h-5 w-5" />
+              <CardTitle>当前账号正在解密或切换中</CardTitle>
+            </div>
+            <CardDescription>{contextError.message}</CardDescription>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {contextError.hint ||
+              "为防止 Windows 只读 SQLite 文件句柄冲突，请等待后台解密或账号切换完成后点击重试。"}
+          </CardContent>
+          <CardFooter className="justify-end border-t pt-4">
+            <Button
+              size="sm"
+              onClick={() => void loadContextAndSessions()}
+              disabled={contextLoading}
+            >
+              <RefreshCw
+                className={
+                  contextLoading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"
+                }
+              />
+              <span>重试加载</span>
+            </Button>
+          </CardFooter>
+        </Card>
+      </div>
+    );
+  }
+
+  if (contextError && !accountContext) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <Card className="w-full max-w-lg border-destructive/40">
+          <CardHeader>
+            <div className="flex items-center gap-2.5 text-destructive">
+              <AlertCircle className="h-5 w-5" />
+              <CardTitle>无法打开聊天浏览上下文</CardTitle>
+            </div>
+            <CardDescription>
+              [{contextError.code}] {contextError.message}
+            </CardDescription>
+          </CardHeader>
+          {contextError.hint && (
+            <CardContent className="text-xs text-muted-foreground">
+              {contextError.hint}
+            </CardContent>
+          )}
+          <CardFooter className="justify-between border-t pt-4">
+            <Button variant="outline" size="sm" onClick={onNavigateToWizard}>
+              前往引导与账号
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => void loadContextAndSessions()}
+              disabled={contextLoading}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>重试</span>
+            </Button>
+          </CardFooter>
+        </Card>
+      </div>
+    );
+  }
+
+  if (contextLoading && !accountContext) {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        <span>正在初始化只读浏览上下文...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden">
+      {busyBannerError && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            <span className="truncate font-medium">
+              当前账号正在解密或切换中：{busyBannerError.message}
+            </span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 text-xs"
+            onClick={() => {
+              setBusyBannerError(null);
+              void loadContextAndSessions();
+            }}
+          >
+            <RefreshCw className="h-3 w-3" />
+            <span>重试</span>
+          </Button>
+        </div>
+      )}
+
+      <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden">
+        <SessionListPane
+          sessions={sessions}
+          selectedSessionId={selectedSessionId}
+          searchQuery={searchQuery}
+          isLoading={sessionsLoading}
+          mediaLoader={mediaLoader}
+          avatarPool={avatarPool}
+          missingAvatars={missingAvatarsRef.current}
+          accountGeneration={accountGeneration}
+          onSearchChange={setSearchQuery}
+          onSelectSession={(id) => setSelectedSessionId(id)}
+          onRefreshSessions={() => void handleRefreshSessions()}
+          onAccountBusy={handleAccountBusy}
+        />
+
+        <MessageStreamPane
+          accountContext={accountContext}
+          session={selectedSession}
+          messages={messages}
+          hasMore={hasMore}
+          isLoadingInitial={isLoadingInitialMessages}
+          isLoadingOlder={isLoadingOlderMessages}
+          loadError={messagesError}
+          mediaLoader={mediaLoader}
+          avatarPool={avatarPool}
+          missingAvatars={missingAvatarsRef.current}
+          accountGeneration={accountGeneration}
+          voiceState={voiceState}
+          onLoadOlder={handleLoadOlderMessages}
+          onRefreshSession={() => {
+            if (selectedSessionId) {
+              void loadInitialSessionMessages(selectedSessionId);
+            }
+          }}
+          onToggleVoice={(msg) => void handleToggleVoice(msg)}
+          onOpenDetail={(msg, mode) => setDetailModal({ message: msg, mode })}
+          onAccountBusy={handleAccountBusy}
+        />
+      </div>
+
+      <MessageDetailModal
+        message={detailModal?.message ?? null}
+        mode={detailModal?.mode ?? "meta"}
+        mediaLoader={mediaLoader}
+        onClose={() => setDetailModal(null)}
+        onAccountBusy={handleAccountBusy}
+      />
+    </div>
+  );
+}

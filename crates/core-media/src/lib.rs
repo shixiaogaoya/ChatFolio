@@ -696,4 +696,76 @@ mod tests {
             silk_sample
         );
     }
+
+    #[test]
+    fn read_cached_bytes_enforces_whitelist_mime_and_traversal_guards() {
+        let ws = must_ok(TempDir::new(), "创建媒体缓存测试工作区");
+        let cache = must_ok(
+            AccountMediaCache::open(ws.path(), "wxid_synthetic_viewer"),
+            "打开账号媒体缓存",
+        );
+
+        // 1. 全部 6 种白名单后缀读写与 MIME 映射
+        let cases: [(&str, &str, &[u8]); 6] = [
+            ("jpg", "image/jpeg", b"\xFF\xD8\xFF\xE0jpeg-sample"),
+            ("png", "image/png", b"\x89PNG\r\n\x1A\npng-sample"),
+            ("gif", "image/gif", b"GIF89a-sample"),
+            ("webp", "image/webp", b"RIFF\x10\x00\x00\x00WEBPVP8 "),
+            ("bmp", "image/bmp", b"BMbmp-sample"),
+            ("wav", "audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt "),
+        ];
+        for (ext, expected_mime, payload) in cases {
+            let hash = AccountMediaCache::sha256_hex(payload);
+            let cache_key = format!("{hash}.{ext}");
+            must_ok(
+                fs::write(cache.cached_path_for_hash(&hash, ext), payload),
+                "写入合成缓存样本",
+            );
+            let (read_bytes, mime) =
+                must_ok(cache.read_cached_bytes(&cache_key), "读取合法白名单缓存");
+            assert_eq!(mime, expected_mime);
+            assert_eq!(read_bytes, payload);
+        }
+
+        // 2. 合法格式但文件不存在
+        let missing_key = format!("{}.jpg", "0".repeat(64));
+        assert!(matches!(
+            cache.read_cached_bytes(&missing_key),
+            Err(MediaError::CachedMediaNotFound(_))
+        ));
+
+        // 3. 拦截各类路径穿越、大小写、长度不符、NUL 及非白名单后缀
+        let valid_hash = "a".repeat(64);
+        let upper_hash = "A".repeat(64);
+        let short_hash = "a".repeat(63);
+        let long_hash = "a".repeat(65);
+        let invalid_keys = [
+            String::new(),
+            format!("{valid_hash}.jpeg"),
+            format!("{valid_hash}.bin"),
+            format!("{valid_hash}.txt"),
+            format!("{valid_hash}.JPG"),
+            format!("{valid_hash}.jpg.bak"),
+            format!("{valid_hash}..jpg"),
+            format!("{upper_hash}.jpg"),
+            format!("{short_hash}.jpg"),
+            format!("{long_hash}.jpg"),
+            format!("../{}.jpg", "b".repeat(64)),
+            format!("..\\{}.jpg", "b".repeat(64)),
+            format!("sub/{valid_hash}.png"),
+            format!("sub\\{valid_hash}.png"),
+            format!("{valid_hash}.jpg\0"),
+            format!("{}\0{}.jpg", "a".repeat(31), "b".repeat(32)),
+            format!("{}g.jpg", "a".repeat(63)),
+        ];
+        for bad_key in &invalid_keys {
+            assert!(
+                matches!(
+                    cache.read_cached_bytes(bad_key),
+                    Err(MediaError::InvalidCacheKey(_))
+                ),
+                "非法缓存键 `{bad_key}` 必须被拦截"
+            );
+        }
+    }
 }

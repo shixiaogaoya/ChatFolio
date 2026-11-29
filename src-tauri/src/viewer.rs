@@ -1,0 +1,3964 @@
+//! `add-chat-viewer` 桌面只读聊天浏览状态管理、脱敏 DTO 映射、并发守卫与受控媒体懒解码服务。
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use memotrace_core_crypto::KeySet;
+use memotrace_core_db::{
+    AccountBinding, AccountDb, AttachmentCategory, CardCategory, ContactInfo, ForwardedItem,
+    HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord, TimelineCursor,
+};
+use memotrace_core_key::{
+    VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
+};
+use memotrace_core_media::{
+    AccountMediaCache, DecodeOutcome, V2_HEADER_PREFIX, V2ImageKeySpec, WXAM_HEADER_PREFIX,
+    WxamDecodeOptions, WxamOutputFormat, find_kvcomm_statistic_files, resolve_and_verify_v2_key,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{self, ConfigPaths, GlobalConfig};
+use crate::error::AppError;
+
+/// 后端图片/`WxAM`/`SILK` 解码默认并发上限。
+pub const DEFAULT_DECODE_CONCURRENCY: usize = 3;
+
+/// 单页消息查询最小条数。
+pub const MIN_MESSAGE_PAGE_LIMIT: usize = 1;
+
+/// 单页消息查询最大条数。
+pub const MAX_MESSAGE_PAGE_LIMIT: usize = 200;
+
+const IMAGE_CACHE_EXTENSIONS: &[&str] = &["jpg", "png", "gif", "webp", "bmp"];
+const EMOJI_LOCAL_SUBDIRS: &[&str] = &[
+    "FileStorage/CustomEmotion",
+    "msg/emoji",
+    "FileStorage/Cache",
+];
+const VOICE_LOCAL_SUBDIRS: &[&str] = &[
+    "msg/voice",
+    "FileStorage/Voice",
+    "FileStorage/Audio",
+];
+
+// ---------------------------------------------------------------------------
+// 1. 后端有界解码并发限流器（纯标准库 Mutex + Condvar，无外部依赖）
+// ---------------------------------------------------------------------------
+
+/// 基于 `std::sync::{Mutex, Condvar}` 的有界媒体解码并发限流器。
+#[derive(Clone)]
+pub struct DecodeConcurrencyLimiter {
+    inner: Arc<DecodeLimiterInner>,
+}
+
+struct DecodeLimiterInner {
+    max_permits: usize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+/// `RAII` 媒体解码并发许可守卫，析构时自动归还许可并唤醒等待线程。
+pub struct DecodeConcurrencyGuard {
+    inner: Arc<DecodeLimiterInner>,
+}
+
+impl Default for DecodeConcurrencyLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_DECODE_CONCURRENCY)
+    }
+}
+
+impl DecodeConcurrencyLimiter {
+    /// 构造最大并发数为 `max_permits`（下限为 `1`）的限流器。
+    #[must_use]
+    pub fn new(max_permits: usize) -> Self {
+        Self {
+            inner: Arc::new(DecodeLimiterInner {
+                max_permits: max_permits.max(1),
+                active: Mutex::new(0),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    /// 阻塞直到获得一个解码并发许可并返回 `RAII` 守卫。
+    #[must_use]
+    pub fn acquire(&self) -> DecodeConcurrencyGuard {
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= self.inner.max_permits {
+            active = self
+                .inner
+                .cv
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *active += 1;
+        DecodeConcurrencyGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// 返回当前正在执行中的解码任务数。
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        *self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 返回允许的最大解码并发数。
+    #[must_use]
+    pub fn max_permits(&self) -> usize {
+        self.inner.max_permits
+    }
+}
+
+impl Drop for DecodeConcurrencyGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.inner.cv.notify_one();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 短持锁 ViewerState、按账号 ACCOUNT_BUSY 写锁与在途读排空
+// ---------------------------------------------------------------------------
+
+struct ViewerSession {
+    account_id: String,
+    wxid: String,
+    workspace_dir: PathBuf,
+    db: AccountDb,
+    media_cache: AccountMediaCache,
+    source_account_dir: Option<PathBuf>,
+    ffmpeg_path: Option<PathBuf>,
+    system_kvcomm_roots: Vec<PathBuf>,
+    verified_v2_key: Option<V2ImageKeySpec>,
+    has_vault_v2_key: bool,
+    has_kvcomm_files: bool,
+}
+
+#[derive(Clone)]
+struct SessionHandle {
+    account_id: String,
+    wxid: String,
+    workspace_dir: PathBuf,
+    db: AccountDb,
+    media_cache: AccountMediaCache,
+    source_account_dir: Option<PathBuf>,
+    ffmpeg_path: Option<PathBuf>,
+    system_kvcomm_roots: Vec<PathBuf>,
+    verified_v2_key: Option<V2ImageKeySpec>,
+    has_vault_v2_key: bool,
+    has_kvcomm_files: bool,
+}
+
+impl ViewerSession {
+    fn to_handle(&self) -> SessionHandle {
+        SessionHandle {
+            account_id: self.account_id.clone(),
+            wxid: self.wxid.clone(),
+            workspace_dir: self.workspace_dir.clone(),
+            db: self.db.clone(),
+            media_cache: self.media_cache.clone(),
+            source_account_dir: self.source_account_dir.clone(),
+            ffmpeg_path: self.ffmpeg_path.clone(),
+            system_kvcomm_roots: self.system_kvcomm_roots.clone(),
+            verified_v2_key: self.verified_v2_key.clone(),
+            has_vault_v2_key: self.has_vault_v2_key,
+            has_kvcomm_files: self.has_kvcomm_files,
+        }
+    }
+
+    fn matches(
+        &self,
+        account_id: &str,
+        workspace_dir: &Path,
+        ffmpeg_path: Option<&Path>,
+        system_kvcomm_roots: &[PathBuf],
+    ) -> bool {
+        self.account_id == account_id
+            && self.workspace_dir == workspace_dir
+            && self.ffmpeg_path.as_deref() == ffmpeg_path
+            && self.system_kvcomm_roots == system_kvcomm_roots
+    }
+}
+
+#[derive(Default)]
+struct ViewerStateInner {
+    session: Option<ViewerSession>,
+    busy_accounts: HashSet<String>,
+    active_readers: HashMap<String, usize>,
+}
+
+struct ViewerStateShared {
+    mutex: Mutex<ViewerStateInner>,
+    cv: Condvar,
+}
+
+/// 桌面宿主托管的只读聊天浏览状态（短持锁 + 按账号读写防锁 + 有界媒体解码并发）。
+#[derive(Clone)]
+pub struct ViewerState {
+    shared: Arc<ViewerStateShared>,
+    decode_limiter: DecodeConcurrencyLimiter,
+    custom_system_kvcomm_roots: Option<Vec<PathBuf>>,
+}
+
+impl Default for ViewerState {
+    fn default() -> Self {
+        Self::with_decode_concurrency(DEFAULT_DECODE_CONCURRENCY)
+    }
+}
+
+/// 按账号隔离的只读浏览 `RAII` 守卫（析构时自动递减计数并在归零时唤醒等待写锁）。
+pub struct AccountReadGuard {
+    shared: Arc<ViewerStateShared>,
+    account_id: String,
+}
+
+impl core::fmt::Debug for AccountReadGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AccountReadGuard")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AccountReadGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let became_zero = match guard.active_readers.get_mut(&self.account_id) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.active_readers.remove(&self.account_id);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if became_zero {
+            self.shared.cv.notify_all();
+        }
+    }
+}
+
+/// 按账号隔离的排他写入 `RAII` 守卫（持有期间阻止该账号一切浏览与重入解密，析构自动释放）。
+pub struct AccountWriteGuard {
+    shared: Arc<ViewerStateShared>,
+    account_id: String,
+}
+
+impl core::fmt::Debug for AccountWriteGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AccountWriteGuard")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AccountWriteGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.busy_accounts.remove(&self.account_id);
+        self.shared.cv.notify_all();
+    }
+}
+
+impl ViewerState {
+    /// 构造指定解码并发上限的 [`ViewerState`]。
+    #[must_use]
+    pub fn with_decode_concurrency(max_decode_permits: usize) -> Self {
+        Self {
+            shared: Arc::new(ViewerStateShared {
+                mutex: Mutex::new(ViewerStateInner::default()),
+                cv: Condvar::new(),
+            }),
+            decode_limiter: DecodeConcurrencyLimiter::new(max_decode_permits),
+            custom_system_kvcomm_roots: None,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_system_kvcomm_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            shared: Arc::new(ViewerStateShared {
+                mutex: Mutex::new(ViewerStateInner::default()),
+                cv: Condvar::new(),
+            }),
+            decode_limiter: DecodeConcurrencyLimiter::new(DEFAULT_DECODE_CONCURRENCY),
+            custom_system_kvcomm_roots: Some(roots),
+        }
+    }
+
+    fn resolve_system_kvcomm_roots(&self, allow_system_env: bool) -> Vec<PathBuf> {
+        if let Some(roots) = &self.custom_system_kvcomm_roots {
+            return roots.clone();
+        }
+        if allow_system_env {
+            default_system_xwechat_roots()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, ViewerStateInner> {
+        self.shared
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 获取目标账号的只读守卫；若该账号正在执行解密则返回 `ACCOUNT_BUSY`。
+    pub fn acquire_read_guard(&self, account_id: &str) -> Result<AccountReadGuard, AppError> {
+        let mut guard = self.lock_inner();
+        if guard.busy_accounts.contains(account_id) {
+            return Err(AppError::account_busy());
+        }
+        *guard
+            .active_readers
+            .entry(account_id.to_owned())
+            .or_insert(0) += 1;
+        Ok(AccountReadGuard {
+            shared: Arc::clone(&self.shared),
+            account_id: account_id.to_owned(),
+        })
+    }
+
+    /// 获取目标账号的排他写守卫：
+    /// 1. 若目标账号已忙碌（重入解密），立即返回 `ACCOUNT_BUSY`；
+    /// 2. 标记目标账号忙碌后经 `Condvar` 等待该账号全部在途只读请求归零；
+    /// 3. 显式调用 `AccountDb::close_connections()` 并释放对应 `ViewerSession` 后返回守卫。
+    pub fn acquire_write_guard(&self, account_id: &str) -> Result<AccountWriteGuard, AppError> {
+        let mut guard = self.lock_inner();
+        if guard.busy_accounts.contains(account_id) {
+            return Err(AppError::account_busy());
+        }
+        guard.busy_accounts.insert(account_id.to_owned());
+        // 立刻构造 RAII 守卫，确保后续即使在等待阶段发生意外 unwind 也会清理 busy_accounts。
+        let write_guard = AccountWriteGuard {
+            shared: Arc::clone(&self.shared),
+            account_id: account_id.to_owned(),
+        };
+
+        while guard.active_readers.get(account_id).copied().unwrap_or(0) > 0 {
+            guard = self
+                .shared
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+
+        let old_session = if guard
+            .session
+            .as_ref()
+            .is_some_and(|session| session.account_id == account_id)
+        {
+            guard.session.take()
+        } else {
+            None
+        };
+        drop(guard);
+
+        if let Some(session) = old_session {
+            session.db.close_connections();
+            drop(session);
+        }
+
+        Ok(write_guard)
+    }
+
+    /// 显式失效并关闭当前缓存的 `ViewerSession` 底层只读 `SQLite` 连接。
+    pub fn invalidate_all(&self) {
+        let old_session = {
+            let mut guard = self.lock_inner();
+            guard.session.take()
+        };
+        if let Some(session) = old_session {
+            session.db.close_connections();
+            drop(session);
+        }
+    }
+
+    /// 显式失效并关闭指定账号的 `ViewerSession` 底层只读 `SQLite` 连接。
+    pub fn invalidate_account(&self, account_id: &str) {
+        let old_session = {
+            let mut guard = self.lock_inner();
+            if guard
+                .session
+                .as_ref()
+                .is_some_and(|session| session.account_id == account_id)
+            {
+                guard.session.take()
+            } else {
+                None
+            }
+        };
+        if let Some(session) = old_session {
+            session.db.close_connections();
+            drop(session);
+        }
+    }
+
+    /// 获取一个受控媒体解码并发许可。
+    #[must_use]
+    pub fn acquire_decode_permit(&self) -> DecodeConcurrencyGuard {
+        self.decode_limiter.acquire()
+    }
+
+    /// 返回解码并发限流器引用（供状态检查与单元测试使用）。
+    #[must_use]
+    pub const fn decode_limiter(&self) -> &DecodeConcurrencyLimiter {
+        &self.decode_limiter
+    }
+
+    /// 短持锁回写通过真实样本验真的 `V2ImageKeySpec` 至当前会话内存缓存。
+    fn cache_verified_v2_key(
+        &self,
+        account_id: &str,
+        workspace_dir: &Path,
+        verified_key: V2ImageKeySpec,
+    ) {
+        if !verified_key.is_sample_verified() {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        if let Some(session) = guard.session.as_mut()
+            && session.account_id == account_id
+            && session.workspace_dir == workspace_dir
+        {
+            session.verified_v2_key = Some(verified_key);
+        }
+    }
+
+    /// 返回当前是否缓存有活跃 `ViewerSession`（主要用于单元测试验证句柄释放）。
+    #[must_use]
+    pub fn has_cached_session(&self) -> bool {
+        self.lock_inner().session.is_some()
+    }
+
+    /// 返回目标账号当前的在途只读请求计数。
+    #[must_use]
+    pub fn active_reader_count(&self, account_id: &str) -> usize {
+        self.lock_inner()
+            .active_readers
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 返回目标账号当前是否处于写入忙碌状态。
+    #[must_use]
+    pub fn is_account_busy(&self, account_id: &str) -> bool {
+        self.lock_inner().busy_accounts.contains(account_id)
+    }
+}
+
+/// 校验并保存 `GlobalConfig`（保持 `Result<GlobalConfig, String>` 既有签名兼容），
+/// 并在 `workspace_dir`、`active_account_id` 或 `ffmpeg_path` 发生变化时失效旧 `ViewerSession`。
+pub fn save_global_config_with_viewer(
+    config: GlobalConfig,
+    viewer: &ViewerState,
+) -> Result<GlobalConfig, String> {
+    let paths = config::resolve_config_paths()?;
+    save_global_config_with_paths_and_viewer(&paths, config, viewer)
+}
+
+/// 使用指定 [`ConfigPaths`] 保存 `GlobalConfig` 并在关键配置变更时失效 `ViewerState`。
+pub fn save_global_config_with_paths_and_viewer(
+    paths: &ConfigPaths,
+    config: GlobalConfig,
+    viewer: &ViewerState,
+) -> Result<GlobalConfig, String> {
+    let previous = config::load_global_config_with_paths(paths).ok();
+    let saved = config::save_global_config_with_paths(paths, config)?;
+    let should_invalidate = previous.as_ref().is_none_or(|old| {
+        old.workspace_dir != saved.workspace_dir
+            || old.active_account_id != saved.active_account_id
+            || old.ffmpeg_path != saved.ffmpeg_path
+    });
+    if should_invalidate {
+        viewer.invalidate_all();
+    }
+    Ok(saved)
+}
+
+// ---------------------------------------------------------------------------
+// 3. 前端浏览与受控媒体 IPC DTO（与 design.md 和 src/lib/tauri.ts 1:1 严格对齐）
+// ---------------------------------------------------------------------------
+
+/// 当前激活账号浏览上下文摘要 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ViewerAccountContextDto {
+    pub account_id: String,
+    pub wxid: String,
+    pub display_name: String,
+    pub message_shard_count: usize,
+    pub has_session_db: bool,
+    pub has_contact_db: bool,
+    pub has_head_image_db: bool,
+    pub has_hardlink_db: bool,
+    pub has_media_shards: bool,
+    pub has_v2_media_key: bool,
+    pub has_ffmpeg_configured: bool,
+}
+
+/// 聊天会话列表条目 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerSessionDto {
+    pub session_id: String,
+    pub title: String,
+    pub is_group: bool,
+    pub last_timestamp: i64,
+    pub last_message_preview: Option<String>,
+    pub has_avatar: bool,
+}
+
+/// 倒序分页查询会话消息入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct GetSessionMessagesInput {
+    pub session_id: String,
+    pub before: Option<TimelineCursor>,
+    pub limit: usize,
+}
+
+/// 只读信息卡片类别（与前端 `ViewerInfoCardCategory` 严格对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerInfoCardCategory {
+    RedPacket,
+    Transfer,
+    Call,
+    Location,
+    MiniProgram,
+    Link,
+    File,
+    Emoji,
+    Unknown,
+}
+
+impl From<CardCategory> for ViewerInfoCardCategory {
+    fn from(value: CardCategory) -> Self {
+        match value {
+            CardCategory::RedPacket => Self::RedPacket,
+            CardCategory::Transfer => Self::Transfer,
+            CardCategory::Call => Self::Call,
+            CardCategory::Location => Self::Location,
+            CardCategory::MiniProgram => Self::MiniProgram,
+            CardCategory::Link => Self::Link,
+            CardCategory::File => Self::File,
+            CardCategory::Emoji => Self::Emoji,
+            CardCategory::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// 脱敏只读信息卡片 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerInfoCardDto {
+    pub category: ViewerInfoCardCategory,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub details: Vec<(String, String)>,
+}
+
+impl From<InfoCard> for ViewerInfoCardDto {
+    fn from(card: InfoCard) -> Self {
+        Self {
+            category: card.category.into(),
+            title: card.title,
+            subtitle: card.subtitle,
+            details: card.details,
+        }
+    }
+}
+
+/// 前端统一消息种类枚举（与 `ViewerMessageKind` 16 分支严格对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerMessageKind {
+    Text,
+    Image,
+    Voice,
+    Video,
+    File,
+    Link,
+    Quote,
+    MergedForward,
+    System,
+    Emoji,
+    RedPacket,
+    Transfer,
+    Call,
+    Location,
+    MiniProgram,
+    Unknown,
+}
+
+impl From<MessageKind> for ViewerMessageKind {
+    fn from(value: MessageKind) -> Self {
+        match value {
+            MessageKind::Text => Self::Text,
+            MessageKind::Image => Self::Image,
+            MessageKind::Voice => Self::Voice,
+            MessageKind::Video => Self::Video,
+            MessageKind::File => Self::File,
+            MessageKind::Link => Self::Link,
+            MessageKind::Quote => Self::Quote,
+            MessageKind::MergedForward => Self::MergedForward,
+            MessageKind::System => Self::System,
+            MessageKind::Emoji => Self::Emoji,
+            MessageKind::RedPacket => Self::RedPacket,
+            MessageKind::Transfer => Self::Transfer,
+            MessageKind::Call => Self::Call,
+            MessageKind::Location => Self::Location,
+            MessageKind::MiniProgram => Self::MiniProgram,
+            MessageKind::Unknown(_) => Self::Unknown,
+        }
+    }
+}
+
+/// 合并转发递归子消息 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerForwardedItemDto {
+    pub sender_name: String,
+    pub timestamp_label: String,
+    pub data_type: i32,
+    pub kind: ViewerMessageKind,
+    pub summary: String,
+    pub children: Vec<ViewerForwardedItemDto>,
+}
+
+impl From<ForwardedItem> for ViewerForwardedItemDto {
+    fn from(item: ForwardedItem) -> Self {
+        Self {
+            sender_name: item.sender_name,
+            timestamp_label: item.timestamp_label,
+            data_type: item.data_type,
+            kind: item.kind.into(),
+            summary: item.summary,
+            children: item.children.into_iter().map(Self::from).collect(),
+        }
+    }
+}
+
+/// 内部标签（`type`）16 分支脱敏消息内容 DTO，彻底剥离 `ParsedContent::Image.aes_key`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ViewerMessageContentDto {
+    Text {
+        text: String,
+    },
+    Image {
+        md5: Option<String>,
+        local_file_stem: Option<String>,
+        length: Option<u64>,
+        thumb_length: Option<u64>,
+    },
+    Voice {
+        length_ms: Option<u64>,
+        voice_format: Option<i32>,
+        client_msg_id: Option<String>,
+    },
+    Video {
+        md5: Option<String>,
+        length: Option<u64>,
+        play_length_sec: Option<u64>,
+        thumb_length: Option<u64>,
+    },
+    File {
+        file_name: String,
+        size_bytes: Option<u64>,
+        ext: Option<String>,
+        md5: Option<String>,
+    },
+    Link {
+        title: String,
+        description: Option<String>,
+        url: Option<String>,
+        source_name: Option<String>,
+        card: ViewerInfoCardDto,
+    },
+    Quote {
+        text: String,
+        quoted_sender: Option<String>,
+        quoted_content: String,
+        quoted_server_id: Option<i64>,
+        quoted_type: Option<i32>,
+    },
+    MergedForward {
+        title: String,
+        items: Vec<ViewerForwardedItemDto>,
+        truncated_by_depth: bool,
+    },
+    System {
+        text: String,
+    },
+    Emoji {
+        md5: Option<String>,
+        product_id: Option<String>,
+        local_cache_key: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        card: ViewerInfoCardDto,
+    },
+    RedPacket {
+        card: ViewerInfoCardDto,
+    },
+    Transfer {
+        card: ViewerInfoCardDto,
+    },
+    Call {
+        card: ViewerInfoCardDto,
+    },
+    Location {
+        card: ViewerInfoCardDto,
+    },
+    MiniProgram {
+        card: ViewerInfoCardDto,
+    },
+    Unknown {
+        raw_type: i32,
+        summary: String,
+    },
+}
+
+/// 面向前端的脱敏单条富消息 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerMessageDto {
+    pub local_id: i64,
+    pub server_id: i64,
+    pub session_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub is_self: bool,
+    pub timestamp: i64,
+    pub text: String,
+    pub shard: String,
+    pub raw_type: i32,
+    pub full_local_type: i64,
+    pub compress_flag: i32,
+    pub was_zstd_compressed: bool,
+    pub content: ViewerMessageContentDto,
+}
+
+/// 脱敏会话时间线分页响应 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerMessagePageDto {
+    pub messages: Vec<ViewerMessageDto>,
+    pub next_cursor: Option<TimelineCursor>,
+    pub has_more: bool,
+}
+
+/// 附件类别 DTO（与前端 `AttachmentMetaDto.category` 对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentMetaCategory {
+    Image,
+    Video,
+    File,
+    Other,
+}
+
+impl From<AttachmentCategory> for AttachmentMetaCategory {
+    fn from(value: AttachmentCategory) -> Self {
+        match value {
+            AttachmentCategory::Image => Self::Image,
+            AttachmentCategory::Video => Self::Video,
+            AttachmentCategory::File => Self::File,
+            AttachmentCategory::Other => Self::Other,
+        }
+    }
+}
+
+/// 附件元数据 DTO（绝不向前端暴露可任意读取的磁盘绝对路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttachmentMetaDto {
+    pub md5: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub file_size: Option<u64>,
+    pub exists_locally: bool,
+    pub category: AttachmentMetaCategory,
+}
+
+impl From<HardlinkAttachment> for AttachmentMetaDto {
+    fn from(att: HardlinkAttachment) -> Self {
+        Self {
+            md5: att.md5,
+            file_name: att.file_name,
+            relative_path: att.relative_path,
+            file_size: att.file_size,
+            exists_locally: att.exists_locally,
+            category: att.category.into(),
+        }
+    }
+}
+
+/// 图片/`Emoji` 请求种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerImageKind {
+    Image,
+    Emoji,
+}
+
+/// 图片请求清晰度变体：消息流默认 `"thumb"`，大图预览升级 `"original"`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerImageVariant {
+    Thumb,
+    Original,
+}
+
+/// 图片/`Emoji` 懒解码入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveViewerImageInput {
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub local_file_stem: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    pub session_id: String,
+    pub kind: ViewerImageKind,
+    pub variant: ViewerImageVariant,
+}
+
+/// 语音按需转 `WAV` 入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveViewerVoiceInput {
+    pub session_id: String,
+    pub local_id: i64,
+    pub server_id: i64,
+    pub client_msg_id: Option<String>,
+}
+
+/// 媒体解析结果状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedMediaStatus {
+    Decoded,
+    FallbackThumbnail,
+    NotFound,
+}
+
+/// 受控媒体按需解码结果 DTO（仅返回账号缓存键，不暴露磁盘绝对路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedMediaDto {
+    pub status: ResolvedMediaStatus,
+    pub cache_key: Option<String>,
+    pub mime_type: Option<String>,
+    pub cache_hit: bool,
+    pub fallback_reason: Option<String>,
+}
+
+/// 将 `core-db` 的 [`RichMessageRecord`] 转换为剥离 `aes_key` 的 [`ViewerMessageDto`]。
+#[must_use]
+pub fn map_rich_message_to_dto(rich: RichMessageRecord) -> ViewerMessageDto {
+    let raw_type = rich.raw_type;
+    let fallback_text = rich.record.text.clone();
+    let content = map_parsed_content_to_dto(rich.content, raw_type, &fallback_text);
+    let text = match &content {
+        ViewerMessageContentDto::Quote {
+            text: clean_text,
+            quoted_sender,
+            quoted_content,
+            ..
+        } if contains_sensitive_xml_or_key_marker(&rich.record.text) => match quoted_sender {
+            Some(sender) => format!("{clean_text} (引用 {sender}: {quoted_content})"),
+            None => clean_text.clone(),
+        },
+        _ => rich.record.text,
+    };
+
+    ViewerMessageDto {
+        local_id: rich.record.local_id,
+        server_id: rich.record.server_id,
+        session_id: rich.record.session_id,
+        sender_id: rich.record.sender_id,
+        sender_name: rich.record.sender_name,
+        is_self: rich.record.is_self,
+        timestamp: rich.record.timestamp,
+        text,
+        shard: rich.shard,
+        raw_type: rich.raw_type,
+        full_local_type: rich.full_local_type,
+        compress_flag: rich.compress_flag,
+        was_zstd_compressed: rich.was_zstd_compressed,
+        content,
+    }
+}
+
+fn contains_sensitive_xml_or_key_marker(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("<msg")
+        || lower.contains("</msg>")
+        || lower.contains("<?xml")
+        || lower.contains("<appmsg")
+        || lower.contains("aeskey")
+        || lower.contains("cdnthumbaeskey")
+        || lower.contains("aes_key")
+}
+
+fn sanitize_quote_field(raw: String, quoted_type: Option<i32>, is_quoted_body: bool) -> String {
+    if !contains_sensitive_xml_or_key_marker(&raw) {
+        return raw;
+    }
+    if is_quoted_body {
+        match quoted_type {
+            Some(3) => "[图片]".to_owned(),
+            Some(34) => "[语音]".to_owned(),
+            Some(43) => "[视频]".to_owned(),
+            Some(47) => "[表情]".to_owned(),
+            Some(48) => "[位置]".to_owned(),
+            _ => "[引用消息]".to_owned(),
+        }
+    } else {
+        "[引用消息]".to_owned()
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn map_parsed_content_to_dto(
+    content: ParsedContent,
+    raw_type: i32,
+    fallback_text: &str,
+) -> ViewerMessageContentDto {
+    match content {
+        ParsedContent::Text { text } => ViewerMessageContentDto::Text { text },
+        ParsedContent::Image {
+            md5,
+            aes_key: _,
+            length,
+            thumb_length,
+            local_file_stem,
+        } => ViewerMessageContentDto::Image {
+            md5,
+            local_file_stem,
+            length,
+            thumb_length,
+        },
+        ParsedContent::Voice {
+            length_ms,
+            voice_format,
+            client_msg_id,
+        } => ViewerMessageContentDto::Voice {
+            length_ms,
+            voice_format,
+            client_msg_id,
+        },
+        ParsedContent::Video {
+            md5,
+            length,
+            play_length_sec,
+            thumb_length,
+        } => ViewerMessageContentDto::Video {
+            md5,
+            length,
+            play_length_sec,
+            thumb_length,
+        },
+        ParsedContent::File {
+            file_name,
+            size_bytes,
+            ext,
+            md5,
+        } => ViewerMessageContentDto::File {
+            file_name,
+            size_bytes,
+            ext,
+            md5,
+        },
+        ParsedContent::Link {
+            title,
+            description,
+            url,
+            source_name,
+            card,
+        } => ViewerMessageContentDto::Link {
+            title,
+            description,
+            url,
+            source_name,
+            card: card.into(),
+        },
+        ParsedContent::Quote {
+            text,
+            quoted_sender,
+            quoted_content,
+            quoted_server_id,
+            quoted_type,
+        } => ViewerMessageContentDto::Quote {
+            text: sanitize_quote_field(text, quoted_type, false),
+            quoted_sender,
+            quoted_content: sanitize_quote_field(quoted_content, quoted_type, true),
+            quoted_server_id,
+            quoted_type,
+        },
+        ParsedContent::MergedForward {
+            title,
+            items,
+            truncated_by_depth,
+        } => ViewerMessageContentDto::MergedForward {
+            title,
+            items: items.into_iter().map(ViewerForwardedItemDto::from).collect(),
+            truncated_by_depth,
+        },
+        ParsedContent::System { text } => ViewerMessageContentDto::System { text },
+        ParsedContent::Emoji {
+            md5,
+            product_id,
+            local_cache_key,
+            width,
+            height,
+            card,
+        } => ViewerMessageContentDto::Emoji {
+            md5,
+            product_id,
+            local_cache_key,
+            width,
+            height,
+            card: card.into(),
+        },
+        ParsedContent::Card(card) => map_info_card_to_dto(card, raw_type, fallback_text),
+        ParsedContent::Unknown {
+            raw_type: content_raw,
+            summary,
+        } => ViewerMessageContentDto::Unknown {
+            raw_type: content_raw,
+            summary,
+        },
+    }
+}
+
+fn map_info_card_to_dto(
+    card: InfoCard,
+    raw_type: i32,
+    fallback_text: &str,
+) -> ViewerMessageContentDto {
+    let category = card.category;
+    let dto: ViewerInfoCardDto = card.into();
+    match category {
+        CardCategory::RedPacket => ViewerMessageContentDto::RedPacket { card: dto },
+        CardCategory::Transfer => ViewerMessageContentDto::Transfer { card: dto },
+        CardCategory::Call => ViewerMessageContentDto::Call { card: dto },
+        CardCategory::Location => ViewerMessageContentDto::Location { card: dto },
+        CardCategory::MiniProgram => ViewerMessageContentDto::MiniProgram { card: dto },
+        CardCategory::Link => ViewerMessageContentDto::Link {
+            title: dto.title.clone(),
+            description: dto.subtitle.clone(),
+            url: None,
+            source_name: None,
+            card: dto,
+        },
+        CardCategory::File => ViewerMessageContentDto::File {
+            file_name: dto.title,
+            size_bytes: None,
+            ext: None,
+            md5: None,
+        },
+        CardCategory::Emoji => ViewerMessageContentDto::Emoji {
+            md5: None,
+            product_id: None,
+            local_cache_key: None,
+            width: None,
+            height: None,
+            card: dto,
+        },
+        CardCategory::Unknown => {
+            let summary = if !dto.title.trim().is_empty() {
+                dto.title
+            } else if let Some(sub) = dto.subtitle.filter(|s| !s.trim().is_empty()) {
+                sub
+            } else {
+                fallback_text.to_owned()
+            };
+            ViewerMessageContentDto::Unknown { raw_type, summary }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 全部 9 个浏览与受控媒体核心服务实现
+// ---------------------------------------------------------------------------
+
+/// 获取当前激活账号的只读浏览上下文摘要。
+pub fn get_viewer_account_context(
+    state: &ViewerState,
+) -> Result<ViewerAccountContextDto, AppError> {
+    let paths = resolve_paths_or_err()?;
+    let (_read_guard, handle) = acquire_session_with_paths(&paths, state, None, true)?;
+    Ok(build_account_context_dto(&handle))
+}
+
+/// 使用指定 [`ConfigPaths`] 获取当前激活账号只读浏览上下文摘要。
+pub fn get_viewer_account_context_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+) -> Result<ViewerAccountContextDto, AppError> {
+    let (_read_guard, handle) = acquire_session_with_paths(paths, state, None, false)?;
+    Ok(build_account_context_dto(&handle))
+}
+
+fn build_account_context_dto(handle: &SessionHandle) -> ViewerAccountContextDto {
+    let profile = handle.db.profile();
+    let inv = handle.db.inventory();
+    ViewerAccountContextDto {
+        account_id: handle.account_id.clone(),
+        wxid: profile.wxid,
+        display_name: profile.display_name,
+        message_shard_count: inv.message_shards.len(),
+        has_session_db: inv.session_db.is_some(),
+        has_contact_db: inv.contact_db.is_some(),
+        has_head_image_db: inv.head_image_db.is_some(),
+        has_hardlink_db: inv.hardlink_db.is_some(),
+        has_media_shards: !inv.media_shards.is_empty(),
+        has_v2_media_key: handle.verified_v2_key.is_some()
+            || handle.has_vault_v2_key
+            || handle.has_kvcomm_files,
+        has_ffmpeg_configured: handle.ffmpeg_path.is_some(),
+    }
+}
+
+/// 列出当前激活账号的聊天会话列表（按最新时间倒序，支持本地不区分大小写关键字过滤）。
+pub fn list_viewer_sessions(
+    state: &ViewerState,
+    query: Option<&str>,
+) -> Result<Vec<ViewerSessionDto>, AppError> {
+    let paths = resolve_paths_or_err()?;
+    let (_read_guard, handle) = acquire_session_with_paths(&paths, state, None, true)?;
+    list_viewer_sessions_in_handle(&handle, query)
+}
+
+/// 使用指定 [`ConfigPaths`] 列出当前激活账号的会话列表。
+pub fn list_viewer_sessions_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    query: Option<&str>,
+) -> Result<Vec<ViewerSessionDto>, AppError> {
+    let (_read_guard, handle) = acquire_session_with_paths(paths, state, None, false)?;
+    list_viewer_sessions_in_handle(&handle, query)
+}
+
+fn list_viewer_sessions_in_handle(
+    handle: &SessionHandle,
+    query: Option<&str>,
+) -> Result<Vec<ViewerSessionDto>, AppError> {
+    let needle = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let has_head_db = handle.db.inventory().head_image_db.is_some();
+
+    let sessions = handle.db.list_sessions()?;
+    let mut out = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if let Some(ref keyword) = needle {
+            let title_match = session.title.to_lowercase().contains(keyword);
+            let id_match = session.session_id.to_lowercase().contains(keyword);
+            let preview_match = session
+                .last_message_preview
+                .as_deref()
+                .is_some_and(|p| p.to_lowercase().contains(keyword));
+            if !title_match && !id_match && !preview_match {
+                continue;
+            }
+        }
+        let has_avatar = has_head_db
+            && handle
+                .db
+                .read_head_image(&session.session_id)
+                .ok()
+                .flatten()
+                .is_some();
+
+        out.push(ViewerSessionDto {
+            session_id: session.session_id,
+            title: session.title,
+            is_group: session.is_group,
+            last_timestamp: session.last_timestamp,
+            last_message_preview: session.last_message_preview,
+            has_avatar,
+        });
+    }
+
+    Ok(out)
+}
+
+/// 按 `(timestamp, local_id, shard)` 稳定倒序游标分页查询指定会话的脱敏消息记录。
+pub fn get_session_messages(
+    state: &ViewerState,
+    input: &GetSessionMessagesInput,
+) -> Result<ViewerMessagePageDto, AppError> {
+    let paths = resolve_paths_or_err()?;
+    get_session_messages_inner(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 倒序分页查询指定会话的脱敏消息记录。
+pub fn get_session_messages_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &GetSessionMessagesInput,
+) -> Result<ViewerMessagePageDto, AppError> {
+    get_session_messages_inner(paths, state, input, false)
+}
+
+fn get_session_messages_inner(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &GetSessionMessagesInput,
+    allow_system_kvcomm: bool,
+) -> Result<ViewerMessagePageDto, AppError> {
+    let session_id = validate_non_empty_identifier(&input.session_id, "session_id")?;
+    let limit = input
+        .limit
+        .clamp(MIN_MESSAGE_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT);
+
+    let (_read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    get_session_messages_in_handle(&handle, session_id, input.before.clone(), limit)
+}
+
+fn get_session_messages_in_handle(
+    handle: &SessionHandle,
+    session_id: &str,
+    before: Option<TimelineCursor>,
+    limit: usize,
+) -> Result<ViewerMessagePageDto, AppError> {
+    let is_first_page = before.is_none();
+    let page = handle
+        .db
+        .read_session_messages_desc(session_id, before, limit)?;
+
+    if page.messages.is_empty() && is_first_page {
+        let known_in_contacts = handle.db.resolve_contact(session_id).is_some();
+        let known_in_sessions = handle
+            .db
+            .list_sessions()
+            .is_ok_and(|list| list.iter().any(|s| s.session_id == session_id));
+        if !known_in_contacts && !known_in_sessions {
+            return Err(AppError::session_not_found());
+        }
+    }
+
+    let messages = page
+        .messages
+        .into_iter()
+        .map(map_rich_message_to_dto)
+        .collect();
+
+    Ok(ViewerMessagePageDto {
+        messages,
+        next_cursor: page.next_cursor,
+        has_more: page.has_more,
+    })
+}
+
+/// 从已复用 `AccountDb` 查询联系人备注/昵称/头像元数据。
+pub fn get_viewer_contact(
+    state: &ViewerState,
+    username: &str,
+) -> Result<Option<ContactInfo>, AppError> {
+    let paths = resolve_paths_or_err()?;
+    let target = validate_non_empty_identifier(username, "username")?;
+    let (_read_guard, handle) = acquire_session_with_paths(&paths, state, None, true)?;
+    Ok(handle.db.resolve_contact(target).cloned())
+}
+
+/// 使用指定 [`ConfigPaths`] 查询联系人元数据。
+pub fn get_viewer_contact_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    username: &str,
+) -> Result<Option<ContactInfo>, AppError> {
+    let target = validate_non_empty_identifier(username, "username")?;
+    let (_read_guard, handle) = acquire_session_with_paths(paths, state, None, false)?;
+    Ok(handle.db.resolve_contact(target).cloned())
+}
+
+/// 经 `hardlink.db` SQL 条件下推返回脱敏附件元数据（绝不暴露磁盘绝对路径）。
+pub fn get_attachment_metadata(
+    state: &ViewerState,
+    md5: &str,
+) -> Result<Option<AttachmentMetaDto>, AppError> {
+    let paths = resolve_paths_or_err()?;
+    let clean_md5 = validate_safe_md5(md5)?;
+    let (_read_guard, handle) = acquire_session_with_paths(&paths, state, None, true)?;
+    let attachment = handle.db.resolve_hardlink_by_md5(&clean_md5)?;
+    Ok(attachment.map(AttachmentMetaDto::from))
+}
+
+/// 使用指定 [`ConfigPaths`] 查询脱敏附件元数据。
+pub fn get_attachment_metadata_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    md5: &str,
+) -> Result<Option<AttachmentMetaDto>, AppError> {
+    let clean_md5 = validate_safe_md5(md5)?;
+    let (_read_guard, handle) = acquire_session_with_paths(paths, state, None, false)?;
+    let attachment = handle.db.resolve_hardlink_by_md5(&clean_md5)?;
+    Ok(attachment.map(AttachmentMetaDto::from))
+}
+
+/// 从 `head_image.db` 直接读取联系人本地头像原始字节（缺失返回 `MEDIA_NOT_FOUND`）。
+pub fn get_contact_avatar_bytes(
+    state: &ViewerState,
+    username: &str,
+) -> Result<Vec<u8>, AppError> {
+    let paths = resolve_paths_or_err()?;
+    get_contact_avatar_bytes_inner(&paths, state, username, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 读取联系人本地头像原始字节。
+pub fn get_contact_avatar_bytes_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    username: &str,
+) -> Result<Vec<u8>, AppError> {
+    get_contact_avatar_bytes_inner(paths, state, username, false)
+}
+
+fn get_contact_avatar_bytes_inner(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    username: &str,
+    allow_system_kvcomm: bool,
+) -> Result<Vec<u8>, AppError> {
+    let target = validate_non_empty_identifier(username, "username")?;
+    let (_read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    let Some(entry) = handle.db.read_head_image(target)? else {
+        return Err(AppError::media_not_found(
+            "本地头像库中未找到该联系人的头像缓存。",
+            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+        ));
+    };
+    if entry.bytes.is_empty() {
+        return Err(AppError::media_not_found(
+            "本地头像缓存数据为空。",
+            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+        ));
+    }
+    Ok(entry.bytes)
+}
+
+struct ValidatedImageRequest<'a> {
+    session_id: &'a str,
+    md5: Option<String>,
+    local_file_stem: Option<String>,
+    timestamp: Option<i64>,
+    kind: ViewerImageKind,
+    variant: ViewerImageVariant,
+}
+
+/// 按需懒解码图片或本地 `Emoji`（支持 `variant = "thumb" | "original"`、V2 双源样本验真与 `WxAM` 诚实降级）。
+pub fn resolve_viewer_image(
+    state: &ViewerState,
+    input: &ResolveViewerImageInput,
+) -> Result<ResolvedMediaDto, AppError> {
+    let paths = resolve_paths_or_err()?;
+    resolve_viewer_image_inner(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 按需懒解码图片或本地 `Emoji`。
+pub fn resolve_viewer_image_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerImageInput,
+) -> Result<ResolvedMediaDto, AppError> {
+    resolve_viewer_image_inner(paths, state, input, false)
+}
+
+fn resolve_viewer_image_inner(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerImageInput,
+    allow_system_kvcomm: bool,
+) -> Result<ResolvedMediaDto, AppError> {
+    let md5 = validate_optional_hex_identifier(input.md5.as_deref(), "MD5")?;
+    let local_file_stem =
+        validate_optional_hex_identifier(input.local_file_stem.as_deref(), "local_file_stem")?;
+    if md5.is_none() && local_file_stem.is_none() {
+        return Err(AppError::invalid_argument(
+            "媒体 MD5 与 local_file_stem 不能同时为空。",
+            "请至少提供合法的十六进制 MD5 或 local_file_stem 标识。",
+        ));
+    }
+    let session_id = validate_non_empty_identifier(&input.session_id, "session_id")?;
+
+    let (_read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    let _decode_permit = state.acquire_decode_permit();
+
+    let req = ValidatedImageRequest {
+        session_id,
+        md5,
+        local_file_stem,
+        timestamp: input.timestamp,
+        kind: input.kind,
+        variant: input.variant,
+    };
+    resolve_viewer_image_in_handle(state, &handle, &req)
+}
+
+fn resolve_viewer_image_in_handle(
+    state: &ViewerState,
+    handle: &SessionHandle,
+    req: &ValidatedImageRequest<'_>,
+) -> Result<ResolvedMediaDto, AppError> {
+    let (original_candidate, thumb_candidate) = locate_image_candidates(
+        handle,
+        req.session_id,
+        req.md5.as_deref(),
+        req.local_file_stem.as_deref(),
+        req.timestamp,
+        req.kind,
+    )?;
+
+    match req.variant {
+        ViewerImageVariant::Thumb => {
+            if let Some(thumb_path) = thumb_candidate {
+                return decode_image_file_into_dto(state, handle, &thumb_path, None);
+            }
+            if let Some(orig_path) = original_candidate {
+                return decode_image_file_into_dto(state, handle, &orig_path, None);
+            }
+            Ok(not_found_image_dto(req.kind))
+        }
+        ViewerImageVariant::Original => {
+            if let Some(orig_path) = original_candidate {
+                return decode_image_file_into_dto(
+                    state,
+                    handle,
+                    &orig_path,
+                    thumb_candidate.as_deref(),
+                );
+            }
+            if let Some(thumb_path) = thumb_candidate {
+                return Ok(decode_fallback_thumbnail_file(
+                    state,
+                    handle,
+                    &thumb_path,
+                    "本地原图文件缺失或已被微信清理，已诚实回退展示本地缩略图。".to_owned(),
+                ));
+            }
+            Ok(not_found_image_dto(req.kind))
+        }
+    }
+}
+
+fn not_found_image_dto(kind: ViewerImageKind) -> ResolvedMediaDto {
+    let reason = match kind {
+        ViewerImageKind::Emoji => {
+            "本地未找到该表情的离线缓存文件（纯离线只读，不请求远端表情 CDN）。"
+        }
+        ViewerImageKind::Image => {
+            "本地未找到该图片的原图与缩略图文件（可能已被微信清理，绝不联网下载）。"
+        }
+    };
+    ResolvedMediaDto {
+        status: ResolvedMediaStatus::NotFound,
+        cache_key: None,
+        mime_type: None,
+        cache_hit: false,
+        fallback_reason: Some(reason.to_owned()),
+    }
+}
+
+fn locate_image_candidates(
+    handle: &SessionHandle,
+    session_id: &str,
+    md5: Option<&str>,
+    local_file_stem: Option<&str>,
+    timestamp: Option<i64>,
+    kind: ViewerImageKind,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), AppError> {
+    let mut thumb_path: Option<PathBuf> = None;
+    let mut original_path: Option<PathBuf> = None;
+
+    if let Some(md5_hex) = md5 {
+        let hardlinks = handle.db.resolve_hardlinks_by_md5(md5_hex)?;
+        thumb_path = handle.db.probe_local_thumbnail_by_md5(md5_hex)?;
+
+        for att in &hardlinks {
+            if !att.exists_locally {
+                continue;
+            }
+            let Some(path) = att.resolved_path.as_ref() else {
+                continue;
+            };
+            if is_thumbnail_filename(&att.file_name) {
+                if thumb_path.is_none() {
+                    thumb_path = Some(path.clone());
+                }
+            } else if original_path.is_none()
+                || matches!(att.category, AttachmentCategory::Image)
+            {
+                original_path = Some(path.clone());
+            }
+        }
+    }
+
+    if kind == ViewerImageKind::Image && (original_path.is_none() || thumb_path.is_none()) {
+        let mut stems: Vec<&str> = Vec::with_capacity(2);
+        if let Some(stem) = local_file_stem {
+            stems.push(stem);
+        }
+        if let Some(md5_hex) = md5
+            && !stems.contains(&md5_hex)
+        {
+            stems.push(md5_hex);
+        }
+        for stem in stems {
+            if original_path.is_some() && thumb_path.is_some() {
+                break;
+            }
+            let (probed_orig, probed_thumb) = handle
+                .db
+                .probe_image_candidates_by_packed_stem(session_id, timestamp, stem)?;
+            if original_path.is_none() {
+                original_path = probed_orig;
+            }
+            if thumb_path.is_none() {
+                thumb_path = probed_thumb;
+            }
+        }
+    }
+
+    if original_path.is_none()
+        && kind == ViewerImageKind::Emoji
+        && let Some(source_root) = handle.source_account_dir.as_deref()
+        && let Some(emoji_key) = md5.or(local_file_stem)
+    {
+        original_path = probe_local_emoji_by_md5(source_root, emoji_key);
+    }
+
+    Ok((original_path, thumb_path))
+}
+
+fn decode_image_file_into_dto(
+    state: &ViewerState,
+    handle: &SessionHandle,
+    target_path: &Path,
+    fallback_thumb: Option<&Path>,
+) -> Result<ResolvedMediaDto, AppError> {
+    if !target_path.is_file() {
+        let reason = format!(
+            "本地图片文件不存在或已被微信清理：{}",
+            target_path
+                .file_name()
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string_lossy().into_owned())
+        );
+        return match fallback_thumb {
+            Some(thumb) => Ok(decode_fallback_thumbnail_file(state, handle, thumb, reason)),
+            None => Ok(ResolvedMediaDto {
+                status: ResolvedMediaStatus::FallbackThumbnail,
+                cache_key: None,
+                mime_type: None,
+                cache_hit: false,
+                fallback_reason: Some(reason),
+            }),
+        };
+    }
+
+    let raw = fs::read(target_path).map_err(|err| {
+        AppError::media_error(
+            format!("只读读取本地图片文件失败: {err}"),
+            "请检查微信源目录文件读取权限。",
+        )
+    })?;
+
+    let wxam_options = WxamDecodeOptions {
+        ffmpeg_path: handle.ffmpeg_path.clone(),
+        thumbnail_path: fallback_thumb.map(Path::to_path_buf),
+        output_format: WxamOutputFormat::Jpeg,
+    };
+
+    let raw_hash = AccountMediaCache::sha256_hex(&raw);
+    let cache_hit = is_image_already_cached(&handle.media_cache, &raw, &raw_hash, &wxam_options);
+
+    let v2_key = if raw.starts_with(V2_HEADER_PREFIX) && !cache_hit {
+        Some(resolve_or_verify_session_v2_key(state, handle, &raw)?)
+    } else {
+        handle.verified_v2_key.clone()
+    };
+
+    let outcome =
+        handle
+            .media_cache
+            .decode_image_bytes_cached(&raw, v2_key.as_ref(), &wxam_options)?;
+
+    match outcome {
+        DecodeOutcome::Decoded { output_path, .. } => {
+            let (cache_key, mime_type) = extract_cache_key_and_mime(&output_path)?;
+            Ok(ResolvedMediaDto {
+                status: ResolvedMediaStatus::Decoded,
+                cache_key: Some(cache_key),
+                mime_type: Some(mime_type.to_owned()),
+                cache_hit,
+                fallback_reason: None,
+            })
+        }
+        DecodeOutcome::FallbackThumbnail {
+            thumbnail_path,
+            reason,
+        } => {
+            if let Some(thumb_str) = thumbnail_path {
+                Ok(decode_fallback_thumbnail_file(
+                    state,
+                    handle,
+                    Path::new(&thumb_str),
+                    reason,
+                ))
+            } else {
+                Ok(ResolvedMediaDto {
+                    status: ResolvedMediaStatus::FallbackThumbnail,
+                    cache_key: None,
+                    mime_type: None,
+                    cache_hit: false,
+                    fallback_reason: Some(reason),
+                })
+            }
+        }
+    }
+}
+
+/// 以 `thumbnail_path = None`（严格防递归）解码本地降级缩略图，同时保留 `fallback_thumbnail` 状态与原因。
+fn decode_fallback_thumbnail_file(
+    state: &ViewerState,
+    handle: &SessionHandle,
+    thumb_path: &Path,
+    reason: String,
+) -> ResolvedMediaDto {
+    let fallback_none = |r: String| ResolvedMediaDto {
+        status: ResolvedMediaStatus::FallbackThumbnail,
+        cache_key: None,
+        mime_type: None,
+        cache_hit: false,
+        fallback_reason: Some(r),
+    };
+
+    if !thumb_path.is_file() {
+        return fallback_none(reason);
+    }
+
+    let Ok(raw) = fs::read(thumb_path) else {
+        return fallback_none(reason);
+    };
+
+    let no_recurse_opts = WxamDecodeOptions {
+        ffmpeg_path: handle.ffmpeg_path.clone(),
+        thumbnail_path: None,
+        output_format: WxamOutputFormat::Jpeg,
+    };
+
+    let raw_hash = AccountMediaCache::sha256_hex(&raw);
+    let cache_hit = is_image_already_cached(&handle.media_cache, &raw, &raw_hash, &no_recurse_opts);
+
+    let v2_key = if raw.starts_with(V2_HEADER_PREFIX) && !cache_hit {
+        match resolve_or_verify_session_v2_key(state, handle, &raw) {
+            Ok(spec) => Some(spec),
+            Err(_) => return fallback_none(reason),
+        }
+    } else {
+        handle.verified_v2_key.clone()
+    };
+
+    match handle
+        .media_cache
+        .decode_image_bytes_cached(&raw, v2_key.as_ref(), &no_recurse_opts)
+    {
+        Ok(DecodeOutcome::Decoded { output_path, .. }) => {
+            if let Ok((cache_key, mime_type)) = extract_cache_key_and_mime(&output_path) {
+                ResolvedMediaDto {
+                    status: ResolvedMediaStatus::FallbackThumbnail,
+                    cache_key: Some(cache_key),
+                    mime_type: Some(mime_type.to_owned()),
+                    cache_hit,
+                    fallback_reason: Some(reason),
+                }
+            } else {
+                fallback_none(reason)
+            }
+        }
+        Ok(DecodeOutcome::FallbackThumbnail { .. }) | Err(_) => fallback_none(reason),
+    }
+}
+
+fn is_image_already_cached(
+    cache: &AccountMediaCache,
+    raw: &[u8],
+    raw_hash: &str,
+    wxam_options: &WxamDecodeOptions,
+) -> bool {
+    if raw.starts_with(WXAM_HEADER_PREFIX) {
+        return cache
+            .lookup_cached(raw_hash, wxam_options.output_format.extension())
+            .is_some();
+    }
+    IMAGE_CACHE_EXTENSIONS
+        .iter()
+        .any(|ext| cache.lookup_cached(raw_hash, ext).is_some())
+}
+
+fn resolve_or_verify_session_v2_key(
+    state: &ViewerState,
+    handle: &SessionHandle,
+    sample_v2_dat: &[u8],
+) -> Result<V2ImageKeySpec, AppError> {
+    if let Some(existing) = handle.verified_v2_key.as_ref()
+        && existing.is_sample_verified()
+    {
+        return Ok(existing.clone());
+    }
+
+    let kvcomm_dir = find_candidate_kvcomm_dir_with_roots(
+        handle.source_account_dir.as_deref(),
+        &handle.system_kvcomm_roots,
+    );
+    let mut offline_key_set: Option<KeySet> = None;
+    if let Ok((_, Some(offline_v2))) =
+        read_vault_metadata_and_v2_key(&handle.workspace_dir, &handle.account_id)
+    {
+        let mut ks = KeySet::new();
+        ks.v2_media_key = Some(offline_v2);
+        offline_key_set = Some(ks);
+    }
+
+    let verified = resolve_and_verify_v2_key(
+        kvcomm_dir.as_deref(),
+        Some(&handle.wxid),
+        offline_key_set.as_ref(),
+        sample_v2_dat,
+    )?;
+
+    state.cache_verified_v2_key(&handle.account_id, &handle.workspace_dir, verified.clone());
+    Ok(verified)
+}
+
+/// 按需懒转码语音消息（优先 `media_*.db` SQL 条件下推，缺失回退本地语音文件，进程内直转 `24kHz WAV` 去重缓存）。
+pub fn resolve_viewer_voice(
+    state: &ViewerState,
+    input: &ResolveViewerVoiceInput,
+) -> Result<ResolvedMediaDto, AppError> {
+    let paths = resolve_paths_or_err()?;
+    resolve_viewer_voice_inner(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 按需转码语音消息至 `WAV` 缓存。
+pub fn resolve_viewer_voice_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerVoiceInput,
+) -> Result<ResolvedMediaDto, AppError> {
+    resolve_viewer_voice_inner(paths, state, input, false)
+}
+
+fn resolve_viewer_voice_inner(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerVoiceInput,
+    allow_system_kvcomm: bool,
+) -> Result<ResolvedMediaDto, AppError> {
+    let session_id = validate_non_empty_identifier(&input.session_id, "session_id")?;
+
+    let (_read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    let _decode_permit = state.acquire_decode_permit();
+
+    let local_opt = (input.local_id > 0).then_some(input.local_id);
+    let server_opt = (input.server_id > 0).then_some(input.server_id);
+
+    let silk_bytes = find_voice_silk_bytes(
+        &handle,
+        session_id,
+        local_opt,
+        server_opt,
+        input.client_msg_id.as_deref(),
+    )?;
+
+    let Some(bytes) = silk_bytes else {
+        return Ok(ResolvedMediaDto {
+            status: ResolvedMediaStatus::NotFound,
+            cache_key: None,
+            mime_type: None,
+            cache_hit: false,
+            fallback_reason: Some(
+                "本地 media_*.db 与语音目录中均未找到该语音消息的 SILK 数据。".to_owned(),
+            ),
+        });
+    };
+
+    let hash = AccountMediaCache::sha256_hex(&bytes);
+    let cache_hit = handle.media_cache.lookup_cached(&hash, "wav").is_some();
+    let outcome = handle.media_cache.decode_silk_bytes_cached(&bytes)?;
+
+    match outcome {
+        DecodeOutcome::Decoded { output_path, .. } => {
+            let (cache_key, mime_type) = extract_cache_key_and_mime(&output_path)?;
+            Ok(ResolvedMediaDto {
+                status: ResolvedMediaStatus::Decoded,
+                cache_key: Some(cache_key),
+                mime_type: Some(mime_type.to_owned()),
+                cache_hit,
+                fallback_reason: None,
+            })
+        }
+        DecodeOutcome::FallbackThumbnail { reason, .. } => Ok(ResolvedMediaDto {
+            status: ResolvedMediaStatus::NotFound,
+            cache_key: None,
+            mime_type: None,
+            cache_hit: false,
+            fallback_reason: Some(reason),
+        }),
+    }
+}
+
+fn find_voice_silk_bytes(
+    handle: &SessionHandle,
+    session_id: &str,
+    local_id: Option<i64>,
+    server_id: Option<i64>,
+    client_msg_id: Option<&str>,
+) -> Result<Option<Vec<u8>>, AppError> {
+    // 1. 优先 media_*.db SQL WHERE 条件下推
+    if let Some(blob) = handle
+        .db
+        .read_voice_silk_blob(Some(session_id), local_id, server_id)?
+    {
+        return Ok(Some(blob));
+    }
+    if server_id.is_some()
+        && local_id.is_some()
+        && let Some(blob) = handle
+            .db
+            .read_voice_silk_blob(Some(session_id), None, server_id)?
+    {
+        return Ok(Some(blob));
+    }
+    if local_id.is_some()
+        && server_id.is_some()
+        && let Some(blob) = handle
+            .db
+            .read_voice_silk_blob(Some(session_id), local_id, None)?
+    {
+        return Ok(Some(blob));
+    }
+    if server_id.is_some()
+        && let Some(blob) = handle.db.read_voice_silk_blob(None, None, server_id)?
+    {
+        return Ok(Some(blob));
+    }
+
+    // 2. 缺失回退本地语音文件（仅在 source_account_dir 安全边界内只读探测）
+    if let Some(cid) = client_msg_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && let Some(att) = handle.db.resolve_hardlink_by_md5(cid)?
+        && att.exists_locally
+        && let Some(path) = att.resolved_path.as_deref()
+        && path.is_file()
+    {
+        let bytes = fs::read(path).map_err(|err| {
+            AppError::media_error(
+                format!("读取本地语音文件失败: {err}"),
+                "请检查微信源目录读取权限。",
+            )
+        })?;
+        if !bytes.is_empty() {
+            return Ok(Some(bytes));
+        }
+    }
+
+    if let Some(source_root) = handle.source_account_dir.as_deref()
+        && let Some(voice_path) =
+            probe_local_voice_file(source_root, local_id, server_id, client_msg_id)
+    {
+        let bytes = fs::read(&voice_path).map_err(|err| {
+            AppError::media_error(
+                format!("读取本地语音文件失败: {err}"),
+                "请检查微信源目录读取权限。",
+            )
+        })?;
+        if !bytes.is_empty() {
+            return Ok(Some(bytes));
+        }
+    }
+
+    Ok(None)
+}
+
+/// 校验白名单缓存键并从当前激活账号的 `media-cache/` 读取已解码二进制字节流。
+pub fn read_cached_media_bytes(
+    state: &ViewerState,
+    cache_key: &str,
+) -> Result<Vec<u8>, AppError> {
+    let paths = resolve_paths_or_err()?;
+    let (_read_guard, handle) = acquire_session_with_paths(&paths, state, None, true)?;
+    let (bytes, _mime) = handle.media_cache.read_cached_bytes(cache_key)?;
+    Ok(bytes)
+}
+
+/// 使用指定 [`ConfigPaths`] 经白名单校验读取账号 `media-cache/` 原始字节流。
+pub fn read_cached_media_bytes_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    cache_key: &str,
+) -> Result<Vec<u8>, AppError> {
+    let (_read_guard, handle) = acquire_session_with_paths(paths, state, None, false)?;
+    let (bytes, _mime) = handle.media_cache.read_cached_bytes(cache_key)?;
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// 5. 内部会话打开、路径边界校验与辅助函数
+// ---------------------------------------------------------------------------
+
+fn resolve_paths_or_err() -> Result<ConfigPaths, AppError> {
+    config::resolve_config_paths().map_err(|msg| {
+        AppError::config_error(msg, "请检查 LOCALAPPDATA 或 USERPROFILE 环境变量配置。")
+    })
+}
+
+fn acquire_session_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    source_account_dir_override: Option<PathBuf>,
+    allow_system_kvcomm: bool,
+) -> Result<(AccountReadGuard, SessionHandle), AppError> {
+    let cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
+        AppError::config_error(
+            msg,
+            "请检查工作区 config.json 与 bootstrap.json 是否格式正确且可读写。",
+        )
+    })?;
+
+    let Some(account_id) = cfg
+        .active_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Err(AppError::account_not_active());
+    };
+
+    validate_account_id(&account_id)?;
+    let read_guard = state.acquire_read_guard(&account_id)?;
+
+    let workspace_dir = PathBuf::from(&cfg.workspace_dir);
+    let ffmpeg_path = cfg.ffmpeg_path.as_deref().map(PathBuf::from);
+    let system_kvcomm_roots = state.resolve_system_kvcomm_roots(allow_system_kvcomm);
+
+    // 1. 短持锁尝试复用既有 ViewerSession
+    {
+        let guard = state.lock_inner();
+        if let Some(session) = guard.session.as_ref()
+            && session.matches(
+                &account_id,
+                &workspace_dir,
+                ffmpeg_path.as_deref(),
+                &system_kvcomm_roots,
+            )
+            && (source_account_dir_override.is_none()
+                || session.source_account_dir == source_account_dir_override)
+        {
+            return Ok((read_guard, session.to_handle()));
+        }
+    }
+
+    // 2. 锁外完成磁盘扫描、DPAPI 只读元数据解封与 AccountDb 初始化
+    let new_session = open_viewer_session(
+        &workspace_dir,
+        &account_id,
+        ffmpeg_path,
+        source_account_dir_override,
+        system_kvcomm_roots,
+    )?;
+
+    // 3. 短持锁装填或复用并发读者刚建立的同配置会话，旧连接在锁外关闭
+    let (handle, obsolete_session) = {
+        let mut guard = state.lock_inner();
+        if let Some(existing) = guard.session.as_ref()
+            && existing.matches(
+                &new_session.account_id,
+                &new_session.workspace_dir,
+                new_session.ffmpeg_path.as_deref(),
+                &new_session.system_kvcomm_roots,
+            )
+            && existing.source_account_dir == new_session.source_account_dir
+        {
+            (existing.to_handle(), Some(new_session))
+        } else {
+            let handle = new_session.to_handle();
+            let prev = guard.session.replace(new_session);
+            (handle, prev)
+        }
+    };
+
+    if let Some(old) = obsolete_session {
+        old.db.close_connections();
+        drop(old);
+    }
+
+    Ok((read_guard, handle))
+}
+
+fn open_viewer_session(
+    workspace_dir: &Path,
+    account_id: &str,
+    ffmpeg_path: Option<PathBuf>,
+    source_account_dir_override: Option<PathBuf>,
+    system_kvcomm_roots: Vec<PathBuf>,
+) -> Result<ViewerSession, AppError> {
+    let db_dir = workspace_dir
+        .join("accounts")
+        .join(account_id)
+        .join("db");
+    if !db_dir.is_dir() || !dir_contains_sqlite_db(&db_dir) {
+        return Err(AppError::decrypted_db_missing());
+    }
+
+    let (vault_meta, has_vault_v2_key) =
+        match read_vault_metadata_and_v2_key(workspace_dir, account_id) {
+            Ok((meta, opt_v2)) => {
+                let has_v2 = opt_v2.is_some();
+                drop(opt_v2);
+                (Some(meta), has_v2)
+            }
+            Err(_) => (None, false),
+        };
+
+    let wxid = vault_meta
+        .as_ref()
+        .map(|m| m.wxid.trim())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || extract_wxid_from_account_id(account_id),
+            ToOwned::to_owned,
+        );
+
+    let source_account_dir = source_account_dir_override.or_else(|| {
+        vault_meta
+            .as_ref()
+            .and_then(|meta| resolve_source_account_dir_from_vault(meta, account_id))
+    });
+
+    let has_kvcomm_files = find_candidate_kvcomm_dir_with_roots(
+        source_account_dir.as_deref(),
+        &system_kvcomm_roots,
+    )
+    .is_some();
+
+    let binding = AccountBinding {
+        account_id: account_id.to_owned(),
+        wxid: wxid.clone(),
+        display_name: wxid.clone(),
+        source_account_dir: source_account_dir.clone(),
+        decrypted_db_dir: db_dir,
+    };
+    let db = AccountDb::open(binding)?;
+    let inv = db.inventory();
+    let has_any_db = inv.session_db.is_some()
+        || inv.contact_db.is_some()
+        || !inv.message_shards.is_empty()
+        || !inv.media_shards.is_empty()
+        || inv.head_image_db.is_some()
+        || inv.hardlink_db.is_some();
+    if !has_any_db {
+        db.close_connections();
+        return Err(AppError::decrypted_db_missing());
+    }
+
+    let media_cache = AccountMediaCache::open(workspace_dir, account_id)?;
+
+    Ok(ViewerSession {
+        account_id: account_id.to_owned(),
+        wxid,
+        workspace_dir: workspace_dir.to_path_buf(),
+        db,
+        media_cache,
+        source_account_dir,
+        ffmpeg_path,
+        system_kvcomm_roots,
+        verified_v2_key: None,
+        has_vault_v2_key,
+        has_kvcomm_files,
+    })
+}
+
+fn is_top_level_xwechat_files_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("xwechat_files"))
+}
+
+fn looks_like_account_dir(path: &Path) -> bool {
+    path.is_dir()
+        && (path.join("db_storage").is_dir()
+            || path.join("msg").is_dir()
+            || path.join("FileStorage").is_dir())
+}
+
+fn resolve_source_account_dir_from_vault(
+    meta: &VaultMetadata,
+    account_id: &str,
+) -> Option<PathBuf> {
+    // 1. 优先从 `db_storage_dir` 推导精确账号目录，避免 `xwechat_files_dir` 指向顶层父目录时定位错位
+    let db_storage_raw = meta.db_storage_dir.trim();
+    if !db_storage_raw.is_empty() {
+        let db_storage = Path::new(db_storage_raw);
+        if db_storage
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("db_storage"))
+            && let Some(parent) = db_storage.parent()
+            && !is_top_level_xwechat_files_dir(parent)
+            && (parent.join("db_storage").is_dir() || parent.join("msg").is_dir())
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+
+    // 2. `db_storage_dir` 不可用时再回退检查 `xwechat_files_dir`（先查 `p.join(account_id)` 再看 `p` 本身）
+    if let Some(raw) = meta
+        .xwechat_files_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(raw);
+        let nested = p.join(account_id);
+        if nested.join("db_storage").is_dir() || nested.join("msg").is_dir() {
+            return Some(nested);
+        }
+        if !is_top_level_xwechat_files_dir(&p) && looks_like_account_dir(&p) {
+            return Some(p);
+        }
+        if nested.is_dir() {
+            return Some(nested);
+        }
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+
+    None
+}
+
+fn default_system_xwechat_roots() -> Vec<PathBuf> {
+    collect_system_xwechat_roots_from_envs(
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    )
+}
+
+fn collect_system_xwechat_roots_from_envs(
+    appdata: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for raw in [appdata, local_appdata].into_iter().flatten() {
+        if raw.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(raw).join("Tencent").join("xwechat");
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    roots
+}
+
+fn find_candidate_kvcomm_dir_with_roots(
+    source_account_dir: Option<&Path>,
+    system_xwechat_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(src) = source_account_dir {
+        candidates.push(src.join("kvcomm"));
+        candidates.push(src.join("net").join("kvcomm"));
+        candidates.push(src.join("net_1").join("kvcomm"));
+        candidates.push(src.to_path_buf());
+        if let Some(parent) = src.parent() {
+            candidates.push(parent.join("kvcomm"));
+            candidates.push(parent.join("all_users").join("kvcomm"));
+        }
+    }
+    for root in system_xwechat_roots {
+        candidates.push(root.clone());
+        candidates.push(root.join("all_users"));
+    }
+
+    let mut seen = HashSet::new();
+    candidates.into_iter().find(|candidate| {
+        seen.insert(candidate.clone())
+            && candidate.is_dir()
+            && find_kvcomm_statistic_files(candidate)
+                .is_ok_and(|files| !files.is_empty())
+    })
+}
+
+fn dir_contains_sqlite_db(dir: &Path) -> bool {
+    dir_contains_sqlite_db_recursive(dir, 0)
+}
+
+fn dir_contains_sqlite_db_recursive(dir: &Path, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_contains_sqlite_db_recursive(&path, depth + 1) {
+                return true;
+            }
+        } else if path.is_file() && is_sqlite_main_db(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sqlite_main_db(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !ext.eq_ignore_ascii_case("db") {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    !lower.ends_with("-wal") && !lower.ends_with("-shm") && !lower.ends_with("-journal")
+}
+
+fn extract_wxid_from_account_id(account_id: &str) -> String {
+    if account_id.starts_with("wxid_")
+        && let Some((head, tail)) = account_id.rsplit_once('_')
+        && tail.len() == 4
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+        && head.starts_with("wxid_")
+        && head.len() > "wxid_".len()
+    {
+        return head.to_owned();
+    }
+    account_id.to_owned()
+}
+
+fn validate_non_empty_identifier<'a>(raw: &'a str, label: &str) -> Result<&'a str, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AppError::invalid_argument(
+            format!("参数 {label} 不能为空或包含控制字符。"),
+            format!("请传入合法的 {label} 标识后重试。"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_safe_md5(raw: &str) -> Result<String, AppError> {
+    validate_optional_hex_identifier(Some(raw), "MD5")?.ok_or_else(|| {
+        AppError::invalid_argument(
+            "媒体 MD5 标识格式非法。",
+            "仅允许合法的十六进制 MD5 摘要字符串。",
+        )
+    })
+}
+
+fn validate_optional_hex_identifier(
+    raw: Option<&str>,
+    label: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() > 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::invalid_argument(
+            format!("媒体 {label} 标识格式非法。"),
+            format!("仅允许合法的十六进制 {label} 字符串。"),
+        ));
+    }
+    Ok(Some(lower))
+}
+
+fn is_thumbnail_filename(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    let stem = Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    stem.ends_with("_t")
+        || stem.ends_with("_thumb")
+        || Path::new(stem)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("t"))
+        || stem.ends_with("-t")
+        || stem.ends_with("_thum")
+}
+
+fn extract_cache_key_and_mime(output_path: &str) -> Result<(String, &'static str), AppError> {
+    let key = Path::new(output_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            AppError::media_error(
+                "解码产物缺少合法缓存文件名。",
+                "请重新触发媒体按需解码。",
+            )
+        })?;
+    let mime = mime_for_cache_key(key).ok_or_else(|| {
+        AppError::media_error(
+            "解码产物扩展名不在允许的安全白名单内。",
+            "仅允许 jpg/png/gif/webp/bmp/wav 格式媒体进入浏览器预览。",
+        )
+    })?;
+    Ok((key.to_owned(), mime))
+}
+
+fn mime_for_cache_key(cache_key: &str) -> Option<&'static str> {
+    let (hash, ext) = cache_key.split_once('.')?;
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    match ext {
+        "jpg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "wav" => Some("audio/wav"),
+        _ => None,
+    }
+}
+
+fn probe_local_emoji_by_md5(source_root: &Path, md5: &str) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(source_root).ok()?;
+    let file_names = [
+        md5.to_owned(),
+        format!("{md5}.gif"),
+        format!("{md5}.png"),
+        format!("{md5}.jpg"),
+        format!("{md5}.webp"),
+        format!("{md5}.dat"),
+        format!("{md5}_t.dat"),
+    ];
+    for rel_dir in EMOJI_LOCAL_SUBDIRS {
+        let mut dir = canonical_root.clone();
+        for seg in rel_dir.split('/') {
+            dir.push(seg);
+        }
+        if !dir.is_dir() {
+            continue;
+        }
+        for name in &file_names {
+            let candidate = dir.join(name);
+            if let Some(verified) = verify_existing_file_within_root(&canonical_root, &candidate) {
+                return Some(verified);
+            }
+        }
+    }
+    None
+}
+
+fn probe_local_voice_file(
+    source_root: &Path,
+    local_id: Option<i64>,
+    server_id: Option<i64>,
+    client_msg_id: Option<&str>,
+) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(source_root).ok()?;
+    let mut stems = Vec::new();
+    if let Some(cid) = client_msg_id
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
+        stems.push(cid.to_owned());
+    }
+    if let Some(svr) = server_id {
+        stems.push(svr.to_string());
+    }
+    if let Some(loc) = local_id {
+        stems.push(loc.to_string());
+    }
+
+    for rel_dir in VOICE_LOCAL_SUBDIRS {
+        let mut dir = canonical_root.clone();
+        for seg in rel_dir.split('/') {
+            dir.push(seg);
+        }
+        if !dir.is_dir() {
+            continue;
+        }
+        for stem in &stems {
+            for ext in ["silk", "amr", "aud"] {
+                let candidate = dir.join(format!("{stem}.{ext}"));
+                if let Some(verified) =
+                    verify_existing_file_within_root(&canonical_root, &candidate)
+                {
+                    return Some(verified);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn verify_existing_file_within_root(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let resolved = fs::canonicalize(candidate).ok()?;
+    if !resolved.starts_with(canonical_root) || resolved == canonical_root {
+        return None;
+    }
+    fs::metadata(&resolved)
+        .is_ok_and(|m| m.is_file())
+        .then_some(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::Duration;
+
+    use memotrace_core_crypto::test_support::{
+        build_plaintext_sqlite_with_reserve, write_synthetic_encrypted_db,
+    };
+    use memotrace_core_crypto::{KeyHex, OfflineV2MediaKey, SALT_SIZE};
+    use memotrace_core_db::synthetic::generate_synthetic_account;
+    use memotrace_core_key::{AccountSourceKind, save_verified_vault};
+    use memotrace_core_media::WXAM_HEADER_PREFIX;
+    use tempfile::TempDir;
+
+    use crate::setup::{
+        ImportManualKeyInput, RunInitialDecryptInput, import_manual_key_in_workspace,
+        run_initial_decrypt_with_paths_and_viewer, switch_active_account_with_paths_and_viewer,
+    };
+
+    const SYNTHETIC_HEX_A: &str =
+        "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";
+
+    fn must_ok<T, E: core::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{ctx}: {err:?}"),
+        }
+    }
+
+    fn must_err<T: core::fmt::Debug, E>(res: Result<T, E>, ctx: &str) -> E {
+        match res {
+            Ok(v) => panic!("{ctx}: expected Err, got Ok({v:?})"),
+            Err(err) => err,
+        }
+    }
+
+    fn test_paths_for(root: &Path) -> ConfigPaths {
+        let app_data_dir = root.join("MemoTrace");
+        let default_workspace_dir = root.join("workspace");
+        ConfigPaths {
+            app_data_dir,
+            default_workspace_dir,
+        }
+    }
+
+    fn setup_synthetic_viewer_env() -> (TempDir, ConfigPaths, memotrace_core_db::synthetic::SyntheticWorkspace) {
+        let temp = must_ok(TempDir::new(), "创建临时测试目录");
+        let synth = must_ok(generate_synthetic_account(temp.path()), "生成合成账号库");
+        let paths = test_paths_for(temp.path());
+        let cfg = GlobalConfig {
+            schema_version: 1,
+            workspace_dir: temp.path().join("workspace").to_string_lossy().into_owned(),
+            active_account_id: Some(synth.account_id.clone()),
+            update_check_enabled: false,
+            proxy_url: None,
+            theme: config::ThemePreference::System,
+            ffmpeg_path: None,
+        };
+        must_ok(
+            config::save_global_config_with_paths(&paths, cfg),
+            "写入合成工作区 config.json",
+        );
+        (temp, paths, synth)
+    }
+
+    fn save_vault_for_synthetic_account(
+        workspace_dir: &Path,
+        synth: &memotrace_core_db::synthetic::SyntheticWorkspace,
+        v2_media_key: Option<OfflineV2MediaKey>,
+    ) {
+        let scratch = synth.root_dir.join("_vault_scratch");
+        must_ok(fs::create_dir_all(&scratch), "创建加密临时目录");
+        let key = must_ok(KeyHex::from_passphrase_hex(SYNTHETIC_HEX_A), "解析主密钥");
+        let enc_db = synth.source_account_dir.join("db_storage").join("contact.db");
+        must_ok(
+            write_synthetic_encrypted_db(
+                &scratch,
+                &enc_db,
+                &key,
+                [0x33_u8; SALT_SIZE],
+                &["CREATE TABLE contact(username TEXT PRIMARY KEY);"],
+            ),
+            "生成合成加密库供 DPAPI 保险库验真",
+        );
+        let _ = fs::remove_dir_all(&scratch);
+
+        let mut ks = KeySet::with_master_key(key);
+        ks.v2_media_key = v2_media_key;
+
+        let meta = VaultMetadata::new(
+            &synth.account_id,
+            &synth.wxid,
+            AccountSourceKind::OfflineDirectory,
+            synth
+                .source_account_dir
+                .join("db_storage")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .with_xwechat_files_dir(synth.source_account_dir.to_string_lossy().as_ref());
+
+        must_ok(
+            save_verified_vault(workspace_dir, &meta, &ks, &[]),
+            "保存带离线 V2 密钥的 DPAPI 保险库",
+        );
+    }
+
+    // 纯 Rust 标准 AES-128 单块加密（仅测试构造合成 V2 .dat 容器用，无外部依赖）
+    #[allow(clippy::many_single_char_names)]
+    fn aes128_encrypt_block(key: &[u8; 16], input: &[u8; 16]) -> [u8; 16] {
+        const SBOX: [u8; 256] = [
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+            0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+            0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+            0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+            0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+            0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+            0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+            0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+            0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+            0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+            0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+            0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+            0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+            0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+        ];
+        const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        const fn xtime(x: u8) -> u8 {
+            if (x & 0x80) != 0 {
+                (x << 1) ^ 0x1b
+            } else {
+                x << 1
+            }
+        }
+
+        let mut rk = [0_u8; 176];
+        rk[..16].copy_from_slice(key);
+        for i in 4..44 {
+            let mut temp = [
+                rk[(i - 1) * 4],
+                rk[(i - 1) * 4 + 1],
+                rk[(i - 1) * 4 + 2],
+                rk[(i - 1) * 4 + 3],
+            ];
+            if i % 4 == 0 {
+                temp = [
+                    SBOX[usize::from(temp[1])] ^ RCON[i / 4 - 1],
+                    SBOX[usize::from(temp[2])],
+                    SBOX[usize::from(temp[3])],
+                    SBOX[usize::from(temp[0])],
+                ];
+            }
+            for b in 0..4 {
+                rk[i * 4 + b] = rk[(i - 4) * 4 + b] ^ temp[b];
+            }
+        }
+
+        let mut s = *input;
+        for i in 0..16 {
+            s[i] ^= rk[i];
+        }
+        for round in 1..=10 {
+            for b in &mut s {
+                *b = SBOX[usize::from(*b)];
+            }
+            // ShiftRows
+            let t = s;
+            s[1] = t[5];
+            s[5] = t[9];
+            s[9] = t[13];
+            s[13] = t[1];
+            s[2] = t[10];
+            s[6] = t[14];
+            s[10] = t[2];
+            s[14] = t[6];
+            s[3] = t[15];
+            s[7] = t[3];
+            s[11] = t[7];
+            s[15] = t[11];
+
+            if round < 10 {
+                for col in 0..4 {
+                    let i = col * 4;
+                    let (a, b, c, d) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    let e = a ^ b ^ c ^ d;
+                    s[i] ^= e ^ xtime(a ^ b);
+                    s[i + 1] ^= e ^ xtime(b ^ c);
+                    s[i + 2] ^= e ^ xtime(c ^ d);
+                    s[i + 3] ^= e ^ xtime(d ^ a);
+                }
+            }
+            for i in 0..16 {
+                s[i] ^= rk[round * 16 + i];
+            }
+        }
+        s
+    }
+
+    fn build_synthetic_v2_jpeg(aes_key: &[u8; 16], xor_key: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        ];
+        jpeg.extend_from_slice(&[0x42_u8; 40]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        // 前 16 字节 + PKCS7 整块 0x10 填充（共 32 字节密文），尾部 16 字节 XOR
+        let mut b0 = [0_u8; 16];
+        b0.copy_from_slice(&jpeg[..16]);
+        let b1 = [0x10_u8; 16];
+        let c0 = aes128_encrypt_block(aes_key, &b0);
+        let c1 = aes128_encrypt_block(aes_key, &b1);
+
+        let mid = &jpeg[16..jpeg.len() - 16];
+        let tail = &jpeg[jpeg.len() - 16..];
+
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(V2_HEADER_PREFIX);
+        v2.extend_from_slice(&16_u32.to_le_bytes());
+        v2.extend_from_slice(&16_u32.to_le_bytes());
+        v2.push(0x01);
+        v2.extend_from_slice(&c0);
+        v2.extend_from_slice(&c1);
+        v2.extend_from_slice(mid);
+        v2.extend(tail.iter().map(|&b| b ^ xor_key));
+        (jpeg, v2)
+    }
+
+    fn synthetic_png_bytes() -> Vec<u8> {
+        vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ]
+    }
+
+    fn synthetic_wxam_bytes() -> Vec<u8> {
+        let hevc = [
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89,
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x12, 0x34, 0x56, 0x78,
+        ];
+        let mut wxgf = Vec::with_capacity(16 + hevc.len());
+        wxgf.extend_from_slice(WXAM_HEADER_PREFIX);
+        wxgf.extend_from_slice(&1_u32.to_le_bytes());
+        wxgf.extend_from_slice(&16_u32.to_le_bytes());
+        wxgf.extend_from_slice(&u32::try_from(hevc.len()).unwrap_or(0).to_le_bytes());
+        wxgf.extend_from_slice(&hevc);
+        wxgf
+    }
+
+    fn synthetic_valid_silk_v3_bytes() -> Vec<u8> {
+        // Tencent SILK v3 前导头 + 两个空分包（触发 PLC 有效帧解码）+ -1 结束标记
+        let mut out = b"\x02#!SILK_V3".to_vec();
+        out.extend_from_slice(&0_i16.to_le_bytes());
+        out.extend_from_slice(&0_i16.to_le_bytes());
+        out.extend_from_slice(&(-1_i16).to_le_bytes());
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn context_sessions_cross_shard_pagination_and_zero_aes_key_leak() {
+        let (_temp, paths, synth) = setup_synthetic_viewer_env();
+        let state = ViewerState::default();
+
+        let ctx = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "加载浏览上下文",
+        );
+        assert_eq!(ctx.account_id, synth.account_id);
+        assert_eq!(ctx.wxid, synth.wxid);
+        assert_eq!(ctx.message_shard_count, 2);
+        assert!(ctx.has_session_db);
+        assert!(ctx.has_contact_db);
+        assert!(ctx.has_head_image_db);
+        assert!(ctx.has_hardlink_db);
+        assert!(ctx.has_media_shards);
+        assert!(!ctx.has_ffmpeg_configured);
+
+        // 会话列表倒序 + 本地关键字搜索
+        let all_sessions = must_ok(
+            list_viewer_sessions_with_paths(&paths, &state, None),
+            "列举全部会话",
+        );
+        assert_eq!(all_sessions.len(), 2);
+        assert_eq!(all_sessions[0].session_id, synth.group_session_id);
+        assert!(all_sessions[0].is_group);
+        assert_eq!(
+            all_sessions[0].last_message_preview.as_deref(),
+            Some("群聊最新消息")
+        );
+        assert!(!all_sessions[0].has_avatar);
+        assert_eq!(all_sessions[1].session_id, synth.direct_session_id);
+        assert!(all_sessions[1].has_avatar);
+
+        let filtered = must_ok(
+            list_viewer_sessions_with_paths(&paths, &state, Some("阿丽丝")),
+            "关键字过滤会话",
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].session_id, synth.direct_session_id);
+
+        // 群聊跨 message_0.db & message_1.db 倒序稳定分页（共 9 条，每页 4 条）
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        loop {
+            let page = must_ok(
+                get_session_messages_with_paths(
+                    &paths,
+                    &state,
+                    &GetSessionMessagesInput {
+                        session_id: synth.group_session_id.clone(),
+                        before: cursor.clone(),
+                        limit: 4,
+                    },
+                ),
+                "跨分片分页查询",
+            );
+            collected.extend(page.messages);
+            if !page.has_more {
+                break;
+            }
+            assert!(page.next_cursor.is_some());
+            cursor = page.next_cursor;
+        }
+        assert_eq!(collected.len(), 9);
+        assert!(collected.iter().any(|m| m.shard.starts_with("message_0.db::")));
+        assert!(collected.iter().any(|m| m.shard.starts_with("message_1.db::")));
+        for pair in collected.windows(2) {
+            assert!(pair[0].timestamp >= pair[1].timestamp);
+        }
+
+        // 验证包含 aes_key 的 Image 原始消息映射到 ViewerMessageDto 后 JSON 绝不泄漏 aes_key
+        let rich_with_aes = RichMessageRecord {
+            record: memotrace_core_db::MessageRecord {
+                local_id: 99,
+                server_id: 9900,
+                session_id: synth.direct_session_id.clone(),
+                sender_id: synth.wxid.clone(),
+                sender_name: "我".to_owned(),
+                is_self: true,
+                timestamp: 1_764_318_000,
+                kind: MessageKind::Image,
+                text: "[图片]".to_owned(),
+            },
+            shard: "message_0.db".to_owned(),
+            raw_type: 3,
+            full_local_type: 3,
+            compress_flag: 0,
+            was_zstd_compressed: false,
+            content: ParsedContent::Image {
+                md5: Some(synth.existing_image_md5.clone()),
+                aes_key: Some("SUPER_SECRET_IMAGE_AES_KEY_NEVER_LEAK".to_owned()),
+                length: Some(4096),
+                thumb_length: Some(512),
+                local_file_stem: Some("abcdef0123456789abcdef0123456789".to_owned()),
+            },
+        };
+        let dto = map_rich_message_to_dto(rich_with_aes);
+        let serialized = must_ok(serde_json::to_string(&dto), "序列化 ViewerMessageDto");
+        assert!(!serialized.contains("aes_key"));
+        assert!(!serialized.contains("SUPER_SECRET_IMAGE_AES_KEY_NEVER_LEAK"));
+        assert!(serialized.contains(r#""type":"image""#));
+        assert!(serialized.contains(r#""local_file_stem":"abcdef0123456789abcdef0123456789""#));
+
+        // 联系人与附件元数据（绝不返回磁盘绝对路径）及头像二进制读取
+        let contact = must_ok(
+            get_viewer_contact_with_paths(&paths, &state, &synth.direct_session_id),
+            "查询联系人",
+        );
+        assert!(contact.is_some());
+
+        let att = must_ok(
+            get_attachment_metadata_with_paths(&paths, &state, &synth.existing_file_md5),
+            "查询附件元数据",
+        )
+        .unwrap_or_else(|| panic!("应命中合成 PDF 附件元数据"));
+        assert_eq!(att.file_name, "report.pdf");
+        let att_json = must_ok(serde_json::to_string(&att), "序列化 AttachmentMetaDto");
+        assert!(!att_json.contains("resolved_path"));
+
+        let avatar = must_ok(
+            get_contact_avatar_bytes_with_paths(&paths, &state, &synth.direct_session_id),
+            "读取联系人头像字节",
+        );
+        assert!(avatar.starts_with(b"\x89PNG"));
+
+        let missing_avatar = must_err(
+            get_contact_avatar_bytes_with_paths(&paths, &state, "wxid_synthetic_no_avatar"),
+            "缺失头像应返回 MEDIA_NOT_FOUND",
+        );
+        assert_eq!(missing_avatar.code, "MEDIA_NOT_FOUND");
+
+        let missing_session = must_err(
+            get_session_messages_with_paths(
+                &paths,
+                &state,
+                &GetSessionMessagesInput {
+                    session_id: "wxid_synthetic_nonexistent_chat".to_owned(),
+                    before: None,
+                    limit: 20,
+                },
+            ),
+            "不存在会话应返回 SESSION_NOT_FOUND",
+        );
+        assert_eq!(missing_session.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn inactive_account_missing_db_and_invalid_cache_key_errors() {
+        let temp = must_ok(TempDir::new(), "临时目录");
+        let paths = test_paths_for(temp.path());
+        let state = ViewerState::default();
+
+        // 1. 无激活账号 -> ACCOUNT_NOT_ACTIVE
+        let _ = must_ok(config::load_global_config_with_paths(&paths), "初始化默认配置");
+        let err_inactive = must_err(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "未激活账号应报错",
+        );
+        assert_eq!(err_inactive.code, "ACCOUNT_NOT_ACTIVE");
+
+        // 2. 激活账号但缺失明文库 -> DECRYPTED_DB_MISSING
+        let mut cfg = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        cfg.active_account_id = Some("wxid_synthetic_empty".to_owned());
+        must_ok(config::save_global_config_with_paths(&paths, cfg), "保存激活账号");
+        let err_missing_db = must_err(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "缺失明文库应报错",
+        );
+        assert_eq!(err_missing_db.code, "DECRYPTED_DB_MISSING");
+
+        // 3. 非法缓存键拦截 -> INVALID_ARGUMENT
+        let (_t2, paths2, _synth2) = setup_synthetic_viewer_env();
+        let state2 = ViewerState::default();
+        for bad_key in [
+            "../secret.jpg",
+            "sub/0000000000000000000000000000000000000000000000000000000000000000.jpg",
+            "0000000000000000000000000000000000000000000000000000000000000000.exe",
+            "not-a-sha256.png",
+        ] {
+            let err = must_err(
+                read_cached_media_bytes_with_paths(&paths2, &state2, bad_key),
+                "非法缓存键必须被拦截",
+            );
+            assert_eq!(err.code, "INVALID_ARGUMENT");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn thumb_original_variants_offline_v2_wxam_fallback_and_silk_cache_dedup() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace_dir = temp.path().join("workspace");
+
+        // 配置真实 DPAPI 保险库含离线 V2 密钥（无本地 kvcomm 目录）
+        let aes_key = [
+            0x10, 0x22, 0x34, 0x46, 0x58, 0x6A, 0x7C, 0x8E, 0x91, 0xA3, 0xB5, 0xC7, 0xD9, 0xEB,
+            0x0D, 0x1F,
+        ];
+        let xor_key = 0x5A_u8;
+        save_vault_for_synthetic_account(
+            &workspace_dir,
+            &synth,
+            Some(OfflineV2MediaKey::from_raw(aes_key, xor_key)),
+        );
+
+        let attach_dir = synth
+            .source_account_dir
+            .join("msg")
+            .join("attach")
+            .join("2026-11");
+
+        // 1. 写入 V2 原图 + V1 缩略图（同目录下 *_t.dat）
+        let (plain_jpg, v2_orig) = build_synthetic_v2_jpeg(&aes_key, xor_key);
+        must_ok(
+            fs::write(attach_dir.join("synthetic_img.dat"), &v2_orig),
+            "写入 V2 原图",
+        );
+        let plain_thumb = synthetic_png_bytes();
+        let v1_thumb: Vec<u8> = plain_thumb.iter().map(|&b| b ^ 0x33).collect();
+        must_ok(
+            fs::write(attach_dir.join("synthetic_img_t.dat"), &v1_thumb),
+            "写入 V1 缩略图",
+        );
+
+        let state = ViewerState::default();
+        let ctx = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "加载带离线 V2 的上下文",
+        );
+        assert!(ctx.has_v2_media_key);
+
+        // variant = "thumb" 优先解码缩略图（PNG）
+        let thumb_res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(synth.existing_image_md5.clone()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Thumb,
+                },
+            ),
+            "解码缩略图变体",
+        );
+        assert_eq!(thumb_res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(thumb_res.mime_type.as_deref(), Some("image/png"));
+        assert!(!thumb_res.cache_hit);
+        let thumb_key = thumb_res
+            .cache_key
+            .clone()
+            .unwrap_or_else(|| panic!("缩略图应返回 cache_key"));
+        let thumb_bytes = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, &thumb_key),
+            "读取缩略图缓存字节",
+        );
+        assert_eq!(thumb_bytes, plain_thumb);
+
+        // variant = "original" 升级解码 V2 原图（通过 vault.dpapi 离线 V2 密钥验真后缓存 JPEG）
+        let orig_res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(synth.existing_image_md5.clone()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "解码原图 V2 变体",
+        );
+        assert_eq!(orig_res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(orig_res.mime_type.as_deref(), Some("image/jpeg"));
+        assert!(!orig_res.cache_hit);
+        let orig_key = orig_res
+            .cache_key
+            .clone()
+            .unwrap_or_else(|| panic!("原图应返回 cache_key"));
+        let orig_bytes = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, &orig_key),
+            "读取原图缓存字节",
+        );
+        assert_eq!(orig_bytes, plain_jpg);
+
+        // 二次请求命中去重缓存
+        let orig_res_2 = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(synth.existing_image_md5.clone()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "二次请求命中原图缓存",
+        );
+        assert!(orig_res_2.cache_hit);
+        assert_eq!(orig_res_2.cache_key, orig_res.cache_key);
+
+        // 2. 将原图替换为 WxAM（未配置 ffmpeg_path）-> 诚实降级为 FallbackThumbnail 并送达缩略图
+        must_ok(
+            fs::write(attach_dir.join("synthetic_img.dat"), synthetic_wxam_bytes()),
+            "写入 WxAM 原图",
+        );
+        let wxam_res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(synth.existing_image_md5.clone()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "WxAM 无 ffmpeg 诚实降级",
+        );
+        assert_eq!(wxam_res.status, ResolvedMediaStatus::FallbackThumbnail);
+        assert_eq!(wxam_res.cache_key.as_deref(), Some(thumb_key.as_str()));
+        assert_eq!(wxam_res.mime_type.as_deref(), Some("image/png"));
+        assert!(
+            wxam_res
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("ffmpeg"))
+        );
+
+        // 3. 本地缺失 Emoji -> NotFound（不联网）
+        let missing_emoji = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some("eeee4444eeee4444eeee4444eeee4444".to_owned()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Emoji,
+                    variant: ViewerImageVariant::Thumb,
+                },
+            ),
+            "本地缺失 Emoji 应安全返回 NotFound",
+        );
+        assert_eq!(missing_emoji.status, ResolvedMediaStatus::NotFound);
+        assert!(missing_emoji.cache_key.is_none());
+
+        // 4. 语音回退本地 SILK v3 文件 -> 24kHz WAV 缓存去重（先使用本地文件回退路径测试真转码）
+        let voice_dir = synth.source_account_dir.join("msg").join("voice");
+        must_ok(fs::create_dir_all(&voice_dir), "创建合成语音目录");
+        must_ok(
+            fs::write(
+                voice_dir.join("voice_local_clip.silk"),
+                synthetic_valid_silk_v3_bytes(),
+            ),
+            "写入合成 SILK v3 语音文件",
+        );
+
+        let voice_1 = must_ok(
+            resolve_viewer_voice_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVoiceInput {
+                    session_id: synth.direct_session_id.clone(),
+                    local_id: 999,
+                    server_id: 999_999,
+                    client_msg_id: Some("voice_local_clip".to_owned()),
+                },
+            ),
+            "首次 SILK 转 WAV",
+        );
+        assert_eq!(voice_1.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(voice_1.mime_type.as_deref(), Some("audio/wav"));
+        assert!(!voice_1.cache_hit);
+        let wav_key = voice_1
+            .cache_key
+            .clone()
+            .unwrap_or_else(|| panic!("应产出 WAV cache_key"));
+        let wav_bytes = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, &wav_key),
+            "读取缓存 WAV 字节",
+        );
+        assert!(wav_bytes.starts_with(b"RIFF"));
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+
+        let voice_2 = must_ok(
+            resolve_viewer_voice_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVoiceInput {
+                    session_id: synth.direct_session_id.clone(),
+                    local_id: 999,
+                    server_id: 999_999,
+                    client_msg_id: Some("voice_local_clip".to_owned()),
+                },
+            ),
+            "二次请求命中 WAV 缓存去重",
+        );
+        assert!(voice_2.cache_hit);
+        assert_eq!(voice_2.cache_key, voice_1.cache_key);
+
+        // 验证 media_0.db 条件下推命中 BLOB（合成库中的 6B 截断 SILK 会进入解码器返回 MEDIA_ERROR 而非 NotFound）
+        let media_db_err = must_err(
+            resolve_viewer_voice_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVoiceInput {
+                    session_id: synth.direct_session_id.clone(),
+                    local_id: synth.voice_local_id,
+                    server_id: synth.voice_server_id,
+                    client_msg_id: None,
+                },
+            ),
+            "media_0.db 合成截断 SILK 应命中解码器返回 MEDIA_ERROR",
+        );
+        assert_eq!(media_db_err.code, "MEDIA_ERROR");
+
+        // 缺失语音 -> NotFound
+        let missing_voice = must_ok(
+            resolve_viewer_voice_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVoiceInput {
+                    session_id: synth.direct_session_id,
+                    local_id: 888,
+                    server_id: 888_888,
+                    client_msg_id: None,
+                },
+            ),
+            "缺失语音应返回 NotFound",
+        );
+        assert_eq!(missing_voice.status, ResolvedMediaStatus::NotFound);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_sixteen_viewer_message_content_variants_match_frontend_type_tags() {
+        let dummy_card = |category: ViewerInfoCardCategory| ViewerInfoCardDto {
+            category,
+            title: "标题".to_owned(),
+            subtitle: Some("副标题".to_owned()),
+            details: vec![("字段".to_owned(), "值".to_owned())],
+        };
+
+        let samples: [(&str, ViewerMessageContentDto); 16] = [
+            ("text", ViewerMessageContentDto::Text { text: "hi".to_owned() }),
+            (
+                "image",
+                ViewerMessageContentDto::Image {
+                    md5: Some("11111111111111111111111111111111".to_owned()),
+                    local_file_stem: Some("22222222222222222222222222222222".to_owned()),
+                    length: Some(128),
+                    thumb_length: Some(32),
+                },
+            ),
+            (
+                "voice",
+                ViewerMessageContentDto::Voice {
+                    length_ms: Some(2500),
+                    voice_format: Some(4),
+                    client_msg_id: Some("c1".to_owned()),
+                },
+            ),
+            (
+                "video",
+                ViewerMessageContentDto::Video {
+                    md5: None,
+                    length: Some(1024),
+                    play_length_sec: Some(5),
+                    thumb_length: Some(64),
+                },
+            ),
+            (
+                "file",
+                ViewerMessageContentDto::File {
+                    file_name: "a.pdf".to_owned(),
+                    size_bytes: Some(99),
+                    ext: Some("pdf".to_owned()),
+                    md5: None,
+                },
+            ),
+            (
+                "link",
+                ViewerMessageContentDto::Link {
+                    title: "doc".to_owned(),
+                    description: None,
+                    url: Some("https://example.invalid".to_owned()),
+                    source_name: None,
+                    card: dummy_card(ViewerInfoCardCategory::Link),
+                },
+            ),
+            (
+                "quote",
+                ViewerMessageContentDto::Quote {
+                    text: "ok".to_owned(),
+                    quoted_sender: Some("Alice".to_owned()),
+                    quoted_content: "ping".to_owned(),
+                    quoted_server_id: Some(1),
+                    quoted_type: Some(1),
+                },
+            ),
+            (
+                "merged_forward",
+                ViewerMessageContentDto::MergedForward {
+                    title: "转发".to_owned(),
+                    items: vec![],
+                    truncated_by_depth: false,
+                },
+            ),
+            ("system", ViewerMessageContentDto::System { text: "sys".to_owned() }),
+            (
+                "emoji",
+                ViewerMessageContentDto::Emoji {
+                    md5: None,
+                    product_id: None,
+                    local_cache_key: None,
+                    width: Some(120),
+                    height: Some(120),
+                    card: dummy_card(ViewerInfoCardCategory::Emoji),
+                },
+            ),
+            (
+                "red_packet",
+                ViewerMessageContentDto::RedPacket {
+                    card: dummy_card(ViewerInfoCardCategory::RedPacket),
+                },
+            ),
+            (
+                "transfer",
+                ViewerMessageContentDto::Transfer {
+                    card: dummy_card(ViewerInfoCardCategory::Transfer),
+                },
+            ),
+            (
+                "call",
+                ViewerMessageContentDto::Call {
+                    card: dummy_card(ViewerInfoCardCategory::Call),
+                },
+            ),
+            (
+                "location",
+                ViewerMessageContentDto::Location {
+                    card: dummy_card(ViewerInfoCardCategory::Location),
+                },
+            ),
+            (
+                "mini_program",
+                ViewerMessageContentDto::MiniProgram {
+                    card: dummy_card(ViewerInfoCardCategory::MiniProgram),
+                },
+            ),
+            (
+                "unknown",
+                ViewerMessageContentDto::Unknown {
+                    raw_type: 9999,
+                    summary: "raw".to_owned(),
+                },
+            ),
+        ];
+
+        for (expected_tag, variant) in samples {
+            let val = must_ok(serde_json::to_value(&variant), "序列化消息内容变体");
+            assert_eq!(
+                val.get("type").and_then(serde_json::Value::as_str),
+                Some(expected_tag)
+            );
+            assert!(val.get("aes_key").is_none());
+        }
+    }
+
+    #[test]
+    fn decode_concurrency_guard_enforces_bounded_permits() {
+        let limiter = DecodeConcurrencyLimiter::new(2);
+        assert_eq!(limiter.max_permits(), 2);
+
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+
+        for _ in 0..6 {
+            let lim = limiter.clone();
+            let cur = Arc::clone(&current);
+            let pk = Arc::clone(&peak);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                let _permit = lim.acquire();
+                let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                pk.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(20));
+                cur.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+
+        for h in handles {
+            must_ok(h.join(), "等待并发解码线程结束");
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(limiter.active_count(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn write_guard_drains_readers_blocks_concurrent_browse_and_allows_windows_redecrypt() {
+        let temp = must_ok(TempDir::new(), "创建重跑解密并发测试目录");
+        let paths = test_paths_for(temp.path());
+        let cfg = must_ok(config::load_global_config_with_paths(&paths), "初始化默认配置");
+        let workspace = PathBuf::from(&cfg.workspace_dir);
+
+        let account_id = "wxid_synthetic_locktest";
+        let source_account_dir = temp.path().join("offline_src").join(account_id);
+        let db_storage = source_account_dir.join("db_storage");
+        let contact_dir = db_storage.join("contact");
+        must_ok(fs::create_dir_all(&contact_dir), "创建源 db_storage/contact");
+
+        let scratch = temp.path().join("_enc_scratch");
+        must_ok(fs::create_dir_all(&scratch), "创建加密临时目录");
+        let key = must_ok(KeyHex::from_passphrase_hex(SYNTHETIC_HEX_A), "解析主密钥");
+        must_ok(
+            write_synthetic_encrypted_db(
+                &scratch,
+                &contact_dir.join("contact.db"),
+                &key,
+                [0x45_u8; SALT_SIZE],
+                &[
+                    "CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT);
+                     INSERT INTO contact VALUES ('wxid_synthetic_friend', '', 'FriendV1', '', '');",
+                ],
+            ),
+            "写入合成加密 contact.db",
+        );
+        let _ = fs::remove_dir_all(&scratch);
+
+        // 1. 手动导入密钥并执行首次解密
+        must_ok(
+            import_manual_key_in_workspace(
+                &workspace,
+                &ImportManualKeyInput {
+                    account_id: account_id.to_owned(),
+                    wxid: account_id.to_owned(),
+                    db_storage_dir: db_storage.to_string_lossy().into_owned(),
+                    source_account_dir: Some(source_account_dir.to_string_lossy().into_owned()),
+                    is_offline: true,
+                    input_mode: "master_hex".to_owned(),
+                    secret_payload: SYNTHETIC_HEX_A.to_owned(),
+                    key_mode: "passphrase".to_owned(),
+                    offline_v2_key_hex: None,
+                    offline_v2_xor_hex: None,
+                },
+            ),
+            "导入密钥",
+        );
+
+        let state = ViewerState::default();
+        let first_decrypt = must_ok(
+            run_initial_decrypt_with_paths_and_viewer(
+                &paths,
+                &RunInitialDecryptInput {
+                    account_id: account_id.to_owned(),
+                    db_storage_dir: db_storage.to_string_lossy().into_owned(),
+                    force_full: false,
+                },
+                &state,
+            ),
+            "首次解密",
+        );
+        assert_eq!(first_decrypt.decrypted, 1);
+
+        // 2. 浏览打开只读连接并缓存 ViewerSession（真实持有 Windows SQLite 文件句柄）
+        let contact_v1 = must_ok(
+            get_viewer_contact_with_paths(&paths, &state, "wxid_synthetic_friend"),
+            "首次浏览读取联系人",
+        )
+        .unwrap_or_else(|| panic!("应读取到 FriendV1"));
+        assert_eq!(contact_v1.nick_name.as_deref(), Some("FriendV1"));
+        assert!(state.has_cached_session());
+
+        // 3. 验证在途读排空 + 解密写守卫持有期间拒绝并发浏览与重入解密
+        let reader_guard = must_ok(state.acquire_read_guard(account_id), "模拟在途只读请求");
+        assert_eq!(state.active_reader_count(account_id), 1);
+
+        let state_for_writer = state.clone();
+        let writer_ready = Arc::new(Barrier::new(2));
+        let writer_acquired = Arc::new(AtomicUsize::new(0));
+        let bar_w = Arc::clone(&writer_ready);
+        let acq_w = Arc::clone(&writer_acquired);
+
+        let writer_thread = thread::spawn(move || {
+            bar_w.wait();
+            let write_guard = must_ok(
+                state_for_writer.acquire_write_guard(account_id),
+                "写守卫应等待在途读归零后成功获取",
+            );
+            acq_w.store(1, Ordering::SeqCst);
+
+            // 写守卫持有期间：并发浏览与重入解密必须立即返回 ACCOUNT_BUSY
+            let browse_err = must_err(
+                state_for_writer.acquire_read_guard(account_id),
+                "解密期并发浏览应返回 ACCOUNT_BUSY",
+            );
+            assert_eq!(browse_err.code, "ACCOUNT_BUSY");
+            let reenter_err = must_err(
+                state_for_writer.acquire_write_guard(account_id),
+                "解密期重入解密应返回 ACCOUNT_BUSY",
+            );
+            assert_eq!(reenter_err.code, "ACCOUNT_BUSY");
+            assert!(!state_for_writer.has_cached_session());
+
+            drop(write_guard);
+        });
+
+        writer_ready.wait();
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            writer_acquired.load(Ordering::SeqCst),
+            0,
+            "在途只读请求尚未释放前，写守卫不得提前放行"
+        );
+        // 释放只读守卫，唤醒写守卫
+        drop(reader_guard);
+        must_ok(writer_thread.join(), "等待写守卫测试线程完成");
+        assert_eq!(writer_acquired.load(Ordering::SeqCst), 1);
+        assert!(!state.is_account_busy(account_id));
+
+        // 4. 重新打开只读会话持有文件句柄，随后立即强制全量重跑解密替换明文库（验证 Windows 无文件锁冲突）
+        let _ = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "重跑解密前重新持有只读连接",
+        );
+        assert!(state.has_cached_session());
+
+        let second_decrypt = must_ok(
+            run_initial_decrypt_with_paths_and_viewer(
+                &paths,
+                &RunInitialDecryptInput {
+                    account_id: account_id.to_owned(),
+                    db_storage_dir: db_storage.to_string_lossy().into_owned(),
+                    force_full: true,
+                },
+                &state,
+            ),
+            "浏览持有只读句柄后立即强制重跑解密不应出现 Windows 文件锁冲突",
+        );
+        assert_eq!(second_decrypt.decrypted, 1);
+        assert!(!state.has_cached_session());
+
+        // 5. 验证 switch_active_account 与 save_global_config 配置变更均可失效旧会话
+        let _ = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "重新建立会话",
+        );
+        assert!(state.has_cached_session());
+
+        let mut updated_cfg = must_ok(config::load_global_config_with_paths(&paths), "加载配置");
+        updated_cfg.ffmpeg_path = Some(
+            temp.path()
+                .join("bin")
+                .join("ffmpeg.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _ = must_ok(
+            save_global_config_with_paths_and_viewer(&paths, updated_cfg, &state),
+            "变更 ffmpeg_path 应失效旧会话",
+        );
+        assert!(!state.has_cached_session());
+
+        let _ = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "再次建立会话",
+        );
+        assert!(state.has_cached_session());
+        let _ = must_ok(
+            switch_active_account_with_paths_and_viewer(&paths, "wxid_synthetic_other", &state),
+            "切换激活账号应失效旧会话",
+        );
+        assert!(!state.has_cached_session());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wechat4_packed_stem_only_resolves_thumb_and_validates_image_inputs() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace_dir = temp.path().join("workspace");
+        save_vault_for_synthetic_account(&workspace_dir, &synth, None);
+
+        let state = ViewerState::default();
+        let page = must_ok(
+            get_session_messages_with_paths(
+                &paths,
+                &state,
+                &GetSessionMessagesInput {
+                    session_id: synth.direct_session_id.clone(),
+                    before: None,
+                    limit: 5,
+                },
+            ),
+            "读取单聊消息以获取分片会话 MD5",
+        );
+        let sess_md5 = page
+            .messages
+            .first()
+            .and_then(|m| {
+                m.shard
+                    .split_once("::Msg_")
+                    .or_else(|| m.shard.split_once("::msg_"))
+            })
+            .map_or_else(
+                || panic!("应能从 shard 提取会话 MD5"),
+                |(_, hash)| hash.to_ascii_lowercase(),
+            );
+
+        let stem = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let img_dir = synth
+            .source_account_dir
+            .join("msg")
+            .join("attach")
+            .join(&sess_md5)
+            .join("2025-11")
+            .join("Img");
+        must_ok(fs::create_dir_all(&img_dir), "创建微信 4.x Img 目录");
+
+        let plain_png = synthetic_png_bytes();
+        let v1_thumb: Vec<u8> = plain_png.iter().map(|&b| b ^ 0x33).collect();
+        must_ok(
+            fs::write(img_dir.join(format!("{stem}_t.dat")), &v1_thumb),
+            "写入仅凭 local_file_stem 定位的缩略图",
+        );
+
+        // 仅提供 local_file_stem（md5 为 None 或空串）应成功解析缩略图并读回明文字节
+        let res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some("   ".to_owned()),
+                    local_file_stem: Some(stem.to_owned()),
+                    timestamp: Some(1_764_316_850),
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Thumb,
+                },
+            ),
+            "仅凭 local_file_stem 解析微信 4.x 缩略图",
+        );
+        assert_eq!(res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(res.mime_type.as_deref(), Some("image/png"));
+        let cache_key = res
+            .cache_key
+            .as_deref()
+            .unwrap_or_else(|| panic!("应返回缩略图 cache_key"));
+        let cached_bytes = must_ok(
+            read_cached_media_bytes_with_paths(&paths, &state, cache_key),
+            "读取已缓存缩略图字节",
+        );
+        assert_eq!(cached_bytes, plain_png);
+
+        // 两者同为空 -> INVALID_ARGUMENT
+        let empty_err = must_err(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(String::new()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Thumb,
+                },
+            ),
+            "md5 与 local_file_stem 同时为空应报错",
+        );
+        assert_eq!(empty_err.code, "INVALID_ARGUMENT");
+
+        // 非法十六进制字符 -> INVALID_ARGUMENT
+        let bad_stem_err = must_err(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: None,
+                    local_file_stem: Some("../evil_stem".to_owned()),
+                    timestamp: None,
+                    session_id: synth.direct_session_id,
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Thumb,
+                },
+            ),
+            "非法 local_file_stem 应被拒绝",
+        );
+        assert_eq!(bad_stem_err.code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wechat4_hardlink_h_dat_and_sibling_thumb_resolve_tiered_variants() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace_dir = temp.path().join("workspace");
+        save_vault_for_synthetic_account(&workspace_dir, &synth, None);
+
+        let target_md5 = "99998888777766665555444433332222";
+        let dir1_hash = "aaaa1111bbbb2222cccc3333dddd4444";
+        let dir2_month = "2026-11";
+        let file_stem = "feedface0123456789abcdef01234567";
+
+        let img_dir = synth
+            .source_account_dir
+            .join("msg")
+            .join("attach")
+            .join(dir1_hash)
+            .join(dir2_month)
+            .join("Img");
+        must_ok(fs::create_dir_all(&img_dir), "创建微信 4.x hardlink Img 目录");
+
+        let plain_thumb = synthetic_png_bytes();
+        let v1_thumb: Vec<u8> = plain_thumb.iter().map(|&b| b ^ 0x33).collect();
+        must_ok(
+            fs::write(img_dir.join(format!("{file_stem}_t.dat")), &v1_thumb),
+            "写入兄弟 _t.dat 缩略图",
+        );
+
+        let mut plain_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        ];
+        plain_jpeg.extend_from_slice(&[0x55_u8; 24]);
+        plain_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let v1_orig: Vec<u8> = plain_jpeg.iter().map(|&b| b ^ 0x5A).collect();
+        must_ok(
+            fs::write(img_dir.join(format!("{file_stem}_h.dat")), &v1_orig),
+            "写入原图 _h.dat",
+        );
+
+        // 重建微信 4.x 风格 hardlink.db（dir1=会话哈希、dir2=YYYY-MM、file_name=<stem>_h.dat）
+        let scratch = temp.path().join("_hardlink_scratch");
+        must_ok(fs::create_dir_all(&scratch), "创建 hardlink 构造临时目录");
+        let insert_sql = format!(
+            "CREATE TABLE dir2id (id INTEGER PRIMARY KEY, username TEXT NOT NULL);
+             CREATE TABLE image_hardlink_info_v4 (md5 TEXT, file_name TEXT, file_size INTEGER, dir1 INTEGER, dir2 INTEGER);
+             INSERT INTO dir2id VALUES (10, '{dir1_hash}');
+             INSERT INTO dir2id VALUES (20, '{dir2_month}');
+             INSERT INTO image_hardlink_info_v4 VALUES ('{target_md5}', '{file_stem}_h.dat', {}, 10, 20);",
+            v1_orig.len()
+        );
+        let hardlink_bytes = must_ok(
+            build_plaintext_sqlite_with_reserve(&scratch, "hardlink.db", &[&insert_sql]),
+            "构建微信 4.x hardlink.db",
+        );
+        must_ok(
+            fs::write(synth.decrypted_db_dir.join("hardlink.db"), &hardlink_bytes),
+            "覆盖写入合成 hardlink.db",
+        );
+
+        let state = ViewerState::default();
+
+        // variant = "thumb" 命中兄弟 _t.dat（PNG）
+        let thumb_res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(target_md5.to_owned()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Thumb,
+                },
+            ),
+            "hardlink 兄弟 _t.dat 缩略图解析",
+        );
+        assert_eq!(thumb_res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(thumb_res.mime_type.as_deref(), Some("image/png"));
+        let thumb_bytes = must_ok(
+            read_cached_media_bytes_with_paths(
+                &paths,
+                &state,
+                thumb_res.cache_key.as_deref().unwrap_or_default(),
+            ),
+            "读取兄弟缩略图缓存",
+        );
+        assert_eq!(thumb_bytes, plain_thumb);
+
+        // variant = "original" 命中 _h.dat 原图（JPEG）
+        let orig_res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: Some(target_md5.to_owned()),
+                    local_file_stem: None,
+                    timestamp: None,
+                    session_id: synth.direct_session_id,
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "hardlink _h.dat 原图解析",
+        );
+        assert_eq!(orig_res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(orig_res.mime_type.as_deref(), Some("image/jpeg"));
+        let orig_bytes = must_ok(
+            read_cached_media_bytes_with_paths(
+                &paths,
+                &state,
+                orig_res.cache_key.as_deref().unwrap_or_default(),
+            ),
+            "读取原图缓存",
+        );
+        assert_eq!(orig_bytes, plain_jpeg);
+    }
+
+    #[test]
+    fn quote_mapping_sanitizes_residual_xml_and_aeskey_at_host_boundary() {
+        let make_quote = |text: &str, quoted_content: &str, quoted_type: Option<i32>, record_text: &str| {
+            RichMessageRecord {
+                record: memotrace_core_db::MessageRecord {
+                    local_id: 201,
+                    server_id: 900_201,
+                    session_id: "wxid_synthetic_alice".to_owned(),
+                    sender_id: "wxid_synthetic_self".to_owned(),
+                    sender_name: "我".to_owned(),
+                    is_self: true,
+                    timestamp: 1_764_319_000,
+                    kind: MessageKind::Quote,
+                    text: record_text.to_owned(),
+                },
+                shard: "message_0.db".to_owned(),
+                raw_type: 49,
+                full_local_type: 49,
+                compress_flag: 0,
+                was_zstd_compressed: false,
+                content: ParsedContent::Quote {
+                    text: text.to_owned(),
+                    quoted_sender: Some("Alice".to_owned()),
+                    quoted_content: quoted_content.to_owned(),
+                    quoted_server_id: Some(700_002),
+                    quoted_type,
+                },
+            }
+        };
+
+        // 1. 残留图片 XML 与 aeskey/cdnthumbaeskey 时在宿主边界降级为安全摘要
+        let raw_img_xml = r#"<?xml version="1.0"?><msg><img aeskey="SECRET_IMG_KEY" cdnthumbaeskey="SECRET_THUMB_KEY" md5="1111" /></msg>"#;
+        let img_quote_dto = map_rich_message_to_dto(make_quote(
+            "看看这张图",
+            raw_img_xml,
+            Some(3),
+            &format!("看看这张图 (引用 Alice: {raw_img_xml})"),
+        ));
+        let img_json = must_ok(serde_json::to_string(&img_quote_dto), "序列化图片引用 DTO");
+        assert!(!img_json.to_ascii_lowercase().contains("aeskey"));
+        assert!(!img_json.to_ascii_lowercase().contains("cdnthumbaeskey"));
+        assert!(!img_json.contains("<?xml"));
+        assert!(!img_json.contains("<msg"));
+        assert_eq!(img_quote_dto.text, "看看这张图 (引用 Alice: [图片])");
+        assert_eq!(
+            img_quote_dto.content,
+            ViewerMessageContentDto::Quote {
+                text: "看看这张图".to_owned(),
+                quoted_sender: Some("Alice".to_owned()),
+                quoted_content: "[图片]".to_owned(),
+                quoted_server_id: Some(700_002),
+                quoted_type: Some(3),
+            }
+        );
+
+        // 2. 残留链接 AppMsg XML 时同样降级
+        let raw_link_xml = r"<msg><appmsg><type>5</type><title>内部链接</title><aeskey>SECRET_LINK_KEY</aeskey></appmsg></msg>";
+        let link_quote_dto = map_rich_message_to_dto(make_quote(
+            "已读",
+            raw_link_xml,
+            Some(49),
+            "已读",
+        ));
+        let link_json = must_ok(serde_json::to_string(&link_quote_dto), "序列化链接引用 DTO");
+        assert!(!link_json.to_ascii_lowercase().contains("aeskey"));
+        assert!(!link_json.contains("<msg"));
+        assert!(!link_json.contains("<appmsg"));
+        assert_eq!(
+            link_quote_dto.content,
+            ViewerMessageContentDto::Quote {
+                text: "已读".to_owned(),
+                quoted_sender: Some("Alice".to_owned()),
+                quoted_content: "[引用消息]".to_owned(),
+                quoted_server_id: Some(700_002),
+                quoted_type: Some(49),
+            }
+        );
+
+        // 3. 普通纯文本引用完整保留
+        let plain_quote_dto = map_rich_message_to_dto(make_quote(
+            "好的收到",
+            "明天十点评审",
+            Some(1),
+            "好的收到 (引用 Alice: 明天十点评审)",
+        ));
+        assert_eq!(plain_quote_dto.text, "好的收到 (引用 Alice: 明天十点评审)");
+        assert_eq!(
+            plain_quote_dto.content,
+            ViewerMessageContentDto::Quote {
+                text: "好的收到".to_owned(),
+                quoted_sender: Some("Alice".to_owned()),
+                quoted_content: "明天十点评审".to_owned(),
+                quoted_server_id: Some(700_002),
+                quoted_type: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_source_account_dir_prefers_db_storage_parent_over_xwechat_root() {
+        let temp = must_ok(TempDir::new(), "创建 vault 路径解析测试目录");
+        let xwechat_root = temp.path().join("xwechat_files");
+        let account_id = "wxid_synthetic_user_9a1b";
+        let account_dir = xwechat_root.join(account_id);
+        let db_storage_dir = account_dir.join("db_storage");
+        must_ok(fs::create_dir_all(&db_storage_dir), "创建账号 db_storage");
+        must_ok(fs::create_dir_all(account_dir.join("msg")), "创建账号 msg");
+
+        // 1. xwechat_files_dir 指向顶层父目录，db_storage_dir 指向 <parent>/<account_id>/db_storage
+        let meta = VaultMetadata::new(
+            account_id,
+            "wxid_synthetic_user",
+            AccountSourceKind::OfflineDirectory,
+            db_storage_dir.to_string_lossy().as_ref(),
+        )
+        .with_xwechat_files_dir(xwechat_root.to_string_lossy().as_ref());
+        assert_eq!(
+            resolve_source_account_dir_from_vault(&meta, account_id),
+            Some(account_dir.clone()),
+            "应优先由 db_storage_dir 返回精确账号目录而非顶层 xwechat_files 父目录"
+        );
+
+        // 2. 非 xwechat_files 命名的父目录场景，同样优先返回 <parent>/<account_id>
+        let custom_parent = temp.path().join("backup_parent");
+        let custom_account = custom_parent.join("wxid_synthetic_alt_0002");
+        let custom_db_storage = custom_account.join("db_storage");
+        must_ok(fs::create_dir_all(&custom_db_storage), "创建自定义备份账号 db_storage");
+        let meta_custom = VaultMetadata::new(
+            "wxid_synthetic_alt_0002",
+            "wxid_synthetic_alt",
+            AccountSourceKind::OfflineDirectory,
+            custom_db_storage.to_string_lossy().as_ref(),
+        )
+        .with_xwechat_files_dir(custom_parent.to_string_lossy().as_ref());
+        assert_eq!(
+            resolve_source_account_dir_from_vault(&meta_custom, "wxid_synthetic_alt_0002"),
+            Some(custom_account)
+        );
+
+        // 3. db_storage_dir 不可用时，回退检查 xwechat_files_dir 下的 <account_id> 子目录
+        let meta_fallback = VaultMetadata::new(
+            account_id,
+            "wxid_synthetic_user",
+            AccountSourceKind::OfflineDirectory,
+            temp.path()
+                .join("missing_dir")
+                .join("db_storage")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .with_xwechat_files_dir(xwechat_root.to_string_lossy().as_ref());
+        assert_eq!(
+            resolve_source_account_dir_from_vault(&meta_fallback, account_id),
+            Some(account_dir)
+        );
+    }
+
+    #[test]
+    fn kvcomm_system_xwechat_discovery_and_offline_test_isolation() {
+        // 1. 隔离单测默认不读取宿主 %APPDATA%\Tencent\xwechat
+        let (_temp, paths, _synth) = setup_synthetic_viewer_env();
+        let isolated_state = ViewerState::default();
+        let isolated_ctx = must_ok(
+            get_viewer_account_context_with_paths(&paths, &isolated_state),
+            "离线隔离上下文加载",
+        );
+        assert!(
+            !isolated_ctx.has_v2_media_key,
+            "无离线 V2 密钥且无本地 kvcomm 的隔离单测绝不应被宿主系统 APPDATA 污染"
+        );
+
+        // 2. 验证系统环境变量拼接与 net/kvcomm、net_1/kvcomm 探测逻辑
+        let fake_env = must_ok(TempDir::new(), "创建模拟系统 xwechat 目录");
+        let fake_appdata = fake_env.path().join("Roaming");
+        let fake_local = fake_env.path().join("Local");
+        let roots = collect_system_xwechat_roots_from_envs(
+            Some(fake_appdata.as_os_str()),
+            Some(fake_local.as_os_str()),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                fake_appdata.join("Tencent").join("xwechat"),
+                fake_local.join("Tencent").join("xwechat"),
+            ]
+        );
+        assert_eq!(find_candidate_kvcomm_dir_with_roots(None, &roots), None);
+
+        // 在模拟 %APPDATA%\Tencent\xwechat\net_1\kvcomm 放入合成 key_*.statistic
+        let net1_kvcomm = fake_appdata
+            .join("Tencent")
+            .join("xwechat")
+            .join("net_1")
+            .join("kvcomm");
+        must_ok(fs::create_dir_all(&net1_kvcomm), "创建模拟 net_1/kvcomm");
+        must_ok(
+            fs::write(net1_kvcomm.join("key_123456_0.statistic"), b"synthetic"),
+            "写入合成 statistic 文件",
+        );
+
+        let expected_xwechat_root = fake_appdata.join("Tencent").join("xwechat");
+        assert_eq!(
+            find_candidate_kvcomm_dir_with_roots(None, &roots),
+            Some(expected_xwechat_root.clone())
+        );
+
+        // 3. 显式注入隔离系统目录后，ViewerState 能够探测到 has_v2_media_key == true
+        let system_enabled_state = ViewerState::with_system_kvcomm_roots(roots);
+        let ctx_with_kvcomm = must_ok(
+            get_viewer_account_context_with_paths(&paths, &system_enabled_state),
+            "带模拟系统 xwechat 目录加载上下文",
+        );
+        assert!(ctx_with_kvcomm.has_v2_media_key);
+    }
+}

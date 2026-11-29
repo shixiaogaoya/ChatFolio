@@ -617,3 +617,789 @@ fn incremental_cursor_picks_up_new_rows_written_to_earlier_shard_tables()
     );
     Ok(())
 }
+
+#[test]
+fn close_connections_releases_file_locks_for_atomic_db_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let db_clone = db.clone();
+
+    // 触发所有常用库句柄缓存
+    assert_eq!(db.list_sessions()?.len(), 2);
+    assert_eq!(
+        db_clone
+            .read_session_messages_desc(&synth.group_session_id, None, 10)?
+            .messages
+            .len(),
+        9
+    );
+    assert!(db.read_head_image("wxid_synthetic_alice")?.is_some());
+    assert!(db.resolve_hardlink_by_md5(&synth.existing_image_md5)?.is_some());
+    assert!(
+        db.read_voice_silk_blob(
+            Some(&synth.direct_session_id),
+            Some(synth.voice_local_id),
+            Some(synth.voice_server_id),
+        )?
+        .is_some()
+    );
+
+    // 显式关闭后，Windows 下应可立即通过删除+重命名原子替换明文库而不报文件锁错误
+    db.close_connections();
+
+    let session_path = synth.decrypted_db_dir.join("session.db");
+    let replacement_tmp = synth.decrypted_db_dir.join("session.db.tmp");
+    let conn = rusqlite::Connection::open(&replacement_tmp)?;
+    conn.execute_batch(
+        "CREATE TABLE SessionTable (
+            username TEXT PRIMARY KEY,
+            summary TEXT,
+            last_timestamp INTEGER,
+            last_sender_display_name TEXT
+        );",
+    )?;
+    conn.execute(
+        "INSERT INTO SessionTable VALUES (?1, '替换后的最新摘要', 1764400100, 'Alice')",
+        [&synth.direct_session_id],
+    )?;
+    drop(conn);
+
+    fs::remove_file(&session_path)?;
+    fs::rename(&replacement_tmp, &session_path)?;
+
+    // 替换后通过原克隆句柄再次查询，应读取到新文件内容
+    let updated_sessions = db_clone.list_sessions()?;
+    assert_eq!(updated_sessions.len(), 1);
+    assert_eq!(updated_sessions[0].session_id, synth.direct_session_id);
+    assert_eq!(
+        updated_sessions[0].last_message_preview.as_deref(),
+        Some("替换后的最新摘要")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn hardlink_md5_pushdown_returns_multi_candidates_and_supports_case_and_blob()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    let thumb_file = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join("2026-11")
+        .join("synthetic_img_t.dat");
+    fs::write(&thumb_file, b"\x07\x08V2\x08\x07SYNTHETIC_THUMB")?;
+
+    let blob_md5_hex = "aabbccdd00112233445566778899aabb";
+    let blob_md5_raw: [u8; 16] = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
+        0xbb,
+    ];
+    let blob_img_file = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join("2026-11")
+        .join("blob_img.dat");
+    fs::write(&blob_img_file, b"SYNTHETIC_BLOB_MD5_IMG")?;
+
+    let hardlink_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("hardlink.db"))?;
+    // 同一 MD5 追加一条大写形式的缩略图候选与一条越界逃逸候选
+    hardlink_conn.execute(
+        "INSERT INTO image_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, 'synthetic_img_t.dat', 22, NULL, 1)",
+        [synth.existing_image_md5.to_ascii_uppercase()],
+    )?;
+    hardlink_conn.execute(
+        "INSERT INTO image_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, '../../outside_escape_t.dat', 10, NULL, NULL)",
+        [&synth.existing_image_md5],
+    )?;
+    // 16 字节原始 BLOB MD5
+    hardlink_conn.execute(
+        "INSERT INTO image_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, 'blob_img.dat', 22, NULL, 1)",
+        [blob_md5_raw.as_slice()],
+    )?;
+    drop(hardlink_conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+
+    let candidates = db.resolve_hardlinks_by_md5(&synth.existing_image_md5.to_ascii_uppercase())?;
+    assert_eq!(candidates.len(), 3);
+
+    let local_candidates: Vec<_> = candidates.iter().filter(|c| c.exists_locally).collect();
+    assert_eq!(local_candidates.len(), 2);
+    assert!(local_candidates.iter().any(|c| c.file_name == "synthetic_img.dat"));
+    assert!(local_candidates.iter().any(|c| c.file_name == "synthetic_img_t.dat"));
+
+    let escaped = candidates
+        .iter()
+        .find(|c| c.file_name == "../../outside_escape_t.dat");
+    assert!(escaped.is_some_and(|c| c.resolved_path.is_none() && !c.exists_locally));
+
+    // 16 字节 BLOB MD5 条件下推命中
+    let blob_hits = db.resolve_hardlinks_by_md5(blob_md5_hex)?;
+    assert_eq!(blob_hits.len(), 1);
+    assert!(blob_hits[0].exists_locally);
+    assert_eq!(blob_hits[0].md5, blob_md5_hex);
+
+    // 空白 MD5 返回空
+    assert_eq!(
+        db.resolve_hardlinks_by_md5("   ")?,
+        [] as [memotrace_core_db::HardlinkAttachment; 0]
+    );
+    assert_eq!(db.resolve_hardlink_by_md5("")?, None);
+
+    Ok(())
+}
+
+#[test]
+fn probe_local_thumbnail_by_md5_finds_safe_variants_and_blocks_escapes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+
+    // 1. 尚无缩略图时返回 None
+    assert_eq!(db.probe_local_thumbnail_by_md5(&synth.existing_image_md5)?, None);
+
+    // 2. 在 hardlink 原图同目录放置 `<stem>_t.dat` 缩略图变体，探测应命中规范化安全路径
+    let sibling_thumb = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join("2026-11")
+        .join("synthetic_img_t.dat");
+    fs::write(&sibling_thumb, b"SYNTHETIC_THUMB")?;
+    let probed_sibling = db.probe_local_thumbnail_by_md5(&synth.existing_image_md5)?;
+    assert_eq!(probed_sibling, Some(fs::canonicalize(&sibling_thumb)?));
+
+    // 3. hardlink.db 直接关联缩略图路径（即使文件名不含 md5）应优先命中
+    let linked_thumb_md5 = "66666666666666666666666666666666";
+    let linked_thumb_file = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join("2026-11")
+        .join("custom_preview_t.dat");
+    fs::write(&linked_thumb_file, b"HARDLINK_DIRECT_THUMB")?;
+    let hardlink_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("hardlink.db"))?;
+    hardlink_conn.execute(
+        "INSERT INTO image_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, 'custom_preview_t.dat', 21, NULL, 1)",
+        [linked_thumb_md5],
+    )?;
+    drop(hardlink_conn);
+    let probed_direct = db.probe_local_thumbnail_by_md5(linked_thumb_md5)?;
+    assert_eq!(probed_direct, Some(fs::canonicalize(&linked_thumb_file)?));
+
+    // 4. 无 hardlink 记录时，兜底在 msg/attach 安全子目录内定位 `<md5>_t.dat`
+    let orphan_md5 = "44444444444444444444444444444444";
+    let orphan_thumb = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join("2026-11")
+        .join(format!("{orphan_md5}_t.dat"));
+    fs::write(&orphan_thumb, b"ORPHAN_THUMB")?;
+    let probed_orphan = db.probe_local_thumbnail_by_md5(orphan_md5)?;
+    assert_eq!(probed_orphan, Some(fs::canonicalize(&orphan_thumb)?));
+
+    // 4. 拒绝路径穿越及非十六进制 MD5 输入
+    assert_eq!(db.probe_local_thumbnail_by_md5("../../outside_secret/leak")?, None);
+    assert_eq!(db.probe_local_thumbnail_by_md5("..\\evil")?, None);
+    assert_eq!(db.probe_local_thumbnail_by_md5("not_a_hex_md5!")?, None);
+
+    // 5. 拒绝经 Windows Junction 逃逸至 source_account_dir 外的缩略图
+    let escape_md5 = "55555555555555555555555555555555";
+    let outside_dir = tmp.path().join("outside_thumb_secret");
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(
+        outside_dir.join(format!("{escape_md5}_t.dat")),
+        b"SECRET_OUTSIDE_THUMB",
+    )?;
+
+    let junction_path = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join("escape_thumb_junction");
+    #[cfg(windows)]
+    let junction_created = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction_path)
+        .arg(&outside_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let junction_created = false;
+
+    if junction_created {
+        assert_eq!(
+            db.probe_local_thumbnail_by_md5(escape_md5)?,
+            None,
+            "重解析点/Junction 指向源账号目录外的缩略图必须被严格拒绝"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn voice_silk_blob_where_pushdown_handles_filters_and_variants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    // 追加多条语音记录（包括文本 chat_name、空 BLOB 与不同 local_id/server_id）
+    let media_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("media_0.db"))?;
+    let mut alt_silk = b"\x02#!SILK_V3".to_vec();
+    alt_silk.extend_from_slice(b"ALT_VOICE_PAYLOAD");
+    media_conn.execute(
+        "INSERT INTO VoiceInfo (chat_name_id, local_id, server_id, create_time, voice_data) VALUES (1, 9, 700009, 1764316950, ?1)",
+        [alt_silk.as_slice()],
+    )?;
+    // 同 local_id 但空 voice_data 应被 WHERE 过滤跳过
+    media_conn.execute(
+        "INSERT INTO VoiceInfo (chat_name_id, local_id, server_id, create_time, voice_data) VALUES (1, 10, 700010, 1764316960, ?1)",
+        [&[][..]],
+    )?;
+    // 另一张使用文本 chat_name 的语音表
+    let mut text_chat_silk = b"#!SILK_V3".to_vec();
+    text_chat_silk.extend_from_slice(b"TEXT_CHAT_VOICE");
+    media_conn.execute_batch(
+        "CREATE TABLE voice_extra (
+            chat_name TEXT,
+            msg_local_id INTEGER,
+            svr_id INTEGER,
+            data BLOB
+        );",
+    )?;
+    media_conn.execute(
+        "INSERT INTO voice_extra VALUES (?1, 42, 900042, ?2)",
+        rusqlite::params![&synth.group_session_id, text_chat_silk.as_slice()],
+    )?;
+    drop(media_conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+
+    // 三个条件全空必须报错
+    assert!(db.read_voice_silk_blob(None, None, None).is_err());
+
+    // 按 server_id 精准命中第二条语音
+    let hit_alt = db.read_voice_silk_blob(Some(&synth.direct_session_id), Some(9), Some(700_009))?;
+    assert_eq!(hit_alt, Some(alt_silk));
+
+    // 空 BLOB 记录返回 None
+    assert_eq!(db.read_voice_silk_blob(Some(&synth.direct_session_id), Some(10), Some(700_010))?, None);
+
+    // 不存在的组合返回 None
+    assert_eq!(db.read_voice_silk_blob(Some("wxid_synthetic_nonexistent"), Some(9), Some(700_009))?, None);
+
+    // 文本 chat_name 表精准命中
+    let hit_text = db.read_voice_silk_blob(Some(&synth.group_session_id), Some(42), Some(900_042))?;
+    assert_eq!(hit_text, Some(text_chat_silk));
+
+    Ok(())
+}
+
+#[test]
+fn session_last_message_preview_supports_summary_digest_missing_column_and_serde_compat()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. JSON 向后兼容：旧版无 last_message_preview 字段反序列化为 None
+    let legacy_json = r#"{"session_id":"wxid_synthetic_alice","title":"Alice","is_group":false,"last_timestamp":1764317200}"#;
+    let parsed: memotrace_core_db::ChatSession = serde_json::from_str(legacy_json)?;
+    assert_eq!(parsed.last_message_preview, None);
+
+    // 2. 合成库默认包含 summary 列
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let sessions = db.list_sessions()?;
+    assert_eq!(
+        sessions[0].last_message_preview.as_deref(),
+        Some("群聊最新消息")
+    );
+    assert_eq!(
+        sessions[1].last_message_preview.as_deref(),
+        Some("单聊最新消息")
+    );
+    db.close_connections();
+
+    // 3. 仅有 digest 列时自动提取 digest，且空白摘要归一化为 None
+    let session_path = synth.decrypted_db_dir.join("session.db");
+    fs::remove_file(&session_path)?;
+    let conn = rusqlite::Connection::open(&session_path)?;
+    conn.execute_batch(
+        "CREATE TABLE SessionTable (
+            username TEXT PRIMARY KEY,
+            digest TEXT,
+            last_timestamp INTEGER
+        );",
+    )?;
+    conn.execute(
+        "INSERT INTO SessionTable VALUES (?1, '来自 digest 列的预览', 1764317600)",
+        [&synth.group_session_id],
+    )?;
+    conn.execute(
+        "INSERT INTO SessionTable VALUES (?1, '   ', 1764317500)",
+        [&synth.direct_session_id],
+    )?;
+    drop(conn);
+
+    let digest_sessions = db.list_sessions()?;
+    assert_eq!(
+        digest_sessions[0].last_message_preview.as_deref(),
+        Some("来自 digest 列的预览")
+    );
+    assert_eq!(digest_sessions[1].last_message_preview, None);
+    db.close_connections();
+
+    // 4. 既无 summary 也无 digest 列时优雅降级返回 None
+    fs::remove_file(&session_path)?;
+    let conn = rusqlite::Connection::open(&session_path)?;
+    conn.execute_batch(
+        "CREATE TABLE SessionTable (
+            username TEXT PRIMARY KEY,
+            last_timestamp INTEGER
+        );",
+    )?;
+    conn.execute(
+        "INSERT INTO SessionTable VALUES (?1, 1764317700)",
+        [&synth.direct_session_id],
+    )?;
+    drop(conn);
+
+    let no_preview_sessions = db.list_sessions()?;
+    assert_eq!(no_preview_sessions.len(), 1);
+    assert_eq!(no_preview_sessions[0].last_message_preview, None);
+
+    Ok(())
+}
+
+#[test]
+fn wechat4_hardlink_prefix_resolution_and_hc_sibling_thumbnails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    let sess_dir_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let month_dir = "2026-11";
+    let img_dir = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join(sess_dir_hash)
+        .join(month_dir)
+        .join("Img");
+    fs::create_dir_all(&img_dir)?;
+
+    let stem_h = "abcdef0123456789abcdef0123456701";
+    let orig_h = img_dir.join(format!("{stem_h}_h.dat"));
+    let thumb_h = img_dir.join(format!("{stem_h}_t.dat"));
+    fs::write(&orig_h, b"WECHAT4_IMG_HD")?;
+    fs::write(&thumb_h, b"WECHAT4_IMG_THUMB")?;
+
+    let stem_c = "abcdef0123456789abcdef0123456702";
+    let orig_c = img_dir.join(format!("{stem_c}_c.dat"));
+    let thumb_c = img_dir.join(format!("{stem_c}_t.jpg"));
+    fs::write(&orig_c, b"WECHAT4_IMG_COMP")?;
+    fs::write(&thumb_c, b"WECHAT4_IMG_THUMB_JPG")?;
+
+    let file_dir = synth.source_account_dir.join("msg").join("file").join(month_dir);
+    fs::create_dir_all(&file_dir)?;
+    let doc_file = file_dir.join("wechat4_spec.docx");
+    fs::write(&doc_file, b"PK\x03\x04SYNTHETIC_DOCX")?;
+
+    let video_dir = synth.source_account_dir.join("msg").join("video").join(month_dir);
+    fs::create_dir_all(&video_dir)?;
+    let video_file = video_dir.join("wechat4_clip.mp4");
+    fs::write(&video_file, b"\x00\x00\x00\x18ftypmp42")?;
+
+    let md5_img_h = "77777777777777777777777777777701";
+    let md5_img_c = "77777777777777777777777777777702";
+    let md5_file = "77777777777777777777777777777703";
+    let md5_video = "77777777777777777777777777777704";
+
+    let hardlink_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("hardlink.db"))?;
+    hardlink_conn.execute(
+        "INSERT INTO dir2id (id, username) VALUES (50, ?1)",
+        [sess_dir_hash],
+    )?;
+    hardlink_conn.execute(
+        "INSERT INTO dir2id (id, username) VALUES (51, ?1)",
+        [month_dir],
+    )?;
+    hardlink_conn.execute(
+        "INSERT INTO image_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, ?2, 14, 50, 51)",
+        rusqlite::params![md5_img_h, format!("{stem_h}_h.dat")],
+    )?;
+    hardlink_conn.execute(
+        "INSERT INTO image_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, ?2, 16, 50, 51)",
+        rusqlite::params![md5_img_c, format!("{stem_c}_c.dat")],
+    )?;
+    hardlink_conn.execute(
+        "INSERT INTO file_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, 'wechat4_spec.docx', 18, 51, NULL)",
+        [md5_file],
+    )?;
+    hardlink_conn.execute(
+        "INSERT INTO video_hardlink_info_v4 (md5, file_name, file_size, dir1, dir2) VALUES (?1, 'wechat4_clip.mp4', 12, 51, NULL)",
+        [md5_video],
+    )?;
+    drop(hardlink_conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+
+    // 1. 微信 4.x 无 msg/attach 前缀的 dir1+dir2 自动探测命中 msg/attach/<dir1>/<dir2>/Img/<file_name>
+    let Some(att_h) = db.resolve_hardlink_by_md5(md5_img_h)? else {
+        panic!("expected image _h hardlink");
+    };
+    assert!(att_h.exists_locally);
+    assert_eq!(att_h.resolved_path, Some(fs::canonicalize(&orig_h)?));
+
+    let Some(att_c) = db.resolve_hardlink_by_md5(md5_img_c)? else {
+        panic!("expected image _c hardlink");
+    };
+    assert!(att_c.exists_locally);
+    assert_eq!(att_c.resolved_path, Some(fs::canonicalize(&orig_c)?));
+
+    // 2. file_hardlink_info_v4 -> msg/file/<dir1>/<file_name> 与 video_hardlink_info_v4 -> msg/video/<dir1>/<file_name>
+    let Some(att_file) = db.resolve_hardlink_by_md5(md5_file)? else {
+        panic!("expected file hardlink");
+    };
+    assert!(att_file.exists_locally);
+    assert_eq!(att_file.resolved_path, Some(fs::canonicalize(&doc_file)?));
+
+    let Some(att_video) = db.resolve_hardlink_by_md5(md5_video)? else {
+        panic!("expected video hardlink");
+    };
+    assert!(att_video.exists_locally);
+    assert_eq!(att_video.resolved_path, Some(fs::canonicalize(&video_file)?));
+
+    // 3. 剥离 _h / _c 后缀命中兄弟缩略图 {base_stem}_t.dat / {base_stem}_t.jpg
+    assert_eq!(
+        db.probe_local_thumbnail_by_md5(md5_img_h)?,
+        Some(fs::canonicalize(&thumb_h)?)
+    );
+    assert_eq!(
+        db.probe_local_thumbnail_by_md5(md5_img_c)?,
+        Some(fs::canonicalize(&thumb_c)?)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn probe_image_candidates_by_packed_stem_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    // 在 message_0.db 写入一条无 hardlink 记录的图片消息，仅 packed_info_data 携带嵌套 [0x0a, 0x20, <32-hex>]
+    let pre_db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let direct_msgs = pre_db
+        .read_session_messages(&synth.direct_session_id, None, 1)?
+        .messages;
+    let direct_table = direct_msgs
+        .first()
+        .and_then(|m| m.shard.split("::").nth(1))
+        .ok_or("missing direct message table name")?
+        .to_owned();
+    let sess_md5 = direct_table
+        .strip_prefix("Msg_")
+        .ok_or("unexpected msg table prefix")?
+        .to_ascii_lowercase();
+    drop(pre_db);
+
+    let xml_md5 = "88888888888888888888888888888888";
+    let packed_stem = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+    let mut inner = vec![0x0a_u8, 0x20_u8];
+    inner.extend_from_slice(packed_stem.as_bytes());
+    let mut packed_blob = vec![0x1a_u8, u8::try_from(inner.len())?];
+    packed_blob.extend_from_slice(&inner);
+
+    // 2026-11-15 00:00:00 UTC -> 东八区 2026-11-15
+    let msg_ts = 1_794_700_800_i64;
+    let img_xml = format!(
+        r#"<msg><img md5="{xml_md5}" aeskey="synthetic_never_expose" length="2048" hdlength="512" /></msg>"#
+    );
+    let msg_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("message_0.db"))?;
+    msg_conn.execute(
+        &format!(
+            "INSERT INTO \"{direct_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (501, 700501, 3, 2, ?1, 0, ?2, ?3)"
+        ),
+        rusqlite::params![msg_ts, img_xml.as_bytes(), packed_blob.as_slice()],
+    )?;
+    drop(msg_conn);
+
+    // 在 msg/attach/<sess_md5>/2026-11/Img/ 下仅放置缩略图 <stem>_t.dat
+    let img_dir = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join(&sess_md5)
+        .join("2026-11")
+        .join("Img");
+    fs::create_dir_all(&img_dir)?;
+    let thumb_path = img_dir.join(format!("{packed_stem}_t.dat"));
+    fs::write(&thumb_path, b"PACKED_STEM_THUMB")?;
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let page = db.read_session_messages(&synth.direct_session_id, None, 50)?;
+    let img_msg = page
+        .messages
+        .iter()
+        .find(|m| m.record.local_id == 501)
+        .ok_or("missing packed image message")?;
+    let extracted_stem = match &img_msg.content {
+        ParsedContent::Image {
+            md5,
+            local_file_stem,
+            ..
+        } => {
+            assert_eq!(md5.as_deref(), Some(xml_md5));
+            local_file_stem
+                .as_deref()
+                .ok_or("expected local_file_stem from packed_info_data")?
+                .to_owned()
+        }
+        other => panic!("expected ParsedContent::Image, got {other:?}"),
+    };
+    assert_eq!(extracted_stem, packed_stem);
+
+    // 仅存在缩略图时返回 (None, Some(thumb))
+    let (orig_none, thumb_hit) = db.probe_image_candidates_by_packed_stem(
+        &synth.direct_session_id,
+        Some(msg_ts),
+        &extracted_stem.to_ascii_uppercase(),
+    )?;
+    assert_eq!(orig_none, None);
+    assert_eq!(thumb_hit, Some(fs::canonicalize(&thumb_path)?));
+
+    // 补充 _c.dat 与 _h.dat 后按 _h.dat > .dat > _c.dat 优先命中原图
+    let compressed_file = img_dir.join(format!("{packed_stem}_c.dat"));
+    fs::write(&compressed_file, b"PACKED_ORIG_C")?;
+    let (compressed_hit, _) = db.probe_image_candidates_by_packed_stem(
+        &synth.direct_session_id,
+        Some(msg_ts),
+        &extracted_stem,
+    )?;
+    assert_eq!(compressed_hit, Some(fs::canonicalize(&compressed_file)?));
+
+    let hd_file = img_dir.join(format!("{packed_stem}_h.dat"));
+    fs::write(&hd_file, b"PACKED_ORIG_H")?;
+    let (hd_hit, thumb_hit_after) = db.probe_image_candidates_by_packed_stem(
+        &synth.direct_session_id,
+        Some(msg_ts),
+        &extracted_stem,
+    )?;
+    assert_eq!(hd_hit, Some(fs::canonicalize(&hd_file)?));
+    assert_eq!(thumb_hit_after, Some(fs::canonicalize(&thumb_path)?));
+
+    Ok(())
+}
+
+#[test]
+fn quote_messages_strip_embedded_xml_and_aeskey_in_db_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let pre_db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let direct_table = pre_db
+        .read_session_messages(&synth.direct_session_id, None, 1)?
+        .messages
+        .first()
+        .and_then(|m| m.shard.split("::").nth(1))
+        .ok_or("missing direct message table name")?
+        .to_owned();
+    drop(pre_db);
+
+    let msg_ts = 1_794_700_810_i64;
+    let quote_img_xml = r"<msg><appmsg><type>57</type><title>赞同</title><refermsg><type>3</type><svrid>700501</svrid><displayname>Alice</displayname><content>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;msg&gt;&lt;img aeskey=&quot;LEAK_TEST_KEY&quot; cdnthumbaeskey=&quot;LEAK_THUMB_KEY&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+    let quote_link_xml = r"<msg><appmsg><type>57</type><title>看看这篇</title><refermsg><type>49</type><svrid>700502</svrid><displayname>Alice</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;type&gt;5&lt;/type&gt;&lt;title&gt;归档手册&lt;/title&gt;&lt;appattach&gt;&lt;aeskey&gt;LEAK_LINK_KEY&lt;/aeskey&gt;&lt;/appattach&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
+    let msg_conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("message_0.db"))?;
+    msg_conn.execute(
+        &format!(
+            "INSERT INTO \"{direct_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (502, 700502, 49, 1, ?1, 0, ?2, NULL)"
+        ),
+        rusqlite::params![msg_ts, quote_img_xml.as_bytes()],
+    )?;
+    msg_conn.execute(
+        &format!(
+            "INSERT INTO \"{direct_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (503, 700503, 49, 1, ?1, 0, ?2, NULL)"
+        ),
+        rusqlite::params![msg_ts + 10, quote_link_xml.as_bytes()],
+    )?;
+    drop(msg_conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let page = db.read_session_messages(&synth.direct_session_id, None, 50)?;
+
+    let quote_img = page
+        .messages
+        .iter()
+        .find(|m| m.record.local_id == 502)
+        .ok_or("missing quote image message")?;
+    assert!(!quote_img.record.text.to_ascii_lowercase().contains("aeskey"));
+    assert!(!quote_img.record.text.contains("<?xml"));
+    assert!(!quote_img.record.text.contains("<msg"));
+    assert!(matches!(
+        &quote_img.content,
+        ParsedContent::Quote { quoted_content, .. } if quoted_content == "[图片]"
+    ));
+
+    let quote_link = page
+        .messages
+        .iter()
+        .find(|m| m.record.local_id == 503)
+        .ok_or("missing quote link message")?;
+    assert!(!quote_link.record.text.to_ascii_lowercase().contains("aeskey"));
+    assert!(!quote_link.record.text.contains("<msg"));
+    assert!(matches!(
+        &quote_link.content,
+        ParsedContent::Quote { quoted_content, .. } if quoted_content == "[链接] 归档手册"
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn probe_image_candidates_by_packed_stem_fallback_and_blocks_escapes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let direct_msgs = db
+        .read_session_messages(&synth.direct_session_id, None, 1)?
+        .messages;
+    let sess_md5 = direct_msgs
+        .first()
+        .and_then(|m| m.shard.split("::").nth(1))
+        .and_then(|t| t.strip_prefix("Msg_"))
+        .ok_or("missing direct session md5")?
+        .to_ascii_lowercase();
+
+    // 无 timestamp 时按目录名倒序兜底探测历史月份
+    let older_stem = "102030405060708090a0b0c0d0e0f012";
+    let older_dir = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join(&sess_md5)
+        .join("2025-08")
+        .join("Img");
+    fs::create_dir_all(&older_dir)?;
+    let older_thumb = older_dir.join(format!("{older_stem}_t.dat"));
+    fs::write(&older_thumb, b"OLDER_MONTH_THUMB")?;
+    let (older_orig, older_thumb_hit) =
+        db.probe_image_candidates_by_packed_stem(&synth.direct_session_id, None, older_stem)?;
+    assert_eq!(older_orig, None);
+    assert_eq!(older_thumb_hit, Some(fs::canonicalize(&older_thumb)?));
+
+    // 严格拒绝非法 stem（穿越、过短、非十六进制）
+    let msg_ts = 1_794_700_800_i64;
+    assert_eq!(
+        db.probe_image_candidates_by_packed_stem(
+            &synth.direct_session_id,
+            Some(msg_ts),
+            "../../escape"
+        )?,
+        (None, None)
+    );
+    assert_eq!(
+        db.probe_image_candidates_by_packed_stem(&synth.direct_session_id, Some(msg_ts), "abcdef")?,
+        (None, None)
+    );
+    assert_eq!(
+        db.probe_image_candidates_by_packed_stem(
+            &synth.direct_session_id,
+            Some(msg_ts),
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        )?,
+        (None, None)
+    );
+
+    // 拒绝经 Windows Junction 逃逸至 source_account_dir 外的目录
+    let escape_stem = "99887766554433221100aabbccddeeff";
+    let outside_dir = tmp.path().join("outside_packed_secret");
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join(format!("{escape_stem}_t.dat")), b"OUTSIDE")?;
+    let junction_month = synth
+        .source_account_dir
+        .join("msg")
+        .join("attach")
+        .join(&sess_md5)
+        .join("2026-12");
+    #[cfg(windows)]
+    let junction_ok = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction_month)
+        .arg(&outside_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let junction_ok = false;
+    if junction_ok {
+        assert_eq!(
+            db.probe_image_candidates_by_packed_stem(
+                &synth.direct_session_id,
+                Some(msg_ts),
+                escape_stem
+            )?,
+            (None, None),
+            "重解析点/Junction 逃逸目录必须被严格拒绝"
+        );
+    }
+
+    Ok(())
+}

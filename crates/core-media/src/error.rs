@@ -33,6 +33,10 @@ pub enum MediaError {
     SilkEncodeFailed { code: i32 },
     /// 账号缓存目录标识非法（如空串或包含路径穿越片段）。
     InvalidCacheAccountId(String),
+    /// 账号媒体缓存键非法（必须为 `<64位小写hex>.<jpg|png|gif|webp|bmp|wav>`）。
+    InvalidCacheKey(String),
+    /// 账号媒体缓存目录下不存在指定缓存文件。
+    CachedMediaNotFound(String),
     /// 解码结果超出标准容器容量上限（如 4 GiB `WAV` RIFF 限制）。
     OutputTooLarge(String),
     /// 解码输出路径与只读输入源文件路径冲突，拒绝覆盖原文件。
@@ -81,6 +85,12 @@ impl fmt::Display for MediaError {
             }
             Self::InvalidCacheAccountId(id) => {
                 write!(f, "非法的账号缓存目录标识：{id}")
+            }
+            Self::InvalidCacheKey(key) => {
+                write!(f, "非法的账号媒体缓存键：{key}")
+            }
+            Self::CachedMediaNotFound(key) => {
+                write!(f, "账号缓存中未找到媒体文件：{key}")
             }
             Self::OutputTooLarge(detail) => write!(f, "输出数据超出容器尺寸上限：{detail}"),
             Self::OutputConflictsWithSource {

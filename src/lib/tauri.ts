@@ -1,5 +1,16 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import {
+  getSyntheticAttachmentMetadata,
+  getSyntheticAvatarBytes,
+  getSyntheticCachedMediaBytes,
+  getSyntheticContact,
+  getSyntheticSessionMessages,
+  getSyntheticViewerAccountContext,
+  listSyntheticViewerSessions,
+  resolveSyntheticViewerImage,
+  resolveSyntheticViewerVoice,
+} from "@/lib/syntheticViewerDemo";
 
 export type ThemePreference = "system" | "light" | "dark";
 
@@ -24,13 +35,16 @@ export interface GlobalConfig {
   update_check_enabled: boolean;
   proxy_url: string | null;
   theme: ThemePreference;
+  ffmpeg_path?: string | null;
 }
 
-export interface SetupErrorDto {
+export interface AppError {
   code: string;
   message: string;
   hint: string;
 }
+
+export type SetupErrorDto = AppError;
 
 export type SetupSourceKind =
   | "auto_default"
@@ -147,6 +161,500 @@ export interface RunInitialDecryptInput {
   force_full: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// add-chat-viewer 浏览与媒体 IPC 契约 DTO（与 design.md 严格 1:1 对齐）
+// ---------------------------------------------------------------------------
+
+export interface TimelineCursor {
+  timestamp: number;
+  local_id: number;
+  shard?: string | null;
+}
+
+export interface ContactInfo {
+  username: string;
+  alias: string | null;
+  nick_name: string | null;
+  remark: string | null;
+  head_img_md5: string | null;
+}
+
+export interface ViewerAccountContextDto {
+  account_id: string;
+  wxid: string;
+  display_name: string;
+  message_shard_count: number;
+  has_session_db: boolean;
+  has_contact_db: boolean;
+  has_head_image_db: boolean;
+  has_hardlink_db: boolean;
+  has_media_shards: boolean;
+  has_v2_media_key: boolean;
+  has_ffmpeg_configured: boolean;
+}
+
+export interface ViewerSessionDto {
+  session_id: string;
+  title: string;
+  is_group: boolean;
+  last_timestamp: number;
+  last_message_preview: string | null;
+  has_avatar: boolean;
+}
+
+export interface GetSessionMessagesInput {
+  session_id: string;
+  before: TimelineCursor | null;
+  limit: number;
+}
+
+export type ViewerInfoCardCategory =
+  | "red_packet"
+  | "transfer"
+  | "call"
+  | "location"
+  | "mini_program"
+  | "link"
+  | "file"
+  | "emoji"
+  | "unknown";
+
+export interface ViewerInfoCardDto {
+  category: ViewerInfoCardCategory;
+  title: string;
+  subtitle: string | null;
+  details: [string, string][];
+}
+
+export type ViewerMessageKind =
+  | "text"
+  | "image"
+  | "voice"
+  | "video"
+  | "file"
+  | "link"
+  | "quote"
+  | "merged_forward"
+  | "system"
+  | "emoji"
+  | "red_packet"
+  | "transfer"
+  | "call"
+  | "location"
+  | "mini_program"
+  | "unknown";
+
+export interface ViewerForwardedItemDto {
+  sender_name: string;
+  timestamp_label: string;
+  data_type: number;
+  kind: ViewerMessageKind;
+  summary: string;
+  children: ViewerForwardedItemDto[];
+}
+
+export type ViewerMessageContentDto =
+  | { type: "text"; text: string }
+  | {
+      type: "image";
+      md5: string | null;
+      local_file_stem?: string | null;
+      length: number | null;
+      thumb_length: number | null;
+    }
+  | {
+      type: "voice";
+      length_ms: number | null;
+      voice_format: number | null;
+      client_msg_id: string | null;
+    }
+  | {
+      type: "video";
+      md5: string | null;
+      length: number | null;
+      play_length_sec: number | null;
+      thumb_length: number | null;
+    }
+  | {
+      type: "file";
+      file_name: string;
+      size_bytes: number | null;
+      ext: string | null;
+      md5: string | null;
+    }
+  | {
+      type: "link";
+      title: string;
+      description: string | null;
+      url: string | null;
+      source_name: string | null;
+      card: ViewerInfoCardDto;
+    }
+  | {
+      type: "quote";
+      text: string;
+      quoted_sender: string | null;
+      quoted_content: string;
+      quoted_server_id: number | null;
+      quoted_type: number | null;
+    }
+  | {
+      type: "merged_forward";
+      title: string;
+      items: ViewerForwardedItemDto[];
+      truncated_by_depth: boolean;
+    }
+  | { type: "system"; text: string }
+  | {
+      type: "emoji";
+      md5: string | null;
+      product_id: string | null;
+      local_cache_key: string | null;
+      width: number | null;
+      height: number | null;
+      card: ViewerInfoCardDto;
+    }
+  | { type: "red_packet"; card: ViewerInfoCardDto }
+  | { type: "transfer"; card: ViewerInfoCardDto }
+  | { type: "call"; card: ViewerInfoCardDto }
+  | { type: "location"; card: ViewerInfoCardDto }
+  | { type: "mini_program"; card: ViewerInfoCardDto }
+  | { type: "unknown"; raw_type: number; summary: string };
+
+export interface ViewerMessageDto {
+  local_id: number;
+  server_id: number;
+  session_id: string;
+  sender_id: string;
+  sender_name: string;
+  is_self: boolean;
+  timestamp: number;
+  text: string;
+  shard: string;
+  raw_type: number;
+  full_local_type: number;
+  compress_flag: number;
+  was_zstd_compressed: boolean;
+  content: ViewerMessageContentDto;
+}
+
+export interface ViewerMessagePageDto {
+  messages: ViewerMessageDto[];
+  next_cursor: TimelineCursor | null;
+  has_more: boolean;
+}
+
+export interface AttachmentMetaDto {
+  md5: string;
+  file_name: string;
+  relative_path: string;
+  file_size: number | null;
+  exists_locally: boolean;
+  category: "image" | "video" | "file" | "other";
+}
+
+export type ViewerImageKind = "image" | "emoji";
+export type ViewerImageVariant = "thumb" | "original";
+
+export interface ResolveViewerImageInput {
+  md5: string | null;
+  local_file_stem?: string | null;
+  timestamp?: number | null;
+  session_id: string;
+  kind: ViewerImageKind;
+  variant: ViewerImageVariant;
+}
+
+export interface ResolveViewerVoiceInput {
+  session_id: string;
+  local_id: number;
+  server_id: number;
+  client_msg_id: string | null;
+}
+
+export type ResolvedMediaStatus = "decoded" | "fallback_thumbnail" | "not_found";
+
+export interface ResolvedMediaDto {
+  status: ResolvedMediaStatus;
+  cache_key: string | null;
+  mime_type: string | null;
+  cache_hit: boolean;
+  fallback_reason: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Blob URL 生命周期池（LRU 上限 + 显式 revokeObjectURL）与前端有界并发媒体队列
+// ---------------------------------------------------------------------------
+
+function safeRevokeObjectUrl(url: string): void {
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export class BlobUrlPool {
+  private readonly maxEntries: number;
+  private readonly entries = new Map<string, string>();
+  private readonly refCounts = new Map<string, number>();
+
+  constructor(maxEntries = 160) {
+    this.maxEntries = Math.max(16, maxEntries);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: string): string | undefined {
+    const url = this.entries.get(key);
+    if (!url) {
+      return undefined;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, url);
+    return url;
+  }
+
+  retain(key: string): void {
+    if (!this.entries.has(key)) {
+      return;
+    }
+    this.refCounts.set(key, (this.refCounts.get(key) ?? 0) + 1);
+  }
+
+  release(key: string): void {
+    const current = this.refCounts.get(key);
+    if (current !== undefined) {
+      if (current <= 1) {
+        this.refCounts.delete(key);
+      } else {
+        this.refCounts.set(key, current - 1);
+      }
+    }
+    if (this.entries.size > this.maxEntries) {
+      this.evictUnused();
+    }
+  }
+
+  private evictUnused(): void {
+    if (this.entries.size <= this.maxEntries) {
+      return;
+    }
+    for (const [key, url] of this.entries) {
+      if (this.entries.size <= this.maxEntries) {
+        break;
+      }
+      if ((this.refCounts.get(key) ?? 0) === 0) {
+        this.entries.delete(key);
+        this.refCounts.delete(key);
+        safeRevokeObjectUrl(url);
+      }
+    }
+  }
+
+  setBlob(key: string, blob: Blob): string {
+    const existing = this.entries.get(key);
+    if (existing) {
+      this.entries.delete(key);
+      this.entries.set(key, existing);
+      return existing;
+    }
+    const url = URL.createObjectURL(blob);
+    this.entries.set(key, url);
+    this.evictUnused();
+    return url;
+  }
+
+  setBytes(
+    key: string,
+    bytes: ArrayBuffer | Uint8Array,
+    mimeType: string,
+  ): string {
+    const existing = this.get(key);
+    if (existing) {
+      return existing;
+    }
+    const part: ArrayBuffer =
+      bytes instanceof ArrayBuffer
+        ? bytes
+        : bytes.slice().buffer;
+    const blob = new Blob([part], { type: mimeType });
+    return this.setBlob(key, blob);
+  }
+
+  delete(key: string): void {
+    this.refCounts.delete(key);
+    const existing = this.entries.get(key);
+    if (existing) {
+      this.entries.delete(key);
+      safeRevokeObjectUrl(existing);
+    }
+  }
+
+  clear(): void {
+    for (const url of this.entries.values()) {
+      safeRevokeObjectUrl(url);
+    }
+    this.entries.clear();
+    this.refCounts.clear();
+  }
+}
+
+export type QueuedMediaOutcome<T> =
+  | { stale: true }
+  | { stale: false; value: T };
+
+interface PendingQueueItem {
+  expectedGeneration: number;
+  isStale?: () => boolean;
+  run: () => void;
+  cancelAsStale: () => void;
+}
+
+export class MediaLoadQueue {
+  private readonly maxConcurrency: number;
+  private generation = 0;
+  private activeCount = 0;
+  private readonly pending: PendingQueueItem[] = [];
+
+  constructor(maxConcurrency = 4) {
+    this.maxConcurrency = Math.max(1, maxConcurrency);
+  }
+
+  get currentGeneration(): number {
+    return this.generation;
+  }
+
+  bumpGeneration(): number {
+    this.generation += 1;
+    while (this.pending.length > 0) {
+      const item = this.pending.shift();
+      item?.cancelAsStale();
+    }
+    return this.generation;
+  }
+
+  enqueue<T>(
+    expectedGeneration: number,
+    task: () => Promise<T>,
+    isStale?: () => boolean,
+  ): Promise<QueuedMediaOutcome<T>> {
+    if (expectedGeneration !== this.generation || isStale?.()) {
+      return Promise.resolve({ stale: true });
+    }
+
+    return new Promise<QueuedMediaOutcome<T>>((resolve, reject) => {
+      const execute = () => {
+        if (expectedGeneration !== this.generation || isStale?.()) {
+          resolve({ stale: true });
+          this.drain();
+          return;
+        }
+        this.activeCount += 1;
+        task()
+          .then((value) => {
+            if (expectedGeneration !== this.generation || isStale?.()) {
+              resolve({ stale: true });
+            } else {
+              resolve({ stale: false, value });
+            }
+          })
+          .catch((err: unknown) => {
+            if (expectedGeneration !== this.generation || isStale?.()) {
+              resolve({ stale: true });
+            } else {
+              reject(err);
+            }
+          })
+          .finally(() => {
+            this.activeCount = Math.max(0, this.activeCount - 1);
+            this.drain();
+          });
+      };
+
+      if (this.activeCount < this.maxConcurrency) {
+        execute();
+      } else {
+        this.pending.push({
+          expectedGeneration,
+          isStale,
+          run: execute,
+          cancelAsStale: () => resolve({ stale: true }),
+        });
+      }
+    });
+  }
+
+  private drain(): void {
+    while (this.activeCount < this.maxConcurrency && this.pending.length > 0) {
+      const next = this.pending.shift();
+      if (!next) {
+        continue;
+      }
+      if (next.expectedGeneration !== this.generation || next.isStale?.()) {
+        next.cancelAsStale();
+        continue;
+      }
+      next.run();
+    }
+  }
+}
+
+export function sniffImageMime(bytes: ArrayBuffer | Uint8Array): string {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (
+    view.length >= 8 &&
+    view[0] === 0x89 &&
+    view[1] === 0x50 &&
+    view[2] === 0x4e &&
+    view[3] === 0x47 &&
+    view[4] === 0x0d &&
+    view[5] === 0x0a &&
+    view[6] === 0x1a &&
+    view[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    view.length >= 3 &&
+    view[0] === 0xff &&
+    view[1] === 0xd8 &&
+    view[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  if (
+    view.length >= 4 &&
+    view[0] === 0x47 &&
+    view[1] === 0x49 &&
+    view[2] === 0x46 &&
+    view[3] === 0x38
+  ) {
+    return "image/gif";
+  }
+  if (
+    view.length >= 12 &&
+    view[0] === 0x52 &&
+    view[1] === 0x49 &&
+    view[2] === 0x46 &&
+    view[3] === 0x46 &&
+    view[8] === 0x57 &&
+    view[9] === 0x45 &&
+    view[10] === 0x42 &&
+    view[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (view.length >= 2 && view[0] === 0x42 && view[1] === 0x4d) {
+    return "image/bmp";
+  }
+  return "image/jpeg";
+}
+
+// ---------------------------------------------------------------------------
+// 既有壳层与引导向导演示数据
+// ---------------------------------------------------------------------------
+
 const DEMO_WORKSPACE_DIR = "C:\\MemoTrace\\workspace";
 const DEMO_CONFIG_PATH = "C:\\MemoTrace\\workspace\\config.json";
 
@@ -191,6 +699,7 @@ const DEMO_GLOBAL_CONFIG: GlobalConfig = {
   update_check_enabled: false,
   proxy_url: null,
   theme: "system",
+  ffmpeg_path: null,
 };
 
 const DEMO_SETUP_ACCOUNTS: SetupAccountItem[] = [
@@ -257,7 +766,7 @@ const DEMO_VAULT_SUMMARY: VaultSummaryDto = {
   saved_at_unix: 1_764_320_000,
 };
 
-function createDemoHostRequiredError(actionLabel: string): SetupErrorDto {
+function createDemoHostRequiredError(actionLabel: string): AppError {
   return {
     code: "DESKTOP_HOST_REQUIRED",
     message: `当前处于纯浏览器只读演示模式，无法执行「${actionLabel}」。`,
@@ -265,7 +774,7 @@ function createDemoHostRequiredError(actionLabel: string): SetupErrorDto {
   };
 }
 
-function isSetupErrorObject(value: unknown): value is SetupErrorDto {
+function isAppErrorObject(value: unknown): value is AppError {
   if (typeof value !== "object" || value === null) {
     return false;
   }
@@ -279,8 +788,8 @@ export function isDesktopHost(): boolean {
   return isTauri();
 }
 
-export function parseSetupError(err: unknown): SetupErrorDto {
-  if (isSetupErrorObject(err)) {
+export function parseAppError(err: unknown): AppError {
+  if (isAppErrorObject(err)) {
     return {
       code: err.code,
       message: err.message,
@@ -293,7 +802,7 @@ export function parseSetupError(err: unknown): SetupErrorDto {
     if (trimmed.startsWith("{")) {
       try {
         const parsed: unknown = JSON.parse(trimmed);
-        if (isSetupErrorObject(parsed)) {
+        if (isAppErrorObject(parsed)) {
           return {
             code: parsed.code,
             message: parsed.message,
@@ -312,7 +821,7 @@ export function parseSetupError(err: unknown): SetupErrorDto {
   }
 
   if (err instanceof Error) {
-    return parseSetupError(err.message);
+    return parseAppError(err.message);
   }
 
   return {
@@ -322,8 +831,10 @@ export function parseSetupError(err: unknown): SetupErrorDto {
   };
 }
 
+export const parseSetupError = parseAppError;
+
 export function formatIpcError(err: unknown): string {
-  if (isSetupErrorObject(err)) {
+  if (isAppErrorObject(err)) {
     return `[${err.code}] ${err.message}`;
   }
   if (typeof err === "string") {
@@ -335,10 +846,16 @@ export function formatIpcError(err: unknown): string {
   return "未知桌面宿主调用错误";
 }
 
-export function validateWorkspaceDirInput(rawPath: string): string | null {
+function validateSafeAbsolutePath(
+  rawPath: string,
+  fieldLabel: string,
+): string | null {
   const trimmed = rawPath.trim();
   if (!trimmed) {
-    return "工作目录路径不能为空。";
+    return null;
+  }
+  if (trimmed.includes("\0")) {
+    return `${fieldLabel}包含非法空字符。`;
   }
 
   const normalized = trimmed.replaceAll("/", "\\");
@@ -347,7 +864,7 @@ export function validateWorkspaceDirInput(rawPath: string): string | null {
   const isPosixAbs = trimmed.startsWith("/");
 
   if (!isWindowsDriveAbs && !isUncAbs && !isPosixAbs) {
-    return "工作目录必须为绝对路径（例如 D:\\MemoTrace\\workspace）。";
+    return `${fieldLabel}必须为绝对路径。`;
   }
 
   const segments = normalized
@@ -356,14 +873,25 @@ export function validateWorkspaceDirInput(rawPath: string): string | null {
     .filter(Boolean);
 
   if (segments.includes("xwechat_files") || segments.includes("db_storage")) {
-    return "红线拦截：工作目录禁止设为或落入微信源数据目录（xwechat_files / db_storage）内。";
+    return `红线拦截：${fieldLabel}禁止指向或落入微信源数据目录（xwechat_files / db_storage）内。`;
   }
 
   if (segments.includes("..")) {
-    return "工作目录路径不能包含上级目录跳转段（..）。";
+    return `${fieldLabel}路径不能包含上级目录跳转段（..）。`;
   }
 
   return null;
+}
+
+export function validateWorkspaceDirInput(rawPath: string): string | null {
+  if (!rawPath.trim()) {
+    return "工作目录路径不能为空。";
+  }
+  return validateSafeAbsolutePath(rawPath, "工作目录");
+}
+
+export function validateFfmpegPathInput(rawPath: string): string | null {
+  return validateSafeAbsolutePath(rawPath, "本机 ffmpeg_path");
 }
 
 export function validateProxyUrlInput(rawProxy: string): string | null {
@@ -543,4 +1071,100 @@ export async function switchActiveAccount(
     throw createDemoHostRequiredError("切换当前激活账号并写入 config.json");
   }
   return invoke<GlobalConfig>("switch_active_account", { accountId });
+}
+
+// ---------------------------------------------------------------------------
+// add-chat-viewer 9 个浏览与受控二进制媒体 IPC 命令封装
+// ---------------------------------------------------------------------------
+
+const CACHE_KEY_REGEX = /^[0-9a-f]{64}\.(jpg|png|gif|webp|bmp|wav)$/;
+
+export async function getViewerAccountContext(): Promise<ViewerAccountContextDto> {
+  if (!isTauri()) {
+    return getSyntheticViewerAccountContext();
+  }
+  return invoke<ViewerAccountContextDto>("get_viewer_account_context");
+}
+
+export async function listViewerSessions(
+  query: string | null = null,
+): Promise<ViewerSessionDto[]> {
+  const normalizedQuery = query?.trim() ? query.trim() : null;
+  if (!isTauri()) {
+    return listSyntheticViewerSessions(normalizedQuery);
+  }
+  return invoke<ViewerSessionDto[]>("list_viewer_sessions", {
+    query: normalizedQuery,
+  });
+}
+
+export async function getSessionMessages(
+  input: GetSessionMessagesInput,
+): Promise<ViewerMessagePageDto> {
+  if (!isTauri()) {
+    return getSyntheticSessionMessages(input);
+  }
+  return invoke<ViewerMessagePageDto>("get_session_messages", { input });
+}
+
+export async function getViewerContact(
+  username: string,
+): Promise<ContactInfo | null> {
+  if (!isTauri()) {
+    return getSyntheticContact(username);
+  }
+  return invoke<ContactInfo | null>("get_viewer_contact", { username });
+}
+
+export async function getAttachmentMetadata(
+  md5: string,
+): Promise<AttachmentMetaDto | null> {
+  if (!isTauri()) {
+    return getSyntheticAttachmentMetadata(md5);
+  }
+  return invoke<AttachmentMetaDto | null>("get_attachment_metadata", { md5 });
+}
+
+export async function getContactAvatar(
+  username: string,
+): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
+  const bytes = !isTauri()
+    ? getSyntheticAvatarBytes(username)
+    : await invoke<ArrayBuffer>("get_contact_avatar", { username });
+  return {
+    bytes,
+    mimeType: sniffImageMime(bytes),
+  };
+}
+
+export async function resolveViewerImage(
+  input: ResolveViewerImageInput,
+): Promise<ResolvedMediaDto> {
+  if (!isTauri()) {
+    return resolveSyntheticViewerImage(input);
+  }
+  return invoke<ResolvedMediaDto>("resolve_viewer_image", { input });
+}
+
+export async function resolveViewerVoice(
+  input: ResolveViewerVoiceInput,
+): Promise<ResolvedMediaDto> {
+  if (!isTauri()) {
+    return resolveSyntheticViewerVoice(input);
+  }
+  return invoke<ResolvedMediaDto>("resolve_viewer_voice", { input });
+}
+
+export async function readCachedMedia(cacheKey: string): Promise<ArrayBuffer> {
+  if (!CACHE_KEY_REGEX.test(cacheKey)) {
+    throw {
+      code: "INVALID_ARGUMENT",
+      message: `非法媒体缓存键格式：${cacheKey}`,
+      hint: "仅允许 <64位小写hex>.<jpg|png|gif|webp|bmp|wav>。",
+    } satisfies AppError;
+  }
+  if (!isTauri()) {
+    return getSyntheticCachedMediaBytes(cacheKey);
+  }
+  return invoke<ArrayBuffer>("read_cached_media", { cacheKey });
 }

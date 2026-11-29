@@ -1,0 +1,577 @@
+import {
+  AlertTriangle,
+  HelpCircle,
+  ImageOff,
+  Info,
+  Layers,
+  Loader2,
+  Pause,
+  Play,
+  Quote as QuoteIcon,
+  Volume2,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { MessageCardView } from "@/components/viewer/MessageCardView";
+import type { DetailModalMode } from "@/components/viewer/MessageDetailModal";
+import {
+  formatDurationMs,
+  formatMessageTime,
+  getAvatarInitials,
+  getViewerMessageKey,
+  useLazyAvatar,
+  type ViewerMediaLoader,
+  type VoicePlaybackState,
+} from "@/components/viewer/viewerUtils";
+import {
+  type AppError,
+  type BlobUrlPool,
+  parseAppError,
+  type ResolvedMediaDto,
+  type ViewerMessageDto,
+} from "@/lib/tauri";
+import { cn } from "@/lib/utils";
+
+export interface MessageBubbleProps {
+  message: ViewerMessageDto;
+  isGroupSession: boolean;
+  mediaLoader: ViewerMediaLoader;
+  avatarPool: BlobUrlPool;
+  missingAvatars: Set<string>;
+  accountGeneration: number;
+  voiceState: VoicePlaybackState;
+  onToggleVoice: (message: ViewerMessageDto) => void;
+  onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
+  onAccountBusy?: (err: AppError) => void;
+}
+
+function assertNever(value: never): never {
+  throw new Error(`Unhandled ViewerMessageContentDto type: ${JSON.stringify(value)}`);
+}
+
+function LazyImageOrEmojiBody({
+  message,
+  mediaLoader,
+  onOpenDetail,
+  onAccountBusy,
+}: {
+  message: ViewerMessageDto;
+  mediaLoader: ViewerMediaLoader;
+  onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
+  onAccountBusy?: (err: AppError) => void;
+}) {
+  const content = message.content;
+  if (content.type !== "image" && content.type !== "emoji") {
+    return null;
+  }
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [poolKey, setPoolKey] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<ResolvedMediaDto | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [imageLoadFailed, setImageLoadFailed] = useState(false);
+
+  const md5 = content.md5;
+  const localFileStem =
+    content.type === "image" ? (content.local_file_stem ?? null) : null;
+  const hasMediaKey = Boolean(md5 || localFileStem);
+  const kind = content.type;
+
+  useEffect(() => {
+    setInView(false);
+    setLoading(false);
+    setImageUrl(null);
+    setPoolKey(null);
+    setResolved(null);
+    setErrorMsg(null);
+    setImageLoadFailed(false);
+  }, [message.shard, message.local_id, message.server_id, md5, localFileStem]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !hasMediaKey) {
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "160px" },
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasMediaKey, message.shard, message.local_id, message.server_id]);
+
+  useEffect(() => {
+    if (!inView || !hasMediaKey) {
+      return;
+    }
+    if (kind === "emoji" && !content.local_cache_key && !md5) {
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setErrorMsg(null);
+
+    void mediaLoader
+      .loadImageUrl({
+        md5,
+        localFileStem,
+        timestamp: message.timestamp,
+        sessionId: message.session_id,
+        kind,
+        variant: "thumb",
+        isStale: () => cancelled,
+      })
+      .then((res) => {
+        if (cancelled || !res) {
+          return;
+        }
+        setResolved(res.resolved);
+        setPoolKey(res.poolKey);
+        setImageLoadFailed(false);
+        setImageUrl(res.url);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) {
+          return;
+        }
+        const parsed = parseAppError(err);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          onAccountBusy?.(parsed);
+        }
+        setErrorMsg(`[${parsed.code}] ${parsed.message}`);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inView,
+    hasMediaKey,
+    md5,
+    localFileStem,
+    kind,
+    content,
+    message.timestamp,
+    message.session_id,
+    mediaLoader,
+    onAccountBusy,
+  ]);
+
+  useEffect(() => {
+    if (!poolKey || !imageUrl) {
+      return;
+    }
+    mediaLoader.retainImage(poolKey);
+    return () => {
+      mediaLoader.releaseImage(poolKey);
+    };
+  }, [poolKey, imageUrl, mediaLoader]);
+
+  if (kind === "emoji") {
+    const emojiMissing =
+      !md5 ||
+      resolved?.status === "not_found" ||
+      (!loading && resolved !== null && !imageUrl) ||
+      Boolean(errorMsg) ||
+      imageLoadFailed;
+
+    if (emojiMissing) {
+      return (
+        <div ref={containerRef}>
+          <MessageCardView
+            content={content}
+            isSelf={message.is_self}
+            onAccountBusy={onAccountBusy}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div
+        ref={containerRef}
+        className="flex h-28 w-28 items-center justify-center rounded-lg border bg-card/80 p-2"
+      >
+        {imageUrl ? (
+          <img
+            src={imageUrl}
+            alt={content.card.title || "本地表情"}
+            className="max-h-24 max-w-24 object-contain"
+            onError={() => setImageLoadFailed(true)}
+          />
+        ) : (
+          <div className="flex flex-col items-center gap-1 text-[11px] text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>加载表情</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div ref={containerRef} className="space-y-1">
+      <button
+        type="button"
+        onClick={() => onOpenDetail(message, "image")}
+        className="group relative flex min-h-[136px] w-56 cursor-pointer items-center justify-center overflow-hidden rounded-lg border bg-card/90 text-left shadow-xs transition hover:border-primary/50 sm:w-64"
+        title="点击查看原图预览与解码详情"
+      >
+        {!hasMediaKey ? (
+          <div className="flex flex-col items-center gap-1.5 p-4 text-center text-xs text-muted-foreground">
+            <ImageOff className="h-5 w-5 opacity-70" />
+            <span>图片缺少本地索引</span>
+          </div>
+        ) : loading ? (
+          <div className="flex flex-col items-center gap-1.5 p-4 text-xs text-muted-foreground">
+            <Loader2 className="h-5 w-5 animate-spin" />
+            <span>正在加载本地缩略图...</span>
+          </div>
+        ) : imageUrl && !imageLoadFailed ? (
+          <>
+            <img
+              src={imageUrl}
+              alt={message.text || "聊天图片缩略图"}
+              className="max-h-60 w-full object-contain bg-muted/30"
+              onError={() => setImageLoadFailed(true)}
+            />
+            {resolved?.status === "fallback_thumbnail" && (
+              <span className="absolute bottom-1.5 left-1.5 inline-flex items-center gap-1 rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-xs">
+                <AlertTriangle className="h-3 w-3" />
+                <span>缩略图降级</span>
+              </span>
+            )}
+          </>
+        ) : (
+          <div className="flex flex-col items-center gap-1.5 p-4 text-center text-xs text-muted-foreground">
+            <ImageOff className="h-5 w-5 opacity-70" />
+            <span className="line-clamp-3">
+              {imageLoadFailed
+                ? "本地图片渲染失败（Blob URL 已失效或图片数据损坏）"
+                : errorMsg ||
+                  resolved?.fallback_reason ||
+                  "本地图片缓存缺失（不联网下载）"}
+            </span>
+          </div>
+        )}
+      </button>
+      {resolved?.status === "fallback_thumbnail" && resolved.fallback_reason && (
+        <div className="max-w-64 text-[11px] text-amber-700 dark:text-amber-300">
+          {resolved.fallback_reason}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function MessageBubble({
+  message,
+  isGroupSession,
+  mediaLoader,
+  avatarPool,
+  missingAvatars,
+  accountGeneration,
+  voiceState,
+  onToggleVoice,
+  onOpenDetail,
+  onAccountBusy,
+}: MessageBubbleProps) {
+  const msgKey = getViewerMessageKey(message);
+  const { targetRef: avatarRef, avatarUrl } = useLazyAvatar({
+    username: message.sender_id,
+    enabled: message.content.type !== "system" && Boolean(message.sender_id),
+    avatarPool,
+    missingAvatars,
+    mediaLoader,
+    accountGeneration,
+    onAccountBusy,
+  });
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [avatarUrl, message.sender_id]);
+
+  if (message.content.type === "system") {
+    return (
+      <div className="flex justify-center px-4 py-2">
+        <span className="max-w-[85%] rounded-full bg-muted px-3 py-1 text-center text-[11px] text-muted-foreground">
+          {message.content.text || message.text}
+        </span>
+      </div>
+    );
+  }
+
+  const renderContent = () => {
+    const c = message.content;
+    switch (c.type) {
+      case "text":
+        return (
+          <div
+            className={cn(
+              "max-w-[min(72ch,100%)] rounded-xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words shadow-xs",
+              message.is_self
+                ? "bg-primary text-primary-foreground rounded-tr-xs"
+                : "border bg-card text-card-foreground rounded-tl-xs",
+            )}
+          >
+            {c.text || message.text}
+          </div>
+        );
+
+      case "quote":
+        return (
+          <div
+            className={cn(
+              "max-w-[min(72ch,100%)] rounded-xl px-3.5 py-2.5 text-sm shadow-xs space-y-2",
+              message.is_self
+                ? "bg-primary text-primary-foreground rounded-tr-xs"
+                : "border bg-card text-card-foreground rounded-tl-xs",
+            )}
+          >
+            <div
+              className={cn(
+                "rounded-md border-l-2 px-2.5 py-1.5 text-xs space-y-0.5",
+                message.is_self
+                  ? "border-primary-foreground/50 bg-primary-foreground/10 text-primary-foreground/90"
+                  : "border-primary/40 bg-muted/70 text-muted-foreground",
+              )}
+            >
+              <div className="flex items-center gap-1 font-medium">
+                <QuoteIcon className="h-3 w-3 shrink-0" />
+                <span>{c.quoted_sender || "引用消息"}</span>
+              </div>
+              <div className="line-clamp-3 break-words">
+                {c.quoted_content || "(原消息摘要为空)"}
+              </div>
+            </div>
+            <div className="whitespace-pre-wrap break-words leading-relaxed">
+              {c.text}
+            </div>
+          </div>
+        );
+
+      case "image":
+      case "emoji":
+        return (
+          <LazyImageOrEmojiBody
+            message={message}
+            mediaLoader={mediaLoader}
+            onOpenDetail={onOpenDetail}
+            onAccountBusy={onAccountBusy}
+          />
+        );
+
+      case "voice": {
+        const isCurrent = voiceState.activeKey === msgKey;
+        const isLoading = voiceState.loadingKey === msgKey;
+        const isPlaying = isCurrent && voiceState.isPlaying;
+        const hasError = voiceState.errorKey === msgKey;
+        const durationSec = Math.max(
+          1,
+          Math.round((c.length_ms ?? 1000) / 1000),
+        );
+        const widthClass =
+          durationSec >= 15 ? "w-56" : durationSec >= 6 ? "w-44" : "w-36";
+
+        return (
+          <div className="space-y-1">
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => onToggleVoice(message)}
+              className={cn(
+                "flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs shadow-xs transition",
+                widthClass,
+                isPlaying
+                  ? "border-primary bg-primary/10 text-foreground"
+                  : message.is_self
+                    ? "border-primary/40 bg-primary text-primary-foreground hover:bg-primary/90"
+                    : "bg-card text-card-foreground hover:bg-accent/60",
+              )}
+              title="点击按需在本地将 SILK v3 解码为 WAV 播放"
+            >
+              <span className="flex items-center gap-2">
+                {isLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : isPlaying ? (
+                  <Pause className="h-4 w-4" />
+                ) : (
+                  <Play className="h-4 w-4" />
+                )}
+                <Volume2
+                  className={cn("h-3.5 w-3.5", isPlaying && "animate-pulse")}
+                />
+                <span>{isPlaying ? "播放中" : "语音"}</span>
+              </span>
+              <span className="font-mono font-medium">
+                {formatDurationMs(c.length_ms)}
+              </span>
+            </button>
+            {hasError && voiceState.errorMessage && (
+              <div className="max-w-64 text-[11px] text-destructive">
+                {voiceState.errorMessage}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      case "merged_forward":
+        return (
+          <button
+            type="button"
+            onClick={() => onOpenDetail(message, "merged_forward")}
+            className="w-68 sm:w-80 cursor-pointer rounded-lg border bg-card p-3 text-left text-card-foreground shadow-xs transition hover:border-primary/50"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b">
+              <span className="flex items-center gap-1.5 text-xs font-semibold truncate">
+                <Layers className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span className="truncate">{c.title || "聊天记录"}</span>
+              </span>
+              {c.truncated_by_depth && (
+                <Badge variant="warning" className="shrink-0 text-[10px]">
+                  深度截断
+                </Badge>
+              )}
+            </div>
+            <div className="mt-2 space-y-1 text-xs text-muted-foreground">
+              {c.items.slice(0, 3).map((item, idx) => (
+                <div key={idx} className="truncate">
+                  <span className="font-medium text-foreground/80">
+                    {item.sender_name}:{" "}
+                  </span>
+                  <span>{item.summary}</span>
+                </div>
+              ))}
+              {c.items.length === 0 && <div>（空合并转发条目）</div>}
+            </div>
+            <div className="mt-2 border-t pt-1.5 text-[11px] text-primary">
+              共 {c.items.length} 条记录 · 点击递归展开详情
+            </div>
+          </button>
+        );
+
+      case "video":
+      case "file":
+      case "link":
+      case "red_packet":
+      case "transfer":
+      case "call":
+      case "location":
+      case "mini_program":
+        return (
+          <MessageCardView
+            content={c}
+            isSelf={message.is_self}
+            onAccountBusy={onAccountBusy}
+          />
+        );
+
+      case "unknown":
+        return (
+          <div className="max-w-sm rounded-lg border border-dashed bg-muted/60 px-3 py-2 text-xs text-muted-foreground space-y-1">
+            <div className="flex items-center gap-1.5 font-medium text-foreground/80">
+              <HelpCircle className="h-3.5 w-3.5" />
+              <span>未识别消息类型</span>
+              <Badge variant="outline" className="font-mono text-[10px]">
+                raw_type={c.raw_type}
+              </Badge>
+            </div>
+            <div className="break-words">
+              {c.summary || message.text || "(无摘要)"}
+            </div>
+          </div>
+        );
+
+      case "system":
+        return null;
+
+      default:
+        return assertNever(c);
+    }
+  };
+
+  return (
+    <div
+      className={cn(
+        "group flex items-start gap-2.5 px-4 py-2",
+        message.is_self ? "flex-row-reverse" : "flex-row",
+      )}
+    >
+      {/* 发送者头像 */}
+      <div
+        ref={avatarRef}
+        className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted text-xs font-semibold text-muted-foreground"
+        title={message.sender_id}
+      >
+        {avatarUrl && !avatarLoadFailed ? (
+          <img
+            src={avatarUrl}
+            alt={message.sender_name || message.sender_id}
+            className="h-full w-full object-cover"
+            onError={() => setAvatarLoadFailed(true)}
+          />
+        ) : (
+          <span>
+            {getAvatarInitials(message.sender_name || message.sender_id)}
+          </span>
+        )}
+      </div>
+
+      {/* 消息体列 */}
+      <div
+        className={cn(
+          "flex min-w-0 max-w-[78%] flex-col gap-1",
+          message.is_self ? "items-end" : "items-start",
+        )}
+      >
+        <div
+          className={cn(
+            "flex items-center gap-2 text-[11px] text-muted-foreground",
+            message.is_self && "flex-row-reverse",
+          )}
+        >
+          {(isGroupSession || !message.is_self) && (
+            <span className="font-medium text-foreground/80">
+              {message.sender_name || message.sender_id}
+            </span>
+          )}
+          <span className="font-mono">
+            {formatMessageTime(message.timestamp)}
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenDetail(message, "meta")}
+            className="cursor-pointer opacity-0 transition group-hover:opacity-100 focus:opacity-100 hover:text-foreground"
+            title="查看消息技术元数据"
+            aria-label="查看消息技术元数据"
+          >
+            <Info className="h-3 w-3" />
+          </button>
+        </div>
+
+        {renderContent()}
+      </div>
+    </div>
+  );
+}

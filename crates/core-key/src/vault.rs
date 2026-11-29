@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use memotrace_core_crypto::{KeyMode, KeySet, normalize_rel_path};
+use memotrace_core_crypto::{KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -305,23 +305,7 @@ pub fn load_and_verify_vault(
         });
     }
 
-    let ciphertext = fs::read(&vault_path)
-        .map_err(|err| KeyError::io(format!("读取保险库文件失败: {}", vault_path.display()), &err))?;
-    let entropy = account_entropy(account_id);
-    let plain_bytes = dpapi_unprotect(&ciphertext, Some(&entropy))?;
-    let plain_str = Zeroizing::new(
-        String::from_utf8(plain_bytes.to_vec()).map_err(|err| KeyError::Json {
-            context: "保险库明文非有效 UTF-8".to_owned(),
-            detail: err.to_string(),
-        })?,
-    );
-
-    let parsed: VaultPayloadSerDe = serde_json::from_str(&plain_str).map_err(|err| {
-        KeyError::Json {
-            context: "解析保险库 JSON 失败".to_owned(),
-            detail: err.to_string(),
-        }
-    })?;
+    let parsed = unprotect_vault_payload(&vault_path, account_id)?;
 
     if parsed.metadata.account_id != account_id {
         let _ = fs::remove_file(&vault_path);
@@ -354,6 +338,60 @@ pub fn load_and_verify_vault(
         }
         Err(other) => Err(other),
     }
+}
+
+/// 仅通过 `Windows DPAPI` 只读解封当前账号 `vault.dpapi` 中的脱敏元数据与可选离线 `V2` 媒体密钥。
+///
+/// 不暴露数据库主密钥或 `Per-DB` 密钥，也不执行 `db_storage` 首页 `HMAC-SHA512` 校验或删除 `vault.dpapi`，
+/// 适用于离线已解密账号的只读聊天媒体浏览场景。
+pub fn read_vault_metadata_and_v2_key(
+    workspace_dir: &Path,
+    account_id: &str,
+) -> Result<(VaultMetadata, Option<OfflineV2MediaKey>), KeyError> {
+    let vault_path = vault_file_path(workspace_dir, account_id)?;
+    if !vault_path.is_file() {
+        return Err(KeyError::VaultNotFound {
+            account_id: account_id.to_owned(),
+        });
+    }
+
+    let parsed = unprotect_vault_payload(&vault_path, account_id)?;
+    if parsed.metadata.account_id != account_id {
+        return Err(KeyError::VaultInvalidated {
+            account_id: account_id.to_owned(),
+            reason: "保险库元数据 account_id 与请求账号不一致".to_owned(),
+        });
+    }
+
+    let metadata = parsed.metadata.clone();
+    let v2_media_key = parsed
+        .v2_media_key
+        .as_ref()
+        .map(|v2| OfflineV2MediaKey::from_aes_hex_and_xor(&v2.aes_key_hex, v2.xor_key))
+        .transpose()?;
+    drop(parsed);
+
+    Ok((metadata, v2_media_key))
+}
+
+fn unprotect_vault_payload(
+    vault_path: &Path,
+    account_id: &str,
+) -> Result<VaultPayloadSerDe, KeyError> {
+    let ciphertext = fs::read(vault_path).map_err(|err| {
+        KeyError::io(format!("读取保险库文件失败: {}", vault_path.display()), &err)
+    })?;
+    let entropy = account_entropy(account_id);
+    let plain_bytes = dpapi_unprotect(&ciphertext, Some(&entropy))?;
+    let plain_str = core::str::from_utf8(&plain_bytes).map_err(|err| KeyError::Json {
+        context: "保险库明文非有效 UTF-8".to_owned(),
+        detail: err.to_string(),
+    })?;
+
+    serde_json::from_str(plain_str).map_err(|err| KeyError::Json {
+        context: "解析保险库 JSON 失败".to_owned(),
+        detail: err.to_string(),
+    })
 }
 
 /// 删除指定账号的 `vault.dpapi` 缓存文件，返回是否存在并被删除。
@@ -422,5 +460,177 @@ impl Drop for RawKeySetFields {
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn must_ok<T, E: core::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{ctx}: {err}"),
+        }
+    }
+
+    fn write_protected_vault_fixture(
+        workspace: &Path,
+        entropy_account_id: &str,
+        payload: &VaultPayloadSerDe,
+    ) -> PathBuf {
+        let vault_path = must_ok(
+            vault_file_path(workspace, entropy_account_id),
+            "构造测试 vault 路径",
+        );
+        if let Some(parent) = vault_path.parent() {
+            must_ok(fs::create_dir_all(parent), "创建测试 vault 目录");
+        }
+        let serialized = Zeroizing::new(must_ok(
+            serde_json::to_string(payload),
+            "序列化测试 vault payload",
+        ));
+        let entropy = account_entropy(entropy_account_id);
+        let protected = must_ok(
+            dpapi_protect(serialized.as_bytes(), Some(&entropy)),
+            "DPAPI 保护测试 vault",
+        );
+        must_ok(fs::write(&vault_path, protected), "写入测试 vault 文件");
+        vault_path
+    }
+
+    #[test]
+    fn read_vault_metadata_and_v2_key_handles_offline_with_and_without_v2_key() {
+        let dir = must_ok(tempdir(), "创建临时目录");
+        let workspace = dir.path().join("workspace");
+        let nonexistent_db_storage = dir.path().join("detached_offline").join("db_storage");
+        let offline_root = dir.path().join("detached_offline").join("xwechat_files");
+
+        // 1. 含 v2_media_key 且 db_storage 不在场的离线场景
+        let meta_with_v2 = VaultMetadata::new(
+            "wxid_synthetic_with_v2",
+            "wxid_synthetic_with_v2",
+            AccountSourceKind::OfflineDirectory,
+            nonexistent_db_storage.to_string_lossy().as_ref(),
+        )
+        .with_xwechat_files_dir(offline_root.to_string_lossy().as_ref());
+
+        let aes_hex = "00112233445566778899aabbccddeeff";
+        let mut db_keys = BTreeMap::new();
+        db_keys.insert(
+            "message/message_0.db".to_owned(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        );
+        let payload_with_v2 = VaultPayloadSerDe {
+            metadata: meta_with_v2.clone(),
+            master_key: Some(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            ),
+            master_key_mode: Some(KeyMode::Passphrase),
+            db_keys,
+            db_key_modes: BTreeMap::new(),
+            v2_media_key: Some(VaultV2MediaSerDe {
+                aes_key_hex: aes_hex.to_owned(),
+                xor_key: 0x5A,
+            }),
+        };
+        let vault_with_v2_path =
+            write_protected_vault_fixture(&workspace, "wxid_synthetic_with_v2", &payload_with_v2);
+
+        let (read_meta, read_v2) = must_ok(
+            read_vault_metadata_and_v2_key(&workspace, "wxid_synthetic_with_v2"),
+            "离线读取含 v2_media_key 的保险库应成功",
+        );
+        assert_eq!(read_meta, meta_with_v2);
+        let expected_v2 = must_ok(
+            OfflineV2MediaKey::from_aes_hex_and_xor(aes_hex, 0x5A),
+            "构造预期 OfflineV2MediaKey",
+        );
+        assert_eq!(read_v2.as_ref(), Some(&expected_v2));
+        assert!(vault_with_v2_path.is_file());
+
+        // 2. 不含 v2_media_key 的离线场景
+        let meta_without_v2 = VaultMetadata::new(
+            "wxid_synthetic_no_v2",
+            "wxid_synthetic_no_v2",
+            AccountSourceKind::ManualImport,
+            nonexistent_db_storage.to_string_lossy().as_ref(),
+        );
+        let payload_without_v2 = VaultPayloadSerDe {
+            metadata: meta_without_v2.clone(),
+            master_key: Some(
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_owned(),
+            ),
+            master_key_mode: None,
+            db_keys: BTreeMap::new(),
+            db_key_modes: BTreeMap::new(),
+            v2_media_key: None,
+        };
+        write_protected_vault_fixture(&workspace, "wxid_synthetic_no_v2", &payload_without_v2);
+
+        let (read_meta_none, read_v2_none) = must_ok(
+            read_vault_metadata_and_v2_key(&workspace, "wxid_synthetic_no_v2"),
+            "离线读取不含 v2_media_key 的保险库应成功",
+        );
+        assert_eq!(read_meta_none, meta_without_v2);
+        assert!(read_v2_none.is_none());
+    }
+
+    #[test]
+    fn read_vault_metadata_and_v2_key_rejects_invalid_id_missing_and_never_deletes() {
+        let dir = must_ok(tempdir(), "创建临时目录");
+        let workspace = dir.path().join("workspace");
+
+        // 1. 非法 account_id（路径穿越、分隔符、空值、控制字符、冒号）
+        for bad_id in [
+            "",
+            "   ",
+            " acc",
+            "acc ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "C:foo",
+            "acc\0id",
+        ] {
+            let Err(err) = read_vault_metadata_and_v2_key(&workspace, bad_id) else {
+                panic!("非法 account_id `{bad_id}` 必须被拒绝");
+            };
+            assert_eq!(err.code(), "INVALID_ACCOUNT_ID");
+        }
+
+        // 2. 缺文件错误码
+        let Err(missing_err) = read_vault_metadata_and_v2_key(&workspace, "wxid_missing") else {
+            panic!("缺失保险库必须返回 VAULT_NOT_FOUND");
+        };
+        assert_eq!(missing_err.code(), "VAULT_NOT_FOUND");
+
+        // 3. 元数据 account_id 不一致时返回 VAULT_INVALIDATED 但绝不删除 vault.dpapi
+        let mismatched_payload = VaultPayloadSerDe {
+            metadata: VaultMetadata::new(
+                "wxid_other",
+                "wxid_other",
+                AccountSourceKind::OfflineDirectory,
+                "C:\\nonexistent\\db_storage",
+            ),
+            master_key: None,
+            master_key_mode: None,
+            db_keys: BTreeMap::new(),
+            db_key_modes: BTreeMap::new(),
+            v2_media_key: None,
+        };
+        let mismatched_path =
+            write_protected_vault_fixture(&workspace, "wxid_expected", &mismatched_payload);
+        let Err(mismatch_err) = read_vault_metadata_and_v2_key(&workspace, "wxid_expected") else {
+            panic!("account_id 不一致必须失败");
+        };
+        assert_eq!(mismatch_err.code(), "VAULT_INVALIDATED");
+        assert!(
+            mismatched_path.is_file(),
+            "只读解封辅助绝不能删除 vault.dpapi"
+        );
     }
 }

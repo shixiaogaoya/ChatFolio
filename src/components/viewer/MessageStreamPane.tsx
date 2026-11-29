@@ -1,0 +1,430 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  ArrowDown,
+  Loader2,
+  MessageSquare,
+  RefreshCw,
+  Users,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { MessageBubble } from "@/components/viewer/MessageBubble";
+import type { DetailModalMode } from "@/components/viewer/MessageDetailModal";
+import {
+  formatSessionDisplayTitle,
+  getViewerMessageKey,
+  type ViewerMediaLoader,
+  type VoicePlaybackState,
+} from "@/components/viewer/viewerUtils";
+import type {
+  AppError,
+  BlobUrlPool,
+  ViewerAccountContextDto,
+  ViewerMessageDto,
+  ViewerSessionDto,
+} from "@/lib/tauri";
+import { cn } from "@/lib/utils";
+
+export interface MessageStreamPaneProps {
+  accountContext: ViewerAccountContextDto | null;
+  session: ViewerSessionDto | null;
+  messages: ViewerMessageDto[];
+  hasMore: boolean;
+  isLoadingInitial: boolean;
+  isLoadingOlder: boolean;
+  loadError: AppError | null;
+  mediaLoader: ViewerMediaLoader;
+  avatarPool: BlobUrlPool;
+  missingAvatars: Set<string>;
+  accountGeneration: number;
+  voiceState: VoicePlaybackState;
+  onLoadOlder: () => Promise<boolean> | boolean;
+  onRefreshSession: () => void;
+  onToggleVoice: (message: ViewerMessageDto) => void;
+  onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
+  onAccountBusy?: (err: AppError) => void;
+}
+
+interface ScrollAnchorSnapshot {
+  key: string;
+  offsetFromViewportTop: number;
+  previousFirstKey: string | null;
+}
+
+export function MessageStreamPane({
+  accountContext,
+  session,
+  messages,
+  hasMore,
+  isLoadingInitial,
+  isLoadingOlder,
+  loadError,
+  mediaLoader,
+  avatarPool,
+  missingAvatars,
+  accountGeneration,
+  voiceState,
+  onLoadOlder,
+  onRefreshSession,
+  onToggleVoice,
+  onOpenDetail,
+  onAccountBusy,
+}: MessageStreamPaneProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [isNearBottom, setIsNearBottom] = useState(true);
+
+  const isLoadingOlderLockRef = useRef(false);
+  const pendingAnchorRef = useRef<ScrollAnchorSnapshot | null>(null);
+  const shouldScrollToBottomRef = useRef(false);
+  const activeSessionIdRef = useRef<string | null>(null);
+
+  const virtualizer = useVirtualizer({
+    count: messages.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 96,
+    getItemKey: (index) => {
+      const msg = messages[index];
+      return msg ? getViewerMessageKey(msg) : index;
+    },
+    overscan: 8,
+  });
+
+  // 防止上方刚插入并测量的历史消息把当前视口向下推走
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (
+    item,
+    _delta,
+    instance,
+  ) => item.start < (instance.scrollOffset ?? 0);
+
+  useEffect(() => {
+    const nextSessionId = session?.session_id ?? null;
+    if (activeSessionIdRef.current !== nextSessionId) {
+      activeSessionIdRef.current = nextSessionId;
+      pendingAnchorRef.current = null;
+      isLoadingOlderLockRef.current = false;
+      shouldScrollToBottomRef.current = true;
+      setIsNearBottom(true);
+    }
+  }, [session?.session_id]);
+
+  // 初次进入会话吸底 & 向上翻页 Scroll Anchoring 精确校正 scrollTop
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl || messages.length === 0) {
+      return;
+    }
+
+    const anchor = pendingAnchorRef.current;
+    if (anchor) {
+      const currentFirstKey = getViewerMessageKey(messages[0]);
+      if (currentFirstKey !== anchor.previousFirstKey) {
+        const anchorIndex = messages.findIndex(
+          (msg) => getViewerMessageKey(msg) === anchor.key,
+        );
+        if (anchorIndex >= 0) {
+          const offsetTuple = virtualizer.getOffsetForIndex(
+            anchorIndex,
+            "start",
+          );
+          if (offsetTuple) {
+            const targetTop = Math.max(
+              0,
+              offsetTuple[0] - anchor.offsetFromViewportTop,
+            );
+            scrollEl.scrollTop = targetTop;
+            virtualizer.scrollToOffset(targetTop, {
+              align: "start",
+              behavior: "instant",
+            });
+          }
+        }
+        pendingAnchorRef.current = null;
+        return;
+      }
+    }
+
+    if (shouldScrollToBottomRef.current && !isLoadingInitial) {
+      shouldScrollToBottomRef.current = false;
+      const lastIndex = messages.length - 1;
+      virtualizer.scrollToIndex(lastIndex, {
+        align: "end",
+        behavior: "instant",
+      });
+      requestAnimationFrame(() => {
+        if (scrollRef.current && messages.length > 0) {
+          virtualizer.scrollToIndex(messages.length - 1, {
+            align: "end",
+            behavior: "instant",
+          });
+          setIsNearBottom(true);
+        }
+      });
+    }
+  }, [messages, isLoadingInitial, virtualizer]);
+
+  const triggerLoadOlder = useCallback(async () => {
+    if (
+      !session ||
+      !hasMore ||
+      isLoadingInitial ||
+      isLoadingOlder ||
+      isLoadingOlderLockRef.current
+    ) {
+      return;
+    }
+    const scrollEl = scrollRef.current;
+    if (!scrollEl || messages.length === 0) {
+      return;
+    }
+
+    const virtualItems = virtualizer.getVirtualItems();
+    const topItem =
+      virtualItems.find((item) => item.end > scrollEl.scrollTop) ??
+      virtualItems[0];
+
+    if (topItem && messages[topItem.index]) {
+      pendingAnchorRef.current = {
+        key: getViewerMessageKey(messages[topItem.index]),
+        offsetFromViewportTop: topItem.start - scrollEl.scrollTop,
+        previousFirstKey: getViewerMessageKey(messages[0]),
+      };
+    }
+
+    isLoadingOlderLockRef.current = true;
+    try {
+      const prepended = await onLoadOlder();
+      if (!prepended) {
+        pendingAnchorRef.current = null;
+      }
+    } finally {
+      isLoadingOlderLockRef.current = false;
+    }
+  }, [
+    session,
+    hasMore,
+    isLoadingInitial,
+    isLoadingOlder,
+    messages,
+    virtualizer,
+    onLoadOlder,
+  ]);
+
+  const handleScroll = useCallback(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) {
+      return;
+    }
+
+    const distanceFromBottom =
+      scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    setIsNearBottom(distanceFromBottom < 180);
+
+    if (scrollEl.scrollTop <= 120) {
+      void triggerLoadOlder();
+    }
+  }, [triggerLoadOlder]);
+
+  const handleScrollToBottom = () => {
+    if (messages.length === 0) {
+      return;
+    }
+    virtualizer.scrollToIndex(messages.length - 1, {
+      align: "end",
+      behavior: "smooth",
+    });
+    setIsNearBottom(true);
+  };
+
+  if (!session) {
+    return (
+      <section className="flex flex-1 flex-col items-center justify-center p-8 text-center text-muted-foreground">
+        <MessageSquare className="mb-3 h-10 w-10 opacity-40" />
+        <div className="text-sm font-medium text-foreground">
+          请从左侧选择一个本地会话
+        </div>
+        <div className="mt-1 max-w-md text-xs">
+          所有聊天记录、头像与图片/语音均按需从工作目录明文副本与本地缓存只读加载，全程零网络请求。
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      aria-label="聊天消息流"
+      className="relative flex min-w-0 flex-1 flex-col min-h-0 bg-background"
+    >
+      {/* 会话顶栏 */}
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-card/40 px-4 py-2.5">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex items-center gap-2">
+            <h2 className="truncate text-sm font-semibold">
+              {formatSessionDisplayTitle(session)}
+            </h2>
+            {session.is_group && (
+              <Badge variant="secondary" className="gap-1 text-[10px]">
+                <Users className="h-3 w-3" />
+                <span>群聊</span>
+              </Badge>
+            )}
+            <Badge variant="outline" className="font-mono text-[10px]">
+              已载入 {messages.length} 条
+            </Badge>
+          </div>
+          <div className="truncate font-mono text-[11px] text-muted-foreground">
+            {session.session_id}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {accountContext && (
+            <div className="hidden items-center gap-1.5 sm:flex">
+              <Badge variant="outline" className="font-mono text-[10px]">
+                分片 {accountContext.message_shard_count}
+              </Badge>
+              <Badge
+                variant={
+                  accountContext.has_ffmpeg_configured ? "success" : "secondary"
+                }
+                className="text-[10px]"
+              >
+                {accountContext.has_ffmpeg_configured
+                  ? "WxAM: ffmpeg 已配置"
+                  : "WxAM: 仅缩略图降级"}
+              </Badge>
+            </div>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={isLoadingInitial}
+            onClick={() => {
+              shouldScrollToBottomRef.current = true;
+              onRefreshSession();
+            }}
+            className="h-7 px-2 text-xs"
+            title="重新加载当前会话最新消息"
+          >
+            <RefreshCw
+              className={cn(
+                "h-3.5 w-3.5",
+                isLoadingInitial && "animate-spin",
+              )}
+            />
+          </Button>
+        </div>
+      </header>
+
+      {/* 虚拟消息流主体 */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto min-h-0"
+      >
+        {/* 顶部历史状态条 */}
+        <div className="flex items-center justify-center py-2.5 text-xs text-muted-foreground">
+          {isLoadingOlder ? (
+            <span className="inline-flex items-center gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>正在加载更早历史消息...</span>
+            </span>
+          ) : hasMore ? (
+            <button
+              type="button"
+              onClick={() => void triggerLoadOlder()}
+              className="cursor-pointer rounded-md px-2.5 py-1 text-[11px] hover:bg-accent hover:text-foreground"
+            >
+              向上滚动或点击加载更早消息
+            </button>
+          ) : messages.length > 0 ? (
+            <span className="text-[11px] opacity-75">已加载全部历史消息</span>
+          ) : null}
+        </div>
+
+        {loadError && (
+          <div className="mx-4 mb-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+            <div className="font-medium">
+              [{loadError.code}] {loadError.message}
+            </div>
+            {loadError.hint && (
+              <div className="mt-0.5 opacity-90">{loadError.hint}</div>
+            )}
+          </div>
+        )}
+
+        {isLoadingInitial && messages.length === 0 ? (
+          <div className="flex h-64 items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>正在按时间线游标读取消息...</span>
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="flex h-64 items-center justify-center text-xs text-muted-foreground">
+            当前会话暂无可显示的消息记录。
+          </div>
+        ) : (
+          <div
+            style={{
+              height: `${virtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {virtualizer.getVirtualItems().map((virtualItem) => {
+              const msg = messages[virtualItem.index];
+              if (!msg) {
+                return null;
+              }
+              return (
+                <div
+                  key={virtualItem.key}
+                  data-index={virtualItem.index}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${virtualItem.start}px)`,
+                  }}
+                >
+                  <MessageBubble
+                    message={msg}
+                    isGroupSession={session.is_group}
+                    mediaLoader={mediaLoader}
+                    avatarPool={avatarPool}
+                    missingAvatars={missingAvatars}
+                    accountGeneration={accountGeneration}
+                    voiceState={voiceState}
+                    onToggleVoice={onToggleVoice}
+                    onOpenDetail={onOpenDetail}
+                    onAccountBusy={onAccountBusy}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 非吸底状态悬浮回到底部按钮 */}
+      {!isNearBottom && messages.length > 0 && (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={handleScrollToBottom}
+          className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full border shadow-md"
+        >
+          <ArrowDown className="h-3.5 w-3.5" />
+          <span>回到底部</span>
+        </Button>
+      )}
+    </section>
+  );
+}
