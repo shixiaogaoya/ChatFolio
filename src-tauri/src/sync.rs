@@ -485,13 +485,14 @@ fn run_fts_sync_under_exclusive_guards(
         rebuild,
         batch_size: None,
     };
+    let (_index_guard, cancel_flag) = fts.register_sync_indexer_cancel(account_id);
     fts::sync_fts_index_core(
         workspace_dir,
         account_id,
         &db_guard.0,
         fts,
         &fts_input,
-        None,
+        Some(cancel_flag.as_ref()),
         on_fts_progress,
     )
 }
@@ -1407,5 +1408,40 @@ mod tests {
 
         // 3. 确保 File 句柄无多余残留
         drop(File::open(&external_secret));
+    }
+
+    #[test]
+    fn incremental_sync_fts_stage_respects_cancel_fts_index() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let synth = must_ok(
+            memotrace_core_db::synthetic::generate_synthetic_account(temp.path()),
+            "生成合成账号",
+        );
+        let fts = FtsState::default();
+        let workspace_dir = temp.path().join("workspace");
+
+        let db_dir = synth.decrypted_db_dir;
+        let account_id = synth.account_id;
+        let wxid = synth.wxid;
+
+        let fts_bg = fts.clone();
+        let acc_bg = account_id.clone();
+        let on_progress = move |_progress: FtsIndexProgressDto| {
+            let _ = fts_bg.cancel_indexing(&acc_bg);
+        };
+        let report = must_ok(
+            run_fts_sync_under_exclusive_guards(
+                &workspace_dir,
+                &account_id,
+                &wxid,
+                &db_dir,
+                &fts,
+                false,
+                Some(&on_progress),
+            ),
+            "同步联动 FTS 被取消应平稳返回 cancelled=true",
+        );
+        assert!(report.cancelled);
+        assert!(!fts.is_indexing(&account_id));
     }
 }

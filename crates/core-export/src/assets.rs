@@ -269,14 +269,17 @@ impl<'a> AccountMediaResolver<'a> {
 
         let resolved = match self.source.db.read_head_image(sender_id) {
             Ok(Some(entry)) if !entry.bytes.is_empty() => {
-                let ext = detect_plaintext_image_format(&entry.bytes)
-                    .map_or("png", DetectedImageFormat::extension);
-                match store.store_bytes(&entry.bytes, ext) {
-                    Ok((rel, _)) => Some(rel),
-                    Err(err) => {
-                        self.push_warning(format!("写入头像资产失败（{sender_id}）：{err}"));
-                        None
+                if let Some(fmt) = detect_plaintext_image_format(&entry.bytes) {
+                    match store.store_bytes(&entry.bytes, fmt.extension()) {
+                        Ok((rel, _)) => Some(rel),
+                        Err(err) => {
+                            self.push_warning(format!("写入头像资产失败（{sender_id}）：{err}"));
+                            None
+                        }
                     }
+                } else {
+                    self.push_warning(format!("头像字节缺少合法图像魔数头，已回退首字母占位（{sender_id}）"));
+                    None
                 }
             }
             Ok(_) => None,

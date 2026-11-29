@@ -260,12 +260,86 @@ fn validate_workspace_differs_from_source(source: &Path, workspace: &Path) -> Re
     if ws_has_wechat_seg {
         return Err("拒绝将工作目录置于微信源数据目录（xwechat_files/db_storage）内".to_owned());
     }
-    if let (Ok(src_abs), Ok(ws_abs)) = (std::fs::canonicalize(source), std::fs::canonicalize(workspace))
-        && (ws_abs.starts_with(&src_abs) || src_abs.starts_with(&ws_abs))
-    {
+    let src_norm = normalize_path_for_compare(source);
+    let ws_norm = normalize_path_for_compare(workspace);
+    if paths_overlap(&src_norm, &ws_norm) {
         return Err("--workspace 不得与微信源目录 --source 重叠或相互包含".to_owned());
     }
     Ok(())
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return strip_win_verbatim_prefix(canon);
+    }
+
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            let mut out = strip_win_verbatim_prefix(canon_parent);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return lexical_clean_path(&out);
+        }
+        cur = parent;
+    }
+
+    lexical_clean_path(&abs)
+}
+
+fn strip_win_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let a_low = PathBuf::from(a.to_string_lossy().to_ascii_lowercase());
+        let b_low = PathBuf::from(b.to_string_lossy().to_ascii_lowercase());
+        a_low == b_low || a_low.starts_with(&b_low) || b_low.starts_with(&a_low)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b || a.starts_with(b) || b.starts_with(a)
+    }
 }
 
 fn load_key_set(

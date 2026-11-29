@@ -751,7 +751,7 @@ pub fn run_initial_decrypt_with_paths(
     validate_account_id(&input.account_id)?;
     let db_storage_path = validate_db_storage_dir(&input.db_storage_dir)?;
 
-    let mut cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
+    let cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
         SetupErrorDto::new(
             "CONFIG_ERROR",
             msg,
@@ -778,14 +778,18 @@ pub fn run_initial_decrypt_with_paths(
     let summary = decrypt_account(&options, &loaded.key_set)?;
     drop(loaded);
 
-    cfg.active_account_id = Some(input.account_id.clone());
-    config::save_global_config_with_paths(paths, cfg).map_err(|msg| {
+    let updated_cfg = config::update_active_account_id_with_paths(
+        paths,
+        Some(input.account_id.clone()),
+    )
+    .map_err(|msg| {
         SetupErrorDto::new(
             "CONFIG_ERROR",
             msg,
             "解密已完成，但更新 config.json 中的激活账号失败；请检查配置文件写入权限。",
         )
     })?;
+    let _ = updated_cfg;
 
     let (wal_dbs_merged, wal_frames_applied, entries) = summarize_decrypt_entries(summary.entries);
 
@@ -869,15 +873,7 @@ pub fn switch_active_account_with_paths(
     account_id: &str,
 ) -> Result<GlobalConfig, SetupErrorDto> {
     validate_account_id(account_id)?;
-    let mut cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
-        SetupErrorDto::new(
-            "CONFIG_ERROR",
-            msg,
-            "请检查工作区 config.json 与 bootstrap.json 是否格式正确。",
-        )
-    })?;
-    cfg.active_account_id = Some(account_id.to_owned());
-    config::save_global_config_with_paths(paths, cfg).map_err(|msg| {
+    config::update_active_account_id_with_paths(paths, Some(account_id.to_owned())).map_err(|msg| {
         SetupErrorDto::new(
             "CONFIG_ERROR",
             msg,
@@ -1237,7 +1233,13 @@ fn normalize_path_for_overlap(path: &Path) -> PathBuf {
         match component {
             Component::Prefix(prefix) => {
                 let raw = prefix.as_os_str().to_string_lossy();
-                let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+                let stripped = if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc_rest}")
+                } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                    rest.to_owned()
+                } else {
+                    raw.into_owned()
+                };
                 if cfg!(windows) {
                     out.push(stripped.to_ascii_lowercase());
                 } else {

@@ -1403,3 +1403,25 @@ fn probe_image_candidates_by_packed_stem_fallback_and_blocks_escapes()
 
     Ok(())
 }
+
+#[test]
+fn non_message_msg_prefixed_aux_table_does_not_break_cursor_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let conn = rusqlite::Connection::open(synth.decrypted_db_dir.join("message_0.db"))?;
+    conn.execute_batch(
+        "CREATE TABLE msg_aux_meta (id INTEGER PRIMARY KEY, note TEXT);
+         INSERT INTO msg_aux_meta (note) VALUES ('aux');",
+    )?;
+    drop(conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    let page = db.read_messages_after_cursor(None, 50)?;
+    assert_eq!(page.messages.len(), 19);
+    Ok(())
+}

@@ -350,6 +350,25 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             self.assertNotEqual(0, code3)
             self.assertIn("zip-symlink", err3)
 
+            # 4) latest.json URL 安装包文件名大小写不匹配（Windows NTFS 下亦须精确拦截）
+            dist4 = _build_valid_dist(root, version="0.1.0", include_updater=True)
+            latest_path = dist4 / "latest.json"
+            latest_obj = json.loads(latest_path.read_text(encoding="utf-8"))
+            latest_obj["platforms"]["windows-x86_64"]["url"] = (
+                "https://github.com/example/MemoTrace/releases/download/v0.1.0/memotrace_0.1.0_x64-setup.exe"
+            )
+            latest_path.write_text(
+                json.dumps(latest_obj, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            meta_gen.generate_sha256sums(dist4)
+            code4, _o4, err4 = _run_main(
+                verifier,
+                ["--repo-root", str(root), "--dist-dir", str(dist4), "--require-updater"],
+            )
+            self.assertNotEqual(0, code4)
+            self.assertIn("missing-target", err4)
+
 
 if __name__ == "__main__":
     unittest.main()

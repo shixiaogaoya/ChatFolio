@@ -381,5 +381,7 @@ pub fn print_help() {
     println!("  --save-vault             验真后加密保存至 accounts/<account_id>/vault.dpapi");
     println!("  --load-vault             从 accounts/<account_id>/vault.dpapi 加载并复验");
     println!("  --xwechat-dir <dir>      可选关联离线 xwechat_files 根目录");
+    println!("  --wxid <wxid>            可选显式指定目标账号 wxid");
+    println!("  --install-dir <dir>      可选安装目录（用于发现安装目录内置 providers/）");
     println!("  --sample-db <rel_path>   可选优先验真锚点数据库相对路径");
 }

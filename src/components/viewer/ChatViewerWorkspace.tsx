@@ -515,15 +515,15 @@ export function ChatViewerWorkspace({
       skipInitialLoadSessionRef.current = null;
       return;
     }
-    skipInitialLoadSessionRef.current = null;
-
-    sessionGenRef.current += 1;
-    imageInFlightRef.current.clear();
-    messageMediaPool.clear();
-    stopAndCleanupVoice();
-    setDetailModal(null);
-
     if (!selectedSessionId || !accountContext) {
+      if (skipInitialLoadSessionRef.current) {
+        return;
+      }
+      sessionGenRef.current += 1;
+      imageInFlightRef.current.clear();
+      messageMediaPool.clear();
+      stopAndCleanupVoice();
+      setDetailModal(null);
       setMessages([]);
       nextCursorRef.current = null;
       setHasMore(false);
@@ -533,6 +533,13 @@ export function ChatViewerWorkspace({
       setMessagesError(null);
       return;
     }
+    skipInitialLoadSessionRef.current = null;
+
+    sessionGenRef.current += 1;
+    imageInFlightRef.current.clear();
+    messageMediaPool.clear();
+    stopAndCleanupVoice();
+    setDetailModal(null);
 
     void loadInitialSessionMessages(selectedSessionId);
   }, [
@@ -964,6 +971,7 @@ export function ChatViewerWorkspace({
         if (reqSeq !== voiceReqSeqRef.current) {
           return;
         }
+        stopAndCleanupVoice();
         const parsed = parseAppError(err);
         if (parsed.code === "ACCOUNT_BUSY") {
           setBusyBannerError(parsed);

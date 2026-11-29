@@ -289,7 +289,13 @@ pub fn export_accounts_json(
 
             totals.skipped_by_cursor += collected.skipped_by_cursor;
 
-            let Some(last_msg) = collected.messages.last() else {
+            let Some(last_msg) = collected.messages.iter().max_by(|a, b| {
+                (a.timestamp, a.local_id, a.shard.as_str()).cmp(&(
+                    b.timestamp,
+                    b.local_id,
+                    b.shard.as_str(),
+                ))
+            }) else {
                 continue;
             };
 

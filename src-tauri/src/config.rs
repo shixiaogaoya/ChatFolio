@@ -4,6 +4,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ const CONFIG_FILE_NAME: &str = "config.json";
 const BOOTSTRAP_FILE_NAME: &str = "bootstrap.json";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
 
 /// 界面主题偏好。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -152,6 +154,13 @@ pub fn load_global_config() -> Result<GlobalConfig, String> {
 
 /// 使用指定 [`ConfigPaths`] 加载 `GlobalConfig`。
 pub fn load_global_config_with_paths(paths: &ConfigPaths) -> Result<GlobalConfig, String> {
+    let _io_guard = CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_global_config_with_paths_locked(paths)
+}
+
+fn load_global_config_with_paths_locked(paths: &ConfigPaths) -> Result<GlobalConfig, String> {
     let workspace_dir = resolve_active_workspace_dir(paths)?;
     let config_path = workspace_dir.join(CONFIG_FILE_NAME);
 
@@ -191,7 +200,7 @@ pub fn load_global_config_with_paths(paths: &ConfigPaths) -> Result<GlobalConfig
         theme: ThemePreference::System,
         ffmpeg_path: None,
     };
-    save_global_config_with_paths(paths, initial)
+    save_global_config_with_paths_locked(paths, initial)
 }
 
 /// 校验并原子保存 `GlobalConfig` 到 `<workspace_dir>/config.json`，并同步更新 `bootstrap.json`。
@@ -202,6 +211,29 @@ pub fn save_global_config(config: GlobalConfig) -> Result<GlobalConfig, String> 
 
 /// 使用指定 [`ConfigPaths`] 校验并原子保存 `GlobalConfig`。
 pub fn save_global_config_with_paths(
+    paths: &ConfigPaths,
+    config: GlobalConfig,
+) -> Result<GlobalConfig, String> {
+    let _io_guard = CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    save_global_config_with_paths_locked(paths, config)
+}
+
+/// 在模块级配置写锁内原子读改写 `GlobalConfig.active_account_id`，避免与并发主题/设置保存互相覆写。
+pub(crate) fn update_active_account_id_with_paths(
+    paths: &ConfigPaths,
+    account_id: Option<String>,
+) -> Result<GlobalConfig, String> {
+    let _io_guard = CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cfg = load_global_config_with_paths_locked(paths)?;
+    cfg.active_account_id = account_id;
+    save_global_config_with_paths_locked(paths, cfg)
+}
+
+fn save_global_config_with_paths_locked(
     paths: &ConfigPaths,
     mut config: GlobalConfig,
 ) -> Result<GlobalConfig, String> {
@@ -225,6 +257,9 @@ pub fn save_global_config_with_paths(
     config.workspace_dir = normalized_workspace.to_string_lossy().into_owned();
     config.active_account_id = normalize_optional_text(config.active_account_id);
     config.proxy_url = normalize_optional_text(config.proxy_url);
+    if let Some(ref proxy) = config.proxy_url {
+        crate::updater::validate_proxy_url(proxy).map_err(|err| err.message)?;
+    }
     config.ffmpeg_path = validate_and_normalize_optional_ffmpeg_path(config.ffmpeg_path)?;
 
     let config_path = normalized_workspace.join(CONFIG_FILE_NAME);
@@ -345,11 +380,26 @@ pub fn validate_and_normalize_workspace_dir(raw: &str) -> Result<PathBuf, String
     Ok(normalized)
 }
 
+fn strip_verbatim_for_lexical_parse(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\.\") {
+        return Err(format!("拒绝 Win32 设备命名空间路径: {}", path.display()));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return Ok(PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(path.to_path_buf())
+}
+
 fn normalize_lexical_path(path: &Path) -> Result<PathBuf, String> {
+    let clean_input = strip_verbatim_for_lexical_parse(path)?;
     let mut normalized = PathBuf::new();
     let mut normal_depth: usize = 0;
 
-    for component in path.components() {
+    for component in clean_input.components() {
         match component {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
             Component::RootDir => normalized.push(component.as_os_str()),
@@ -365,6 +415,12 @@ fn normalize_lexical_path(path: &Path) -> Result<PathBuf, String> {
                 normal_depth = normal_depth.saturating_sub(1);
             }
             Component::Normal(seg) => {
+                if seg == ".." {
+                    return Err(format!(
+                        "工作目录路径包含越界父级跳转 `..`: {}",
+                        path.display()
+                    ));
+                }
                 normalized.push(seg);
                 normal_depth = normal_depth.saturating_add(1);
             }
@@ -859,5 +915,61 @@ mod tests {
                 .join("config.json")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn rejects_invalid_proxy_url_and_verbatim_parent_dir_and_serializes_active_account_updates() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+        let initial = must_ok(load_global_config_with_paths(&paths), "init default");
+
+        // 1. 非法 proxy_url 不可写入 config.json
+        let bad_proxy_cfg = GlobalConfig {
+            proxy_url: Some("http://[invalid".to_owned()),
+            ..initial.clone()
+        };
+        let err = must_err(
+            save_global_config_with_paths(&paths, bad_proxy_cfg),
+            "invalid proxy_url must be rejected",
+        );
+        assert_ne!(err, "");
+
+        // 2. Windows verbatim 路径夹带 '..' 逃逸至 xwechat_files 必须被拦截
+        let verbatim_escape = GlobalConfig {
+            workspace_dir: r"\\?\C:\safe\..\xwechat_files\sub".to_owned(),
+            ..initial
+        };
+        let err_verbatim = must_err(
+            save_global_config_with_paths(&paths, verbatim_escape),
+            "verbatim parent traversal into xwechat_files must be rejected",
+        );
+        assert_ne!(err_verbatim, "");
+
+        // 3. 原子更新 active_account_id 不覆盖其他已保存字段
+        let mut with_proxy = must_ok(load_global_config_with_paths(&paths), "reload");
+        with_proxy.proxy_url = Some("http://127.0.0.1:7897".to_owned());
+        with_proxy.theme = ThemePreference::Dark;
+        must_ok(
+            save_global_config_with_paths(&paths, with_proxy),
+            "save proxy and dark theme",
+        );
+
+        let updated = must_ok(
+            update_active_account_id_with_paths(&paths, Some("wxid_atomic_01".to_owned())),
+            "atomic active_account_id update",
+        );
+        assert_eq!(updated.active_account_id.as_deref(), Some("wxid_atomic_01"));
+        assert_eq!(updated.proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(updated.theme, ThemePreference::Dark);
+
+        // 4. 在尚无 config.json 的全新目录上直接调用 update_active_account_id_with_paths 不发生自死锁
+        let fresh_temp = must_ok(TempDir::new(), "create fresh temp dir");
+        let fresh_paths = test_paths(&fresh_temp);
+        let created = must_ok(
+            update_active_account_id_with_paths(&fresh_paths, Some("wxid_fresh_01".to_owned())),
+            "update active_account_id before config.json exists must not deadlock",
+        );
+        assert_eq!(created.active_account_id.as_deref(), Some("wxid_fresh_01"));
+        assert!(fresh_paths.default_workspace_dir.join("config.json").is_file());
     }
 }

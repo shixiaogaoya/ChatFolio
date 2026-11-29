@@ -445,11 +445,22 @@ impl ViewerState {
         Ok(write_guard)
     }
 
-    /// 显式失效并关闭当前缓存的 `ViewerSession` 底层只读 `SQLite` 连接。
+    /// 显式失效并关闭当前缓存的 `ViewerSession` 底层只读 `SQLite` 连接（会等待该会话对应账号的在途只读请求归零）。
     pub fn invalidate_all(&self) {
         let old_session = {
             let mut guard = self.lock_inner();
-            guard.session.take()
+            let taken = guard.session.take();
+            if let Some(ref session) = taken {
+                let account_id = session.account_id.clone();
+                while guard.active_readers.get(&account_id).copied().unwrap_or(0) > 0 {
+                    guard = self
+                        .shared
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            taken
         };
         if let Some(session) = old_session {
             session.db.close_connections();
@@ -457,11 +468,11 @@ impl ViewerState {
         }
     }
 
-    /// 显式失效并关闭指定账号的 `ViewerSession` 底层只读 `SQLite` 连接。
+    /// 显式失效并关闭指定账号的 `ViewerSession` 底层只读 `SQLite` 连接（会等待该账号在途只读请求归零）。
     pub fn invalidate_account(&self, account_id: &str) {
         let old_session = {
             let mut guard = self.lock_inner();
-            if guard
+            let taken = if guard
                 .session
                 .as_ref()
                 .is_some_and(|session| session.account_id == account_id)
@@ -469,7 +480,17 @@ impl ViewerState {
                 guard.session.take()
             } else {
                 None
+            };
+            if taken.is_some() {
+                while guard.active_readers.get(account_id).copied().unwrap_or(0) > 0 {
+                    guard = self
+                        .shared
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
             }
+            taken
         };
         if let Some(session) = old_session {
             session.db.close_connections();
@@ -5144,5 +5165,39 @@ mod tests {
         );
         assert_eq!(ctx_bad.ffmpeg_source, FfmpegSource::None);
         assert!(!ctx_bad.has_ffmpeg_configured);
+    }
+
+    #[test]
+    fn invalidate_all_waits_for_active_readers_before_closing_connections() {
+        let (_temp, paths, synth) = setup_synthetic_viewer_env();
+
+        let viewer = ViewerState::default();
+        let _ = must_ok(
+            get_viewer_account_context_with_paths(&paths, &viewer),
+            "预热会话",
+        );
+        assert!(viewer.has_cached_session());
+
+        let read_guard = must_ok(
+            viewer.acquire_read_guard(&synth.account_id),
+            "获取只读守卫",
+        );
+        let viewer_bg = viewer.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            viewer_bg.invalidate_all();
+            finished_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "在途读者未归零前 invalidate_all 不得提前关闭连接"
+        );
+        drop(read_guard);
+        must_ok(handle.join(), "等待失效线程结束");
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!viewer.has_cached_session());
     }
 }

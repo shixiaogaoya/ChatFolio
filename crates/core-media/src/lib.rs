@@ -1228,4 +1228,96 @@ mod tests {
         let after_count = must_ok(fs::read_dir(cache.cache_dir()), "再次读取缓存目录").count();
         assert_eq!(before_count, after_count);
     }
+
+    #[test]
+    fn bmp_magic_rejects_short_or_nonzero_reserved_and_account_id_rejects_whitespace() {
+        // 1. 短于 14 字节或保留字段 [6..10] 非零均不得误判为明文 BMP 或 V1 XOR BMP
+        let short_bm = b"BM123456789";
+        assert_eq!(detect_plaintext_image_format(short_bm), None);
+        assert!(probe_v1_xor_header(short_bm).is_err());
+
+        let nonzero_reserved = b"BM\x36\x00\x00\x00\x01\x00\x00\x00\x36\x00\x00\x00";
+        assert_eq!(detect_plaintext_image_format(nonzero_reserved), None);
+        let xor_nonzero: Vec<u8> = nonzero_reserved.iter().map(|&b| b ^ 0x4A).collect();
+        assert!(probe_v1_xor_header(&xor_nonzero).is_err());
+
+        // 2. 合法 14B BMP（保留字段全 0）仍正常通过
+        let valid_bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
+        assert_eq!(
+            detect_plaintext_image_format(valid_bmp),
+            Some(DetectedImageFormat::Bmp)
+        );
+
+        // 3. 拦截首尾空白或控制字符绕过账号目录隔离
+        let ws = must_ok(TempDir::new(), "创建临时工作区");
+        assert!(matches!(
+            AccountMediaCache::open(ws.path(), ".. "),
+            Err(MediaError::InvalidCacheAccountId(_))
+        ));
+        assert!(matches!(
+            AccountMediaCache::open(ws.path(), " acct_ok"),
+            Err(MediaError::InvalidCacheAccountId(_))
+        ));
+        assert!(matches!(
+            AccountMediaCache::open(ws.path(), "acct\nctrl"),
+            Err(MediaError::InvalidCacheAccountId(_))
+        ));
+    }
+
+    #[test]
+    fn wxam_ffmpeg_timeout_kills_process_cleans_temps_and_falls_back() {
+        let tmp = must_ok(TempDir::new(), "创建 WxAM 超时测试目录");
+        let wxam_bytes = synthetic_wxam_bytes();
+        let thumb_path = tmp.path().join("thumb.jpg");
+        must_ok(fs::write(&thumb_path, b"\xFF\xD8\xFF\xE0thumb"), "写入缩略图");
+        let out_path = tmp.path().join("decoded.jpg");
+
+        #[cfg(windows)]
+        let script_path = {
+            let p = tmp.path().join("hang_ffmpeg.cmd");
+            must_ok(
+                fs::write(&p, "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 5\" >nul 2>&1\r\n"),
+                "写入模拟挂起脚本",
+            );
+            p
+        };
+        #[cfg(not(windows))]
+        let script_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("hang_ffmpeg.sh");
+            must_ok(fs::write(&p, "#!/bin/sh\nsleep 5\n"), "写入模拟挂起脚本");
+            let mut perms = must_ok(fs::metadata(&p), "stat").permissions();
+            perms.set_mode(0o755);
+            must_ok(fs::set_permissions(&p, perms), "chmod");
+            p
+        };
+
+        let opts = WxamDecodeOptions {
+            ffmpeg_path: Some(script_path),
+            thumbnail_path: Some(thumb_path.clone()),
+            output_format: WxamOutputFormat::Jpeg,
+        };
+        let outcome = must_ok(
+            wxam::decode_wxam_bytes_to_file_with_timeout(
+                &wxam_bytes,
+                &out_path,
+                &opts,
+                std::time::Duration::from_millis(120),
+            ),
+            "超时必须平稳降级",
+        );
+        assert!(matches!(
+            outcome,
+            DecodeOutcome::FallbackThumbnail {
+                thumbnail_path: Some(ref p),
+                ref reason,
+            } if p == &thumb_path.to_string_lossy() && reason.contains("超时")
+        ));
+        assert!(!out_path.exists());
+        let leftover_wxam_temps: Vec<_> = must_ok(fs::read_dir(tmp.path()), "扫描临时文件")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".wxam_"))
+            .collect();
+        assert!(leftover_wxam_temps.is_empty(), "临时文件必须清理干净");
+    }
 }
