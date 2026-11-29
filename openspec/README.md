@@ -18,7 +18,7 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0 核心底座 5 个业务切片、`init-ci` 与 `init-tauri-shell` 均已归档，后续按 `add-setup-wizard` 及 M2–M4 共 9 个规划切片按序演进。
+> 说明：6-crate Cargo Workspace 初始骨架与 `memotrace-cli doctor` 已在 `main` 基线中就绪；M0 核心底座 5 个业务切片、`init-ci` 与 M1 桌面壳层 2 个切片均已归档，后续按 M2–M4 共 8 个规划切片按序演进。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -29,7 +29,7 @@
 | [fix-v42-key](./changes/archive/2026-11-29-fix-v42-key/proposal.md) | M0 核心底座 | `sqlcipher-decrypt`、`key-provider` | `core-crypto` 增加 `raw_enc_key` 直解与 `passphrase` 双模式兼容，`core-key` 增加纯 `0x0410` 只读微信 4.1.10+/4.2 `Config.Cipher` 对象链规则表 | 已归档（含未实测留痕） |
 | [init-ci](./changes/archive/2026-11-29-init-ci/proposal.md) | M0 核心底座 | — | CI 自动执行 OpenSpec 严格校验、`clippy`/`test`、`core-*` 零网络审计与隐私/大二进制门禁 | 已归档 |
 | [init-tauri-shell](./changes/archive/2026-11-29-init-tauri-shell/proposal.md) | M1 桌面壳层 | — | 初始化 Tauri v2 + React / Vite / Tailwind / shadcn/ui 宿主工程与 `config.json` 持久化 | 已归档 |
-| [add-setup-wizard](./changes/add-setup-wizard/proposal.md) | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 引导初始化界面、本机多账号切换、手动指定离线 `xwechat_files` 目录+手填密钥导入与错误诊断 | 进行中 |
+| [add-setup-wizard](./changes/archive/2026-11-29-add-setup-wizard/proposal.md) | M1 桌面壳层 | `key-provider`、`sqlcipher-decrypt` | 引导初始化界面、本机多账号切换、手动指定离线 `xwechat_files` 目录+手填密钥导入与错误诊断 | 已归档 |
 | `add-chat-viewer` | M2 浏览检索 | `message-db`、`media-decode` | 三栏聊天浏览器、`@tanstack/react-virtual` 虚拟滚动、合并转发/只读卡片渲染与媒体懒加载 | 规划中 |
 | `add-fts-search` | M2 浏览检索 | `message-db` | 独立 `fts.db` + Rust 轻量 CJK 单字与英数原词预分词写入 FTS5（1–2 字短词查询与游标增量追加） | 规划中 |
 | `add-sync-manager` | M2 浏览检索 | `sqlcipher-decrypt`、`message-db`、`media-decode` | 日常一键增量刷新（含 `-wal` 合并与游标同步）及媒体缓存统计与按需清理 | 规划中 |
