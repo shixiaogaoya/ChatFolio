@@ -24,7 +24,7 @@
 ## 5. 本地全量门禁与需真实环境实测项
 
 - [x] 5.1 本地执行全量门禁：`npx --yes @fission-ai/openspec validate --all --strict --no-interactive`、`python -B -m unittest discover -s scripts/ci -p "test_*.py" -v`、`python -B scripts/ci/audit_redlines.py`、`npm run typecheck`、`npm run build`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `cargo run -p memotrace-cli -- doctor`
-- [ ] 5.2 在真实 GitHub Actions Windows runner 上运行 `fetch_ffmpeg.py --verify-lgpl` 拉取真实不可变 LGPL `ffmpeg.exe` 并验证 `tauri build --config src-tauri/tauri.ffmpeg.conf.json` 打包产物（待实测留痕：受限于离线开发会话，需真实 GitHub Actions 环境实测）
+- [x] 5.2 在真实 GitHub Actions Windows runner 上运行 `fetch_ffmpeg.py --verify-lgpl` 拉取真实不可变 LGPL `ffmpeg.exe` 并验证 `tauri build --config src-tauri/tauri.ffmpeg.conf.json` 打包产物（已实测留痕：GitHub Actions `Release Windows` `dry_run` Run `46370118195` 在 `windows-latest` 成功完成 `fetch_ffmpeg.py --verify-lgpl`、动态叠加配置与 `tauri build` 打包；随包提取 `ffmpeg.exe` 已在本机实测纯 LGPL 合规且 `binary_sha256 = 04d0c351e53dde1cc45ba437c28d20a0b382df2798999def5d4110e23d74e62c` 已回填 `ffmpeg-manifest.json`）
 - [ ] 5.3 在 Windows 桌面安装包含内置 LGPL `ffmpeg` sidecar 的产物，留空 `ffmpeg_path` 实测真实微信 4.x WxAM 原图浏览与导出解帧（待实测留痕：需真实打包与 Windows 真机人工验收）
 
 ## Workflow follow-up

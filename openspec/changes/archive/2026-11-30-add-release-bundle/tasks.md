@@ -20,7 +20,7 @@
 ## 4. 本地全量门禁与需真实发布环境实测项
 
 - [x] 4.1 本地执行全量门禁：`npx --yes @fission-ai/openspec validate --all --strict --no-interactive`、`python -B scripts/ci/audit_redlines.py`、`python -B -m unittest discover -s scripts/ci -p "test_*.py" -v`、`python -B scripts/ci/fetch_ffmpeg.py --verify-manifest`、`python -B scripts/ci/verify_release_bundle.py --repo-only`、`npm run typecheck`、`npm run build`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `cargo run -p memotrace-cli -- doctor`
-- [ ] 4.2 真实 GitHub Actions `release.yml` 打包、Windows NSIS 安装与 Portable ZIP 真机实测：在真实 GitHub Actions `windows-latest` 跑通 `dry_run` 与签名 tag 发版，验证 Draft Release 产物、`SHA256SUMS.txt`/`latest.json`，并在干净 Windows 10/11 真机实测 NSIS 安装版（`currentUser`）与 Portable ZIP（数据严格隔离于同目录 `data/` 与 `workspace/` 不触碰 `%LOCALAPPDATA%`）（待实测留痕：需真实 GitHub Actions 与 Windows 真机环境）
+- [ ] 4.2 真实 GitHub Actions `release.yml` 打包、Windows NSIS 安装与 Portable ZIP 真机实测：在真实 GitHub Actions `windows-latest` 跑通 `dry_run` 与签名 tag 发版，验证 Draft Release 产物、`SHA256SUMS.txt`/`latest.json`，并在干净 Windows 10/11 真机实测 NSIS 安装版（`currentUser`）与 Portable ZIP（数据严格隔离于同目录 `data/` 与 `workspace/` 不触碰 `%LOCALAPPDATA%`）（部分实测留痕：`dry_run` Run `46370118195` 已在 `windows-latest` 跑通，下载产物通过 `verify_release_bundle.py --dist-dir`，且便携版已实测隔离创建 `data/` 与 `workspace/config.json` 并零修改 `%LOCALAPPDATA%\MemoTrace`；尚待签名 tag 发版、`latest.json` 与 NSIS 安装版真机实测）
 
 ## Workflow follow-up
 

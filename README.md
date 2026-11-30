@@ -47,16 +47,16 @@ flowchart LR
 | 图片、表情与语音还原 | 支持 V1/V2 图片、微信 4.x AES-128-CBC 表情、WxAM 拆包交内置 LGPL `ffmpeg`（不可解诚实降级缩略图）及内嵌 SILK v3 直转 WAV | 已实现（含真机实测留痕） |
 | 本地全文检索 | 独立 `fts.db` + Rust CJK 单字/英数原词预分词 FTS5 索引，支持 1–2 字中文短词查询与游标增量追加 | 已实现（含真机实测留痕） |
 | 多格式离线导出 | 支持单/多/全账号与时间范围筛选，导出纯 `file://` 分片 HTML（哈希去重 `assets/`）、Markdown 与增量游标 JSON | 已实现（含真机实测留痕） |
-| 双形态打包与签名更新 | 支持 Windows NSIS 安装版、免安装便携版（Portable ZIP）、minisign 验签更新（默认关闭）与代理脱敏 | 代码与脚本已就绪（待 Actions 与真机打包实测） |
+| 双形态打包与签名更新 | 支持 Windows NSIS 安装版、免安装便携版（Portable ZIP）、minisign 验签更新（默认关闭）与代理脱敏 | 已跑通 Actions `dry_run` 与便携隔离实测（待签名首发与 NSIS 真机实测） |
 
 架构分层、各 crate 职责、工作目录结构与外部 `KeyProvider` 协议详见 [docs/architecture.md](./docs/architecture.md)。
 
 ## 界面预览
 
 <div align="center">
-  <img src="docs/assets/shell-preview.png" width="720" alt="MemoTrace 桌面壳层预览">
+  <img src="docs/assets/shell-preview.png" width="720" alt="MemoTrace 三栏聊天浏览界面预览">
   <br>
-  <sub>早期桌面壳层界面预览（纯浏览器只读演示模式）。</sub>
+  <sub>三栏聊天浏览与富消息卡片界面预览（纯浏览器合成数据演示模式）。</sub>
 </div>
 
 ## 隐私与安全承诺
@@ -145,7 +145,7 @@ MemoTrace-dev/
 <details>
 <summary>现在能直接下载安装包使用吗？</summary>
 
-M0–M4 功能代码与发布流水线脚本均已合入主线，但仍需完成 GitHub Actions Windows 实测打包与真机验证后才会公开首个 Release。开发者可按上方步骤从源码本地运行 `npm run tauri dev` 或通过 `workflow_dispatch` 演练构建。
+M0–M4 功能代码与发布流水线均已合入主线，并已在 GitHub Actions `windows-latest` 跑通 `Release Windows` 无签名演练构建（含内置 LGPL FFmpeg sidecar、NSIS 与 Portable ZIP 打包及便携隔离实测）；待完成真机微信 4.x 端到端验收与 minisign 签名发版后，即可公开首个 Release。开发者可从源码运行 `npm run tauri dev`，或拉取演练构建产物进行实机测试。
 
 </details>
 

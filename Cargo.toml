@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/shixiaogaoya/MemoTrace"
+repository = "https://github.com/shixiaogaoya/MemoTrace-dev"
 rust-version = "1.88"
 
 [workspace.lints.rust]
