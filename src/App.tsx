@@ -647,7 +647,10 @@ export default function App() {
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-semibold shadow-xs">
               MT
             </div>
-            <span className="hidden text-base font-semibold tracking-tight md:inline">
+            <span
+              className="hidden text-base font-semibold tracking-tight md:inline"
+              style={{ fontFamily: "var(--font-heading)" }}
+            >
               MemoTrace
             </span>
           </div>
@@ -814,7 +817,7 @@ export default function App() {
               <div className="truncate text-sm font-medium text-foreground">
                 {activeAccountTitle}
               </div>
-              <div className="truncate font-mono text-xs text-muted-foreground">
+              <div className="truncate text-xs text-muted-foreground">
                 {activeAccountProfile?.alias?.trim() ||
                   activeAccountId ||
                   "点击管理账号与设置"}

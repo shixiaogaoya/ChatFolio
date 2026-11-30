@@ -484,7 +484,7 @@ export function MessageStreamPane({
         onPointerDown={() => {
           userScrolledAfterAnchorRef.current = true;
         }}
-        className="flex-1 overflow-x-hidden overflow-y-auto min-h-0"
+        className="font-chat-stream flex-1 overflow-x-hidden overflow-y-auto min-h-0"
       >
         {/* 顶部历史状态条 */}
         <div className="flex items-center justify-center py-2.5 text-xs text-muted-foreground">

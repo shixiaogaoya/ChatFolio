@@ -350,7 +350,7 @@ export function MessageBubble({
         return (
           <div
             className={cn(
-              "font-editorial max-w-[min(72ch,100%)] rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words shadow-xs",
+              "max-w-[min(72ch,100%)] rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words shadow-xs",
               message.is_self
                 ? "[background-color:var(--bubble-self)] [color:var(--bubble-self-foreground)] border [border-color:var(--bubble-self-border)] rounded-tr-xs"
                 : "border bg-card text-card-foreground rounded-tl-xs",
@@ -364,7 +364,7 @@ export function MessageBubble({
         return (
           <div
             className={cn(
-              "font-editorial max-w-[min(72ch,100%)] rounded-2xl px-4 py-3 text-[15px] shadow-xs space-y-2",
+              "max-w-[min(72ch,100%)] rounded-2xl px-4 py-3 text-[15px] shadow-xs space-y-2",
               message.is_self
                 ? "[background-color:var(--bubble-self)] [color:var(--bubble-self-foreground)] border [border-color:var(--bubble-self-border)] rounded-tr-xs"
                 : "border bg-card text-card-foreground rounded-tl-xs",

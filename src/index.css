@@ -2,37 +2,23 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* 对接本机已安装的 Anthropic 字体家族（含 Windows DirectWrite 家族名/Web 别名，未安装时回退至本地打包变量字体） */
+/* 对接本机已安装的 Anthropic 字体家族（含 Windows TTF 实测 OpenType 名称，未安装时回退至随包变量字体） */
 @font-face {
   font-family: "Anthropic Serif";
   src:
-    local("AnthropicSerifWebWeb-TextRegular"),
     local("AnthropicSerifWebWeb-TextLight"),
+    local("Anthropic Serif Web Text Light"),
+    local("AnthropicSerifWebWeb-TextRegular"),
+    local("AnthropicSerifWebWeb-TextSemibold"),
+    local("AnthropicSerifWebWeb-TextBold"),
     local("Anthropic Serif Web Text Light Display Light"),
     local("Anthropic Serif Web Display Light"),
-    local("Anthropic Serif Web Text Light"),
     local("Anthropic Serif Web"),
     local("Anthropic Serif"),
     local("Anthropic Serif Text"),
     local("Anthropic Serif Text Regular"),
     local("AnthropicSerifText-Regular");
-  font-weight: 300 599;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Anthropic Serif";
-  src:
-    local("AnthropicSerifWebWeb-TextSemibold"),
-    local("AnthropicSerifWebWeb-TextBold"),
-    local("Anthropic Serif Web Bold"),
-    local("Anthropic Serif Bold"),
-    local("Anthropic Serif Text Bold"),
-    local("AnthropicSerifText-Bold"),
-    local("Anthropic Serif Web Text Light Display Light"),
-    local("Anthropic Serif Web Display Light");
-  font-weight: 600 900;
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -40,29 +26,19 @@
 @font-face {
   font-family: "Anthropic Sans";
   src:
+    local("AnthropicSansWebVariable-TextRegular"),
+    local("Anthropic Sans Web Text Regular"),
+    local("Anthropic Sans Web Text"),
     local("AnthropicSansWebWeb-TextRegular"),
     local("AnthropicSansWebWeb-TextLight"),
+    local("AnthropicSansWebWeb-TextSemibold"),
+    local("AnthropicSansWebWeb-TextBold"),
     local("Anthropic Sans Web Display Light"),
     local("Anthropic Sans Web"),
     local("Anthropic Sans"),
     local("Anthropic Sans Text"),
     local("Anthropic Sans Text Regular");
-  font-weight: 300 599;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Anthropic Sans";
-  src:
-    local("AnthropicSansWebWeb-TextSemibold"),
-    local("AnthropicSansWebWeb-TextBold"),
-    local("Anthropic Sans Web Bold"),
-    local("Anthropic Sans Bold"),
-    local("Anthropic Sans Text Bold"),
-    local("Anthropic Sans Web Display Light"),
-    local("Anthropic Sans Web");
-  font-weight: 600 900;
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -74,7 +50,7 @@
     local("Anthropic Mono Web Regular"),
     local("Anthropic Mono Web"),
     local("Anthropic Mono");
-  font-weight: 400 700;
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -304,27 +280,23 @@
   --font-mono-stack: "Anthropic Mono", "Anthropic Mono Web", "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
   --font-body: var(--font-sans-stack);
   --font-heading: var(--font-sans-stack);
-  --font-reading: var(--font-sans-stack);
+  --font-chat: var(--font-sans-stack);
 }
 
 [data-theme-preset="anthropic"][data-font="auto"],
-[data-font="serif"] {
-  --font-heading: var(--font-serif-stack);
-  --font-reading: var(--font-serif-stack);
-}
-
+[data-theme-preset="anthropic"]:not([data-font]),
 [data-font="serif"] {
   --font-body: var(--font-serif-stack);
+  --font-heading: var(--font-serif-stack);
 }
 
 [data-font="sans"] {
   --font-body: var(--font-sans-stack);
   --font-heading: var(--font-sans-stack);
-  --font-reading: var(--font-sans-stack);
 }
 
-.font-editorial {
-  font-family: var(--font-reading);
+.font-chat-stream {
+  font-family: var(--font-chat);
 }
 
 /* 圆角覆盖 */
@@ -400,6 +372,7 @@ html[data-density="comfortable"] {
 
   body {
     @apply bg-background text-foreground font-sans antialiased;
+    font-optical-sizing: auto;
     margin: 0;
   }
 
