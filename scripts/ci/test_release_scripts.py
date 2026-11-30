@@ -319,6 +319,114 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             self.assertIn("externalBin", err2)
             self.assertIn("createUpdaterArtifacts", err2)
 
+    def test_real_repo_passes_repo_only_verification(self) -> None:
+        code, _out, err = _run_main(
+            verifier, ["--repo-root", str(REPO_ROOT), "--repo-only"]
+        )
+        self.assertEqual(0, code, msg=err)
+
+    def test_rejects_invalid_nsis_hooks_and_custom_language_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_minimal_repo(root, version="0.1.0")
+            src_tauri = root / "src-tauri"
+            (src_tauri / "windows" / "languages").mkdir(parents=True, exist_ok=True)
+
+            hooks_path = src_tauri / "windows" / "hooks.nsh"
+            lang_cn_path = src_tauri / "windows" / "languages" / "SimpChinese.nsh"
+            lang_en_path = src_tauri / "windows" / "languages" / "English.nsh"
+
+            conf = {
+                "productName": "MemoTrace",
+                "version": "0.1.0",
+                "bundle": {
+                    "active": True,
+                    "targets": "all",
+                    "publisher": "MemoTrace",
+                    "windows": {
+                        "nsis": {
+                            "installMode": "currentUser",
+                            "languages": ["SimpChinese", "English"],
+                            "installerHooks": "./windows/hooks.nsh",
+                            "customLanguageFiles": {
+                                "SimpChinese": "./windows/languages/SimpChinese.nsh",
+                                "English": "./windows/languages/English.nsh",
+                            },
+                        }
+                    },
+                },
+            }
+            (src_tauri / "tauri.conf.json").write_text(json.dumps(conf), encoding="utf-8")
+
+            # 1) 缺失 hooks.nsh / 语言文件被拦截
+            code_missing, _o1, err_missing = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_missing)
+            self.assertIn("nsis-asset", err_missing)
+
+            # 写入合法完整内容作为基线
+            real_hooks = (REPO_ROOT / "src-tauri" / "windows" / "hooks.nsh").read_bytes()
+            real_cn = (REPO_ROOT / "src-tauri" / "windows" / "languages" / "SimpChinese.nsh").read_bytes()
+            real_en = (REPO_ROOT / "src-tauri" / "windows" / "languages" / "English.nsh").read_bytes()
+            hooks_path.write_bytes(real_hooks)
+            lang_cn_path.write_bytes(real_cn)
+            lang_en_path.write_bytes(real_en)
+
+            code_ok, _o_ok, err_ok = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertEqual(0, code_ok, msg=err_ok)
+
+            # 2) hooks.nsh 带 UTF-8 BOM 或缺少 $UpdateMode 保护被拦截
+            hooks_path.write_bytes(b"\xef\xbb\xbf" + real_hooks)
+            code_bom, _o2, err_bom = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_bom)
+            self.assertIn("nsis-bom", err_bom)
+
+            hooks_path.write_text(
+                "!macro NSIS_HOOK_POSTUNINSTALL\n  RMDir /r \"$LOCALAPPDATA\\${PRODUCTNAME}\\workspace\"\n!macroend\n",
+                encoding="utf-8",
+            )
+            code_no_guard, _o3, err_no_guard = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_no_guard)
+            self.assertIn("nsis-hook", err_no_guard)
+            hooks_path.write_bytes(real_hooks)
+
+            # 3) 语言文件带 BOM、缺少 deleteAppData 或未在 languages 中声明被拦截
+            lang_cn_path.write_bytes(b"\xef\xbb\xbf" + real_cn)
+            code_lang_bom, _o4, err_lang_bom = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_lang_bom)
+            self.assertIn("nsis-bom", err_lang_bom)
+
+            lang_cn_lines = [
+                line
+                for line in real_cn.decode("utf-8").splitlines()
+                if "deleteAppData" not in line
+            ]
+            lang_cn_path.write_text("\n".join(lang_cn_lines) + "\n", encoding="utf-8")
+            code_lang_missing, _o5, err_lang_missing = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_lang_missing)
+            self.assertIn("nsis-lang", err_lang_missing)
+            self.assertIn("deleteAppData", err_lang_missing)
+            lang_cn_path.write_bytes(real_cn)
+
+            conf["bundle"]["windows"]["nsis"]["languages"] = ["SimpChinese"]
+            (src_tauri / "tauri.conf.json").write_text(json.dumps(conf), encoding="utf-8")
+            code_undeclared, _o6, err_undeclared = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_undeclared)
+            self.assertIn("English", err_undeclared)
+
     def test_rejects_privacy_files_real_wxid_zip_slip_and_hash_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -26,6 +26,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "MemoTrace",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -38,7 +39,12 @@
         "installMode": "currentUser",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
-        "compression": "lzma"
+        "compression": "lzma",
+        "installerHooks": "./windows/hooks.nsh",
+        "customLanguageFiles": {
+          "SimpChinese": "./windows/languages/SimpChinese.nsh",
+          "English": "./windows/languages/English.nsh"
+        }
       }
     }
   }

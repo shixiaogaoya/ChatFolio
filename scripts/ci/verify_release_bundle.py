@@ -93,6 +93,39 @@ COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 STREAM_CHUNK_BYTES = 64 * 1024
+UTF8_BOM = b"\xef\xbb\xbf"
+LANG_STRING_DECL_RE = re.compile(r"(?im)^\s*LangString\s+([A-Za-z0-9_]+)\s+\$\{LANG_[A-Z0-9_]+\}\s+\"")
+
+REQUIRED_NSIS_LANG_STRINGS = frozenset({
+    "addOrReinstall",
+    "alreadyInstalled",
+    "alreadyInstalledLong",
+    "appRunning",
+    "noPermissionToCloseApp",
+    "appRunningOkKill",
+    "chooseMaintenanceOption",
+    "chooseHowToInstall",
+    "createDesktop",
+    "dontUninstall",
+    "dontUninstallDowngrade",
+    "failedToKillApp",
+    "installingWebview2",
+    "newerVersionInstalled",
+    "older",
+    "olderOrUnknownVersionInstalled",
+    "silentDowngrades",
+    "unableToUninstall",
+    "uninstallApp",
+    "uninstallBeforeInstalling",
+    "unknown",
+    "webview2AbortError",
+    "webview2DownloadError",
+    "webview2DownloadSuccess",
+    "webview2Downloading",
+    "webview2InstallError",
+    "webview2InstallSuccess",
+    "deleteAppData",
+})
 
 
 def _default_repo_root() -> Path:
@@ -135,6 +168,144 @@ def _check_forbidden_path_parts(parts: Sequence[str], location: str, violations:
         for ext in FORBIDDEN_DIST_EXTENSIONS:
             if lower.endswith(ext):
                 violations.append(f"{location}: [forbidden-ext] 禁止包含敏感扩展名 `{ext}`（{part}）")
+
+
+def _resolve_tauri_asset_path(
+    tauri_dir: Path,
+    raw_rel: Any,
+    field_name: str,
+    violations: list[str],
+) -> Path | None:
+    if not isinstance(raw_rel, str) or not raw_rel.strip():
+        violations.append(f"src-tauri/tauri.conf.json: [nsis-config] `{field_name}` 必须为非空字符串")
+        return None
+
+    rel_str = raw_rel.strip()
+    candidate = Path(rel_str)
+    if candidate.is_absolute() or DRIVE_PREFIX_RE.match(rel_str) or rel_str.startswith(("/", "\\")):
+        violations.append(
+            f"src-tauri/tauri.conf.json: [nsis-config] `{field_name}` 必须为相对路径：`{rel_str}`"
+        )
+        return None
+
+    tauri_root = tauri_dir.resolve()
+    resolved = (tauri_root / candidate).resolve()
+    try:
+        resolved.relative_to(tauri_root)
+    except ValueError:
+        violations.append(
+            f"src-tauri/tauri.conf.json: [nsis-config] `{field_name}` 不允许越界出 src-tauri 目录：`{rel_str}`"
+        )
+        return None
+
+    raw_target = tauri_root / candidate
+    if raw_target.is_symlink() or resolved.is_symlink():
+        violations.append(f"src-tauri/{rel_str}: [nsis-asset] 禁止使用符号链接文件")
+        return None
+    if not resolved.is_file() or resolved.stat().st_size == 0:
+        violations.append(f"src-tauri/{rel_str}: [nsis-asset] 文件不存在或为空")
+        return None
+    return resolved
+
+
+def _read_nsis_text_without_bom(
+    asset_path: Path,
+    label: str,
+    violations: list[str],
+) -> str | None:
+    try:
+        raw_bytes = asset_path.read_bytes()
+    except OSError as exc:
+        violations.append(f"{label}: [nsis-asset] 读取失败：{exc}")
+        return None
+
+    if raw_bytes.startswith(UTF8_BOM):
+        violations.append(
+            f"{label}: [nsis-bom] 源文件禁止带 UTF-8 BOM（tauri-bundler 会自动注入 BOM）"
+        )
+        return None
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        violations.append(f"{label}: [nsis-encoding] 必须为合法 UTF-8 编码：{exc}")
+        return None
+
+    _scan_text_violations(text, label, violations)
+    return text
+
+
+def _verify_nsis_assets(
+    repo_root: Path,
+    bundle: dict[str, Any],
+    violations: list[str],
+) -> None:
+    windows = bundle.get("windows")
+    if not isinstance(windows, dict):
+        return
+    nsis = windows.get("nsis")
+    if not isinstance(nsis, dict):
+        return
+
+    tauri_dir = repo_root / "src-tauri"
+    hooks_rel = nsis.get("installerHooks")
+    if hooks_rel is not None:
+        hooks_path = _resolve_tauri_asset_path(
+            tauri_dir, hooks_rel, "bundle.windows.nsis.installerHooks", violations
+        )
+        if hooks_path is not None:
+            hooks_label = hooks_path.relative_to(repo_root.resolve()).as_posix()
+            hooks_text = _read_nsis_text_without_bom(hooks_path, hooks_label, violations)
+            if hooks_text is not None:
+                required_tokens = (
+                    ("!macro NSIS_HOOK_POSTUNINSTALL", "缺少 NSIS_HOOK_POSTUNINSTALL 宏"),
+                    ("!macroend", "缺少 !macroend"),
+                    ("$UpdateMode <> 1", "缺少更新模式保护 ($UpdateMode <> 1)"),
+                    ("$DeleteAppDataCheckboxState = 1", "缺少勾选状态判断 ($DeleteAppDataCheckboxState = 1)"),
+                    ("bootstrap.json", "缺少 bootstrap.json 清理"),
+                    ("workspace", "缺少默认 workspace 清理"),
+                )
+                for token, desc in required_tokens:
+                    if token not in hooks_text:
+                        violations.append(f"{hooks_label}: [nsis-hook] {desc}")
+
+    custom_langs = nsis.get("customLanguageFiles")
+    if custom_langs is not None:
+        if not isinstance(custom_langs, dict):
+            violations.append(
+                "src-tauri/tauri.conf.json: [nsis-config] `bundle.windows.nsis.customLanguageFiles` 必须为对象"
+            )
+            return
+
+        configured_langs = nsis.get("languages")
+        lang_set = (
+            {item for item in configured_langs if isinstance(item, str)}
+            if isinstance(configured_langs, list)
+            else set()
+        )
+        for lang_key, lang_rel in sorted(custom_langs.items()):
+            if lang_key not in lang_set:
+                violations.append(
+                    f"src-tauri/tauri.conf.json: [nsis-config] customLanguageFiles 语言 `{lang_key}` 未在 `bundle.windows.nsis.languages` 中声明"
+                )
+            lang_path = _resolve_tauri_asset_path(
+                tauri_dir,
+                lang_rel,
+                f"bundle.windows.nsis.customLanguageFiles.{lang_key}",
+                violations,
+            )
+            if lang_path is None:
+                continue
+            lang_label = lang_path.relative_to(repo_root.resolve()).as_posix()
+            lang_text = _read_nsis_text_without_bom(lang_path, lang_label, violations)
+            if lang_text is None:
+                continue
+            declared = set(LANG_STRING_DECL_RE.findall(lang_text))
+            missing_keys = sorted(REQUIRED_NSIS_LANG_STRINGS - declared)
+            if missing_keys:
+                violations.append(
+                    f"{lang_label}: [nsis-lang] 缺少必需 LangString 条目：{', '.join(missing_keys)}"
+                )
 
 
 def verify_repo(
@@ -200,6 +371,7 @@ def verify_repo(
                     violations.append(
                         "src-tauri/tauri.conf.json: [base-config] 基础配置禁止硬编码 `bundle.createUpdaterArtifacts`"
                     )
+                _verify_nsis_assets(repo_root, bundle, violations)
         except (OSError, json.JSONDecodeError) as exc:
             violations.append(f"src-tauri/tauri.conf.json: [parse] 解析失败：{exc}")
 
