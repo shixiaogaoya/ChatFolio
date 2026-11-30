@@ -1376,7 +1376,7 @@ mod tests {
             "pubkey": valid_config_key,
             "endpoints": [
                 "http://insecure.example.com/latest.json",
-                "https://github.com/shixiaogaoya/MemoTrace/releases/latest/download/latest.json"
+                "https://github.com/shixiaogaoya/MemoTrace-dev/releases/latest/download/latest.json"
             ]
         });
         let r1 = resolve_updater_config_from_parts(
