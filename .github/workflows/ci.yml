@@ -31,6 +31,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME_FULL: ${{ github.ref }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
@@ -40,7 +41,7 @@ jobs:
           run_rust=false
           run_frontend=false
 
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] || [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME_FULL" == "refs/heads/main" ]]; then
             run_rust=true
             run_frontend=true
           else
@@ -118,15 +119,25 @@ jobs:
 
   rust-windows:
     needs: changes
-    if: needs.changes.outputs.run_rust == 'true'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.run_rust == 'true'
     runs-on: windows-latest
     env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C linker=lld-link"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Disable Windows Defender realtime monitoring
+        shell: pwsh
+        run: |
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            Write-Host "Windows Defender realtime monitoring disabled."
+          } catch {
+            Write-Warning "Failed to disable Defender realtime monitoring (non-fatal): $_"
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -139,8 +150,31 @@ jobs:
         with:
           components: clippy
 
+      - name: Setup Windows Dev Drive
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 10GB
+          drive-type: Dynamic
+          mount-path: ${{ github.workspace }}/../dev-drive
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\cargo
+            CARGO_TARGET_DIR,{{ DEV_DRIVE }}\target
+
+      - name: Prepare Dev Drive Cargo directories
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:CARGO_HOME "bin") | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
+          (Join-Path $env:CARGO_HOME "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-test
+          workspaces: ". -> ../dev-drive/target"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -158,10 +192,279 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests (nextest)
-        run: cargo nextest run --workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $logPath = Join-Path $env:RUNNER_TEMP "nextest.log"
+          cargo nextest run --workspace --status-level pass --final-status-level slow --color never 2>&1 | Tee-Object -FilePath $logPath
+          $exitCode = $LASTEXITCODE
+          if (Test-Path $logPath) {
+            $records = @()
+            foreach ($line in Get-Content -LiteralPath $logPath -Encoding UTF8) {
+              if ($line -match '^\s*(PASS|LEAK|SLOW|FAIL)\s+\[\s*([0-9]+(?:\.[0-9]+)?)s\]\s+(?:\([^)]+\)\s+)?(.+?)\s*$') {
+                $records += [PSCustomObject]@{
+                  Status   = $Matches[1]
+                  Duration = [double]$Matches[2]
+                  Name     = $Matches[3]
+                }
+              }
+            }
+            if ($records.Count -gt 0) {
+              Write-Host "=== Top 10 Slowest Tests (nextest) ==="
+              $records | Sort-Object -Property Duration -Descending | Select-Object -First 10 | ForEach-Object {
+                Write-Host ("{0,8:F3}s  [{1}]  {2}" -f $_.Duration, $_.Status, $_.Name)
+              }
+            }
+          }
+          exit $exitCode
 
       - name: Run workspace doctests
         run: cargo test --workspace --doc
 
       - name: Run memotrace-cli doctor
         run: cargo run -p memotrace-cli -- doctor
+
+  bundle-windows:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Disable Windows Defender realtime monitoring
+        shell: pwsh
+        run: |
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            Write-Host "Windows Defender realtime monitoring disabled."
+          } catch {
+            Write-Warning "Failed to disable Defender realtime monitoring (non-fatal): $_"
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Windows Dev Drive
+        uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 10GB
+          drive-type: Dynamic
+          mount-path: ${{ github.workspace }}/../dev-drive
+          trusted-dev-drive: true
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}\cargo
+            CARGO_TARGET_DIR,{{ DEV_DRIVE }}\target
+
+      - name: Prepare Dev Drive Cargo directories
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:CARGO_HOME "bin") | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
+          (Join-Path $env:CARGO_HOME "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          workspaces: ". -> ../dev-drive/target"
+
+      - name: Resolve and verify package version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (& python -B scripts/ci/verify_release_bundle.py --repo-only --print-version).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
+            throw "四方版本号校验失败，无法解析统一版本号"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved package version: $version"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Fetch and verify LGPL FFmpeg sidecar
+        run: python -B scripts/ci/fetch_ffmpeg.py --verify-lgpl
+
+      - name: Prepare release Tauri overlay config
+        id: overlay
+        shell: pwsh
+        env:
+          IS_MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          MEMOTRACE_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.MEMOTRACE_UPDATER_PUBKEY || '' }}
+          HAS_SIGNING_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          $overlayPath = Join-Path $env:RUNNER_TEMP "release-overlay.json"
+          $argsList = @("-B", "scripts/ci/prepare_release_config.py", "--output", $overlayPath)
+
+          $isMainPush = ($env:IS_MAIN_PUSH -eq "true")
+          $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:MEMOTRACE_UPDATER_PUBKEY)
+          $hasSigningKey = ($env:HAS_SIGNING_KEY -eq "true")
+          if ($isMainPush -and ($hasPubkey -ne $hasSigningKey)) {
+            throw "更新签名 Secrets 配置不完整：MEMOTRACE_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY 必须成对配置（详见 docs/release.md）"
+          }
+
+          $signed = "false"
+          if ($isMainPush -and $hasPubkey -and $hasSigningKey) {
+            $endpoint = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+            $argsList += @("--updater-pubkey", $env:MEMOTRACE_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
+            $signed = "true"
+          } else {
+            Write-Host "未注入签名密钥或非 main 分支推送，构建无签名产物（metadata 将标记 unsigned）。"
+          }
+          & python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "overlay_path=$overlayPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "signed=$signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Tauri NSIS bundle
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          MEMOTRACE_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.MEMOTRACE_UPDATER_PUBKEY || '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.overlay_path }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble release artifacts and Portable ZIP
+        id: bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          $signed = ("${{ steps.overlay.outputs.signed }}" -eq "true")
+          $artifactRoot = Join-Path $env:RUNNER_TEMP "bundle-artifact"
+          $distDir = Join-Path $artifactRoot "dist"
+          $metadataPath = Join-Path $artifactRoot "bundle-metadata.json"
+          if (Test-Path $artifactRoot) { Remove-Item -Recurse -Force $artifactRoot }
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          $releaseDirs = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+            $releaseDirs += (Join-Path $env:CARGO_TARGET_DIR "release")
+          }
+          $releaseDirs += @(
+            (Join-Path $PWD "target\release"),
+            (Join-Path $PWD "src-tauri\target\release")
+          )
+
+          $appExe = $null
+          foreach ($dir in $releaseDirs) {
+            foreach ($name in @("memotrace-app.exe", "MemoTrace.exe")) {
+              $candidate = Join-Path $dir $name
+              if (Test-Path $candidate) {
+                $appExe = $candidate
+                break
+              }
+            }
+            if ($appExe) { break }
+          }
+          if (-not $appExe) {
+            throw "未找到编译产物主程序可执行文件 (memotrace-app.exe / MemoTrace.exe)"
+          }
+
+          $nsisExe = $null
+          foreach ($dir in $releaseDirs) {
+            $nsisDir = Join-Path $dir "bundle\nsis"
+            if (Test-Path $nsisDir) {
+              $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+              if ($found) {
+                $nsisExe = $found
+                break
+              }
+            }
+          }
+          if (-not $nsisExe) {
+            throw "未找到 Tauri NSIS 安装包产物 (*-setup.exe)"
+          }
+
+          $destNsis = Join-Path $distDir $nsisExe.Name
+          Copy-Item -LiteralPath $nsisExe.FullName -Destination $destNsis -Force
+
+          $sigSource = "$($nsisExe.FullName).sig"
+          $destSig = ""
+          if (Test-Path $sigSource) {
+            $destSig = "$destNsis.sig"
+            Copy-Item -LiteralPath $sigSource -Destination $destSig -Force
+          }
+
+          $portableZip = Join-Path $distDir "MemoTrace-$version-windows-x64-portable.zip"
+          & python -B scripts/ci/build_portable_zip.py `
+            --app-exe $appExe `
+            --ffmpeg-exe "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" `
+            --output $portableZip `
+            --version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $metaArgs = @(
+            "-B", "scripts/ci/generate_release_metadata.py",
+            "--dist-dir", $distDir,
+            "--bundle-metadata", $metadataPath,
+            "--bundle-version", $version,
+            "--commit-sha", "${{ github.sha }}",
+            "--source-event", "${{ github.event_name }}",
+            "--source-ref", "${{ github.ref }}",
+            "--workflow-run-id", "${{ github.run_id }}"
+          )
+          if ($signed) {
+            if (-not $destSig) {
+              throw "已启用签名更新器，但未找到 NSIS 安装包签名文件 (*.exe.sig)"
+            }
+            $baseUrl = "https://github.com/${{ github.repository }}/releases/download/v$version"
+            $metaArgs += @(
+              "--signed",
+              "--nsis-exe", $destNsis,
+              "--sig-file", $destSig,
+              "--version", $version,
+              "--download-base-url", $baseUrl,
+              "--require-updater"
+            )
+          }
+          & python @metaArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "artifact_root=$artifactRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dist_dir=$distDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "metadata_path=$metadataPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify release bundle integrity and privacy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $verifyArgs = @(
+            "-B", "scripts/ci/verify_release_bundle.py",
+            "--dist-dir", "${{ steps.bundle.outputs.dist_dir }}",
+            "--bundle-metadata", "${{ steps.bundle.outputs.metadata_path }}",
+            "--expected-sha", "${{ github.sha }}"
+          )
+          if ("${{ steps.overlay.outputs.signed }}" -eq "true") {
+            $verifyArgs += @("--require-updater", "--require-signed")
+          }
+          & python @verifyArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload CI Windows bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: memotrace-windows-${{ github.sha }}
+          path: ${{ steps.bundle.outputs.artifact_root }}
+          retention-days: 30
+          if-no-files-found: error

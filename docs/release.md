@@ -1,6 +1,6 @@
 # MemoTrace 发版与公开首发核验指南
 
-本文档面向项目维护者，说明如何生成 minisign 更新签名密钥、配置 GitHub Secrets、执行 `release.yml` 演练（`dry_run`）与正式 Windows 双形态（NSIS 安装版 + 免安装 Portable ZIP）发版，以及公开首发前的脱敏与完整性核验步骤。
+本文档面向项目维护者，说明如何生成 minisign 更新签名密钥、配置 GitHub Secrets、理解“推送 `main` 编译打包 + 打 tag 仅复验发布”的双段流水线、执行 `release.yml` 演练（`dry_run`）与正式 Windows 双形态（NSIS 安装版 + 免安装 Portable ZIP）发版，以及公开首发前的脱敏与完整性核验步骤。
 
 ## 1. 发布产物形态
 
@@ -42,11 +42,14 @@ npx tauri signer generate -w "$HOME\memotrace-release-signing.key"
 | `MEMOTRACE_UPDATER_PUBKEY` | 正式签名发版必填 | 与私钥配对的 Base64 minisign 公钥，供构建期叠加注入 `plugins.updater.pubkey` 与编译期环境变量 |
 
 > [!NOTE]
-> 未配置上述 Secrets 时，可通过 `workflow_dispatch` + `dry_run: true` 跑通无签名演练打包（仍完整验证 LGPL FFmpeg、NSIS、Portable ZIP、脱敏与 `SHA256SUMS.txt`），也可通过预发布 tag（如 `v0.1.0-rc.1` 或手动指定 `prerelease: true` + `dry_run: false`）在 Releases 页创建带完整安装包的 **Pre-release**（不生成 `latest.json`，不占用 `/releases/latest`）。**若只配置了其中一个 Secret，或发布正式版（非预发布、非 `dry_run`）缺少任意必填签名 Secret，工作流会主动失败阻断**，避免误发无签名正式 Release。
+> 双段发版架构约定如下：
+> - **打包阶段（`ci.yml`）**：仅在推送 `main` 或手动触发 `ci.yml` 时运行并行作业 `bundle-windows`（PR 阶段不打包，节省算力且隔离发布私钥）。只有在推送 `main` 时才会注入可选签名密钥；若未配置上述 Secrets，会构建无签名产物并在 `bundle-metadata.json` 中显式标记 `signature_status = "unsigned"`，上传保留 30 天的 `memotrace-windows-<sha>` artifact。
+> - **发布阶段（`release.yml`）**：运行在轻量 Linux Runner 上，不再重复编译。先以仓库四方一致版本（`Cargo.toml` / `src-tauri/tauri.conf.json` 为准）校对发布 tag，等待同一提交 `<sha>` 上 `ci.yml` 的 `rust-windows` 与 `bundle-windows` 均成功，随后跨工作流下载该 artifact 并复验 SHA-256、隐私与版本号。
+> - **签名强门禁**：正式发布（非预发布、非 `dry_run`）发现产物为 `unsigned`、或只配置了一半 Secrets 时，流水线会直接失败阻断；预发布 tag（如 `v0.1.0-rc.1`）与 `workflow_dispatch` + `dry_run: true` 允许无签名产物演练或挂出 **Pre-release**（不生成或剔除 `latest.json`，不占用 `/releases/latest`）。
 
 ## 4. 发版前本地核验（版本号与红线）
 
-正式打 tag 前，先确保以下四处版本号完全一致（例如 `0.1.0`）：
+正式打 tag 前，先确保以下四处版本号完全一致（例如 `0.1.0`），安装包最终版本号以仓库源码为准，tag 只用于校验一致性并触发发布：
 
 1. 根 `Cargo.toml` 的 `[workspace.package].version`
 2. `src-tauri/Cargo.toml` 的 `[package].version`
@@ -70,24 +73,27 @@ cargo run -p memotrace-cli -- doctor
 
 ## 5. 演练（`dry_run`）、预发布与正式发布流程
 
-### 第一步：Actions 手动演练或预发布预览（`dry_run` / `v*.*.*-rc.*`）
+新流程将耗时编译前移至推送 `main` 的 `ci.yml`：每次提交只编译打包一次，待 `ci.yml`（含 `rust-windows` 与 `bundle-windows`）全绿并产出 `memotrace-windows-<sha>` artifact 后，打 tag 触发 `release.yml` 通常可在 1–2 分钟内完成下载复验与 GitHub Release 创建（无需等待长达 20+ 分钟的重复编译；若 `ci.yml` 仍在运行，`release.yml` 会自动轮询等待最多 30 分钟）。
 
-1. **无 Release 演练（`dry_run = true`）**：在 GitHub 仓库打开 `Actions → Release Windows → Run workflow`，保持 `dry_run` 为 `true` 并触发运行，核对全部步骤绿灯后下载 Workflow Artifact 抽检：
+### 第一步：推送 `main` 完成 CI 单次编译与打包
+
+1. 合并或推送到 `main` 后，等待 `CI` 工作流中的 `openspec-and-policy`、`rust-windows` 与 `bundle-windows` 全部通过；
+2. 如暂未打 tag 即可先执行手动无 Release 演练（`dry_run = true`）：在 GitHub 仓库打开 `Actions → Release Windows → Run workflow`，保持 `dry_run` 为 `true` 并触发运行，核对跨工作流下载、SHA-256 复验、版本校对与隐私门禁全部通过；也可下载 CI 生成的 `memotrace-windows-<sha>` 抽检：
    - NSIS 安装版可正常安装至当前用户目录并启动，留空 `ffmpeg_path` 时设置页显示 `内置 LGPL sidecar`；
    - Portable ZIP 解压后根目录包含 7 项必需文件，双击 `MemoTrace.exe` 后设置页显示 `便携版（数据隔离于程序目录）`，配置落盘在程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%`；
    - 核对便携版下点击更新不会触发自动覆写。
-2. **挂出 Pre-release 供验收**：若希望直接在 Releases 页分发预览包，可推送 `v0.1.0-rc.1` 类预发布 tag（或在 `Run workflow` 将 `dry_run` 设为 `false`、`release_tag` 填 `v0.1.0-rc.1` 并勾选 `prerelease`）。工作流会自动上传安装包、Portable ZIP 与 `SHA256SUMS.txt` 到 **Pre-release**（支持同 tag 重跑幂等覆写资产，不生成 `latest.json`）。
+3. **挂出 Pre-release 供验收**：待对应提交的 `ci.yml` 完成后，对同一提交推送 `v0.1.0-rc.1` 类预发布 tag（或在 `Run workflow` 将 `dry_run` 设为 `false`、`release_tag` 填 `v0.1.0-rc.1` 并勾选 `prerelease`）。`release.yml` 会直接下载对应 `<sha>` 的产物并上传至 **Pre-release**（支持同 tag 重跑幂等覆写资产，不发布 `latest.json`）。
 
-### 第二步：正式打 tag 创建签名 Draft Release
+### 第二步：正式打 tag 秒级复验并创建 Draft Release
 
-演练与预发布验收无误且已配置 3 项 minisign Secrets 后，创建并推送正式 SemVer tag（需人工明确确认后再推送）：
+演练与预发布验收无误且已在对应 `main` 提交的 `bundle-windows` 生成已签名产物（`signature_status = "signed"`）后，对已通过 CI 的同一提交创建并推送正式 SemVer tag（需人工明确确认后再推送，tag 版本须与仓库包版本一致）：
 
 ```powershell
 git tag -a v0.1.0 -m "MemoTrace v0.1.0"
 git push origin v0.1.0
 ```
 
-`Release Windows` 工作流会自动执行完整构建、LGPL 校验、签名生成、产物脱敏与哈希核验，并创建（或同 tag 幂等覆写）一个 **Draft（草稿）** GitHub Release（绝不未经复核直接公开）。也可通过 `Run workflow`（`dry_run = false`、`prerelease = false`）手动生成同名 Draft Release。
+`Release Windows` 工作流会校验 tag 与包版本一致、等待/确认 `ci.yml` 的 `rust-windows` 与 `bundle-windows` 为 `success`、下载 `memotrace-windows-<sha>` 并二次复验 `SHA256SUMS.txt`、隐私与签名元数据（发现 `unsigned` 立即阻断），随后在 1–2 分钟内创建（或同 tag 幂等覆写）一个 **Draft（草稿）** GitHub Release。也可通过 `Run workflow`（`dry_run = false`、`prerelease = false`）手动生成同名 Draft Release。
 
 ### 第三步：维护者人工复核后点击 Publish
 

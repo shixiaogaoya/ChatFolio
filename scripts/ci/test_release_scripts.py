@@ -20,10 +20,13 @@ import build_portable_zip as portable_builder  # noqa: E402
 import generate_release_metadata as meta_gen  # noqa: E402
 import prepare_release_config as cfg_prep  # noqa: E402
 import verify_release_bundle as verifier  # noqa: E402
+import wait_ci_bundle as ci_waiter  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SYNTHETIC_MINISIGN_PUBKEY = base64.b64encode(b"RW" + b"K" * 40).decode("ascii")
+SYNTHETIC_SHA_A = "a" * 40
+SYNTHETIC_SHA_B = "b" * 40
 
 
 def _run_main(module: object, argv: list[str]) -> tuple[int, str, str]:
@@ -441,6 +444,351 @@ class VerifyReleaseBundleTests(unittest.TestCase):
                 )
                 self.assertNotEqual(0, code_bad, msg=f"bad_tag={bad_tag}")
                 self.assertIn("tag-mismatch", err_bad)
+
+    def test_bundle_metadata_unsigned_and_signed_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_minimal_repo(root, version="0.1.0")
+
+            # 1) --print-version 输出一致的四方版本号
+            code_pv, out_pv, err_pv = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only", "--print-version"]
+            )
+            self.assertEqual(0, code_pv, msg=err_pv)
+            self.assertEqual("0.1.0", out_pv.strip())
+
+            # 2) unsigned 产物：禁止放在 dist_dir 内部；允许 rc/dry_run 核验，拒绝 --require-signed
+            unsigned_root = root / "unsigned"
+            _create_minimal_repo(unsigned_root, version="0.1.0")
+            dist_unsigned = _build_valid_dist(unsigned_root, version="0.1.0", include_updater=False)
+            code_inside, _o, err_inside = _run_main(
+                meta_gen,
+                [
+                    "--dist-dir",
+                    str(dist_unsigned),
+                    "--bundle-metadata",
+                    str(dist_unsigned / "bundle-metadata.json"),
+                    "--bundle-version",
+                    "0.1.0",
+                    "--commit-sha",
+                    SYNTHETIC_SHA_A,
+                ],
+            )
+            self.assertNotEqual(0, code_inside)
+            self.assertIn("目录之外", err_inside)
+
+            meta_unsigned = root / "unsigned" / "bundle-metadata.json"
+            code_gen, _o, err_gen = _run_main(
+                meta_gen,
+                [
+                    "--dist-dir",
+                    str(dist_unsigned),
+                    "--bundle-metadata",
+                    str(meta_unsigned),
+                    "--bundle-version",
+                    "0.1.0",
+                    "--commit-sha",
+                    SYNTHETIC_SHA_A,
+                    "--source-event",
+                    "workflow_dispatch",
+                    "--source-ref",
+                    "refs/heads/main",
+                    "--workflow-run-id",
+                    "10001",
+                ],
+            )
+            self.assertEqual(0, code_gen, msg=err_gen)
+            meta_obj = json.loads(meta_unsigned.read_text(encoding="utf-8"))
+            self.assertFalse(meta_obj["signed"])
+            self.assertEqual("unsigned", meta_obj["signature_status"])
+
+            # 预发布/dry_run 核验通过
+            code_rc, _o, err_rc = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(root / "unsigned"),
+                    "--dist-dir",
+                    str(dist_unsigned),
+                    "--bundle-metadata",
+                    str(meta_unsigned),
+                    "--expected-sha",
+                    SYNTHETIC_SHA_A,
+                    "--tag",
+                    "v0.1.0-rc.1",
+                    "--allow-prerelease-tag",
+                ],
+            )
+            self.assertEqual(0, code_rc, msg=err_rc)
+
+            # 正式发布 (--require-signed) 拦截 unsigned
+            code_req_signed, _o, err_req_signed = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(root / "unsigned"),
+                    "--dist-dir",
+                    str(dist_unsigned),
+                    "--bundle-metadata",
+                    str(meta_unsigned),
+                    "--expected-sha",
+                    SYNTHETIC_SHA_A,
+                    "--tag",
+                    "v0.1.0",
+                    "--require-updater",
+                    "--require-signed",
+                ],
+            )
+            self.assertNotEqual(0, code_req_signed)
+            self.assertIn("unsigned-forbidden", err_req_signed)
+
+            # SHA 不匹配拦截
+            code_sha, _o, err_sha = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(root / "unsigned"),
+                    "--dist-dir",
+                    str(dist_unsigned),
+                    "--bundle-metadata",
+                    str(meta_unsigned),
+                    "--expected-sha",
+                    SYNTHETIC_SHA_B,
+                ],
+            )
+            self.assertNotEqual(0, code_sha)
+            self.assertIn("sha-mismatch", err_sha)
+
+            # 3) signed 产物通过全量强制核验
+            signed_root = root / "signed"
+            _create_minimal_repo(signed_root, version="0.1.0")
+            dist_signed = _build_valid_dist(signed_root, version="0.1.0", include_updater=True)
+            meta_signed = signed_root / "bundle-metadata.json"
+            code_gen_s, _o, err_gen_s = _run_main(
+                meta_gen,
+                [
+                    "--dist-dir",
+                    str(dist_signed),
+                    "--nsis-exe",
+                    str(dist_signed / "MemoTrace_0.1.0_x64-setup.exe"),
+                    "--sig-file",
+                    str(dist_signed / "MemoTrace_0.1.0_x64-setup.exe.sig"),
+                    "--version",
+                    "0.1.0",
+                    "--download-base-url",
+                    "https://github.com/example/MemoTrace/releases/download/v0.1.0",
+                    "--require-updater",
+                    "--bundle-metadata",
+                    str(meta_signed),
+                    "--commit-sha",
+                    SYNTHETIC_SHA_A,
+                    "--signed",
+                ],
+            )
+            self.assertEqual(0, code_gen_s, msg=err_gen_s)
+            code_ok_s, _o, err_ok_s = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(signed_root),
+                    "--dist-dir",
+                    str(dist_signed),
+                    "--bundle-metadata",
+                    str(meta_signed),
+                    "--expected-sha",
+                    SYNTHETIC_SHA_A,
+                    "--tag",
+                    "v0.1.0",
+                    "--require-updater",
+                    "--require-signed",
+                ],
+            )
+            self.assertEqual(0, code_ok_s, msg=err_ok_s)
+
+            # 篡改 SHA256SUMS 摘要被元数据拦截
+            tampered_obj = json.loads(meta_signed.read_text(encoding="utf-8"))
+            tampered_obj["dist_sha256sums_sha256"] = "0" * 64
+            meta_signed.write_text(json.dumps(tampered_obj), encoding="utf-8")
+            code_tamper, _o, err_tamper = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(signed_root),
+                    "--dist-dir",
+                    str(dist_signed),
+                    "--bundle-metadata",
+                    str(meta_signed),
+                    "--require-signed",
+                ],
+            )
+            self.assertNotEqual(0, code_tamper)
+            self.assertIn("metadata-hash-mismatch", err_tamper)
+
+
+class WaitCiBundleTests(unittest.TestCase):
+    def test_selects_successful_push_run_ignoring_pull_request(self) -> None:
+        responses = {
+            f"repos/o/r/actions/workflows/ci.yml/runs?head_sha={SYNTHETIC_SHA_A}&per_page=20": {
+                "workflow_runs": [
+                    {"id": 10, "event": "pull_request", "head_sha": SYNTHETIC_SHA_A, "status": "completed", "conclusion": "success", "run_number": 99},
+                    {"id": 11, "event": "workflow_dispatch", "head_sha": SYNTHETIC_SHA_A, "status": "completed", "conclusion": "success", "run_number": 50},
+                    {"id": 12, "event": "push", "head_sha": SYNTHETIC_SHA_A, "status": "completed", "conclusion": "success", "run_number": 51, "html_url": "https://github.com/o/r/actions/runs/12"},
+                ]
+            },
+            "repos/o/r/actions/runs/12/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "openspec-and-policy", "status": "completed", "conclusion": "success"},
+                    {"name": "rust-windows", "status": "completed", "conclusion": "success"},
+                    {"name": "bundle-windows", "status": "completed", "conclusion": "success"},
+                ]
+            },
+            "repos/o/r/actions/runs/12/artifacts?per_page=100": {
+                "artifacts": [
+                    {"id": 777, "name": f"memotrace-windows-{SYNTHETIC_SHA_A}", "expired": False}
+                ]
+            },
+        }
+        match = ci_waiter.wait_for_ci_bundle(
+            repo="o/r",
+            sha=SYNTHETIC_SHA_A,
+            artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+            api_get=lambda ep: responses[ep],
+            log_fn=lambda _msg: None,
+        )
+        self.assertEqual(12, match.run_id)
+        self.assertEqual(777, match.artifact_id)
+        self.assertEqual("push", match.event)
+
+    def test_polls_until_both_jobs_succeed(self) -> None:
+        clock = [0.0]
+        call_count = [0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += sec
+
+        def fake_api(endpoint: str) -> dict[str, object]:
+            if "/runs?" in endpoint:
+                call_count[0] += 1
+                state = "in_progress" if call_count[0] == 1 else "completed"
+                return {
+                    "workflow_runs": [
+                        {"id": 21, "event": "push", "head_sha": SYNTHETIC_SHA_A, "status": state, "conclusion": "success" if state == "completed" else "", "run_number": 5}
+                    ]
+                }
+            if "/jobs" in endpoint:
+                bundle_status = "in_progress" if call_count[0] == 1 else "completed"
+                return {
+                    "jobs": [
+                        {"name": "rust-windows", "status": "completed", "conclusion": "success"},
+                        {"name": "bundle-windows", "status": bundle_status, "conclusion": "success" if bundle_status == "completed" else ""},
+                    ]
+                }
+            return {
+                "artifacts": [{"id": 888, "name": f"memotrace-windows-{SYNTHETIC_SHA_A}", "expired": False}]
+            }
+
+        match = ci_waiter.wait_for_ci_bundle(
+            repo="o/r",
+            sha=SYNTHETIC_SHA_A,
+            artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+            timeout_seconds=120,
+            poll_interval=15,
+            api_get=fake_api,
+            sleep_fn=fake_sleep,
+            monotonic_fn=fake_monotonic,
+            log_fn=lambda _msg: None,
+        )
+        self.assertEqual(21, match.run_id)
+        self.assertEqual(2, call_count[0])
+
+    def test_fails_fast_on_job_failure_or_permission_denied(self) -> None:
+        failed_responses = {
+            f"repos/o/r/actions/workflows/ci.yml/runs?head_sha={SYNTHETIC_SHA_A}&per_page=20": {
+                "workflow_runs": [
+                    {"id": 31, "event": "push", "head_sha": SYNTHETIC_SHA_A, "status": "completed", "conclusion": "failure", "run_number": 1}
+                ]
+            },
+            "repos/o/r/actions/runs/31/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "rust-windows", "status": "completed", "conclusion": "success"},
+                    {"name": "bundle-windows", "status": "completed", "conclusion": "failure"},
+                ]
+            },
+        }
+        with self.assertRaises(ci_waiter.CiWaitError):
+            ci_waiter.wait_for_ci_bundle(
+                repo="o/r",
+                sha=SYNTHETIC_SHA_A,
+                artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+                api_get=lambda ep: failed_responses[ep],
+                log_fn=lambda _msg: None,
+            )
+
+        def denied(_ep: str) -> dict[str, object]:
+            raise ci_waiter.CiWaitPermissionError("HTTP 403 Forbidden")
+
+        with self.assertRaises(ci_waiter.CiWaitPermissionError):
+            ci_waiter.wait_for_ci_bundle(
+                repo="o/r",
+                sha=SYNTHETIC_SHA_A,
+                artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+                api_get=denied,
+                log_fn=lambda _msg: None,
+            )
+
+
+class WorkflowStructureTests(unittest.TestCase):
+    def test_ci_and_release_workflows_enforce_split_pipeline_and_gates(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+        # ci.yml: 加速项 + 并行 bundle-windows + 仅 main push 注入签名 + artifact 保留 30 天
+        for required in (
+            "bundle-windows:",
+            "rust-windows:",
+            "samypr100/setup-dev-drive@v4",
+            "CARGO_INCREMENTAL: \"0\"",
+            "CARGO_PROFILE_DEV_DEBUG: \"line-tables-only\"",
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "Swatinem/rust-cache@v2",
+            "shared-key: windows-test",
+            "shared-key: windows-release",
+            "cargo nextest run --workspace",
+            "fetch_ffmpeg.py --verify-lgpl",
+            "npx tauri build --bundles nsis",
+            "retention-days: 30",
+            "memotrace-windows-${{ github.sha }}",
+            "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+        ):
+            self.assertIn(required, ci_text, msg=f"ci.yml 缺少关键配置：{required}")
+
+        # bundle-windows 不得依赖 rust-windows，也不得在 pull_request 运行
+        bundle_section = ci_text.split("  bundle-windows:", 1)[1]
+        self.assertNotIn("needs:", bundle_section)
+        self.assertNotIn("pull_request", bundle_section)
+
+        # release.yml: Ubuntu runner、actions:read、仅等 CI + 下载 + 复验 + 发布，不编译也不含 FFmpeg 下载
+        for required in (
+            "runs-on: ubuntu-latest",
+            "actions: read",
+            "contents: write",
+            "dry_run:",
+            "release_tag:",
+            "prerelease:",
+            "wait_ci_bundle.py",
+            "actions/download-artifact@v8",
+            "run-id: ${{ steps.wait_ci.outputs.ci_run_id }}",
+            "verify_release_bundle.py",
+            "--require-signed --require-updater",
+            "memotrace-windows-${{ github.sha }}",
+        ):
+            self.assertIn(required, rel_text, msg=f"release.yml 缺少关键配置：{required}")
+
+        for forbidden in ("tauri build", "cargo clippy", "cargo test", "fetch_ffmpeg.py"):
+            self.assertNotIn(forbidden, rel_text, msg=f"release.yml 不应包含编译或 FFmpeg 拉取步骤：{forbidden}")
 
 
 if __name__ == "__main__":
