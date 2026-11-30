@@ -1,4 +1,4 @@
-//! `memotrace-cli` 端到端合成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
+//! `chatfolio-cli` 端到端合成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
 
 use std::fmt::Display;
 use std::fs;
@@ -10,12 +10,12 @@ use aes::Aes128;
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockEncryptMut as _, KeyInit};
 use ecb::Encryptor;
-use memotrace_core_crypto::test_support::{
+use chatfolio_core_crypto::test_support::{
     SyntheticWalFrame, build_encrypted_wal, build_plaintext_sqlite_with_reserve,
     write_synthetic_encrypted_db,
 };
-use memotrace_core_crypto::{KeyHex, SQLCIPHER4_PAGE_SIZE, wal_path_for};
-use memotrace_core_media::{V2_HEADER_PREFIX, WXAM_HEADER_PREFIX};
+use chatfolio_core_crypto::{KeyHex, SQLCIPHER4_PAGE_SIZE, wal_path_for};
+use chatfolio_core_media::{V2_HEADER_PREFIX, WXAM_HEADER_PREFIX};
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 
@@ -37,12 +37,12 @@ fn must_ok<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    let bin = env!("CARGO_BIN_EXE_memotrace-cli");
-    must_ok(Command::new(bin).args(args).output(), "执行 memotrace-cli")
+    let bin = env!("CARGO_BIN_EXE_chatfolio-cli");
+    must_ok(Command::new(bin).args(args).output(), "执行 chatfolio-cli")
 }
 
 fn run_cli_with_stdin(args: &[&str], stdin_data: &str) -> Output {
-    let bin = env!("CARGO_BIN_EXE_memotrace-cli");
+    let bin = env!("CARGO_BIN_EXE_chatfolio-cli");
     let mut child = must_ok(
         Command::new(bin)
             .args(args)
@@ -50,12 +50,12 @@ fn run_cli_with_stdin(args: &[&str], stdin_data: &str) -> Output {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn(),
-        "启动 memotrace-cli",
+        "启动 chatfolio-cli",
     );
     if let Some(mut stdin) = child.stdin.take() {
         must_ok(stdin.write_all(stdin_data.as_bytes()), "写入 stdin");
     }
-    must_ok(child.wait_with_output(), "等待 memotrace-cli 输出")
+    must_ok(child.wait_with_output(), "等待 chatfolio-cli 输出")
 }
 
 fn combined_output(out: &Output) -> String {
@@ -903,7 +903,7 @@ fn cli_export_demo_html_ephemeral_and_persisted() {
 
 #[test]
 fn cli_export_html_workspace_filters_and_overlap_guard() {
-    use memotrace_core_db::synthetic::generate_synthetic_account;
+    use chatfolio_core_db::synthetic::generate_synthetic_account;
 
     let tmp = must_ok(TempDir::new(), "创建 CLI export 工作区测试目录");
     let synth_root = tmp.path().join("synth_root");
@@ -1016,7 +1016,7 @@ fn cli_export_demo_full_pipeline() {
 
 #[test]
 fn cli_export_markdown_and_incremental_json_cursor() {
-    use memotrace_core_db::synthetic::generate_synthetic_account;
+    use chatfolio_core_db::synthetic::generate_synthetic_account;
 
     let tmp = must_ok(TempDir::new(), "创建 CLI Markdown/JSON 测试目录");
     let synth_root = tmp.path().join("synth_root");
@@ -1123,7 +1123,7 @@ fn cli_export_markdown_and_incremental_json_cursor() {
 fn cli_export_rejects_blank_session_and_inspect_db_restores_wxid() {
     let tmp = must_ok(TempDir::new(), "创建回归测试临时目录");
     let synth = must_ok(
-        memotrace_core_db::synthetic::generate_synthetic_account(tmp.path()),
+        chatfolio_core_db::synthetic::generate_synthetic_account(tmp.path()),
         "生成合成账号",
     );
     let ws_s = tmp.path().join("workspace").to_string_lossy().into_owned();

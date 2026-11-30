@@ -1,18 +1,18 @@
-//! `memotrace-core-export` 离线分片 HTML 导出集成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
+//! `chatfolio-core-export` 离线分片 HTML 导出集成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
 
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{AccountBinding, AccountDb, MessageKind, MessageRecord};
-use memotrace_core_export::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{AccountBinding, AccountDb, MessageKind, MessageRecord};
+use chatfolio_core_export::{
     ExportAccountSource, ExportCursor, ExportError, ExportFormat, ExportProgress, ExportSummary,
     HtmlExportRequest, HtmlThemeDefault, MediaExportOptions, export_accounts_html,
     summarize_single_record, validate_export_output_dir,
 };
-use memotrace_core_media::{AccountMediaCache, DecodeOutcome, WXAM_HEADER_PREFIX};
+use chatfolio_core_media::{AccountMediaCache, DecodeOutcome, WXAM_HEADER_PREFIX};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -358,8 +358,8 @@ fn assert_exported_html_security_and_kinds(out_dir: &Path, index_html_path: &Pat
     assert!(!index_html.contains("innerHTML"));
     assert!(!index_html.contains("outerHTML"));
     assert!(!index_html.contains("document.write"));
-    assert!(index_html.contains("window.__MEMOTRACE_REGISTER_MANIFEST__"));
-    assert!(index_html.contains("window.__MEMOTRACE_REGISTER_CHUNK__"));
+    assert!(index_html.contains("window.__CHATFOLIO_REGISTER_MANIFEST__"));
+    assert!(index_html.contains("window.__CHATFOLIO_REGISTER_CHUNK__"));
     assert!(index_html.contains("data/manifest.js"));
     assert!(index_html.contains("audio"));
 
@@ -367,7 +367,7 @@ fn assert_exported_html_security_and_kinds(out_dir: &Path, index_html_path: &Pat
         fs::read_to_string(out_dir.join("data").join("manifest.js")),
         "读取 manifest.js",
     );
-    assert!(manifest_js.starts_with("window.__MEMOTRACE_REGISTER_MANIFEST__("));
+    assert!(manifest_js.starts_with("window.__CHATFOLIO_REGISTER_MANIFEST__("));
     assert!(manifest_js.contains("\"theme_default\":\"dark\""));
 
     let mut js_files = Vec::new();
@@ -621,7 +621,7 @@ fn preserves_existing_public_export_contracts() {
         text: String::new(),
     };
     let outcome = DecodeOutcome::Decoded {
-        kind: memotrace_core_media::MediaKind::LegacyXorImage,
+        kind: chatfolio_core_media::MediaKind::LegacyXorImage,
         output_path: "a.jpg".to_owned(),
     };
     let summary: ExportSummary = summarize_single_record(ExportFormat::Html, &msg, Some(&outcome));

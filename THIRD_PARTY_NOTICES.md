@@ -1,16 +1,15 @@
 # 第三方开源组件与随包分发声明（THIRD_PARTY_NOTICES）
 
-本文件汇总 MemoTrace（社区开源重写版）自身许可证及随源码编入或随 Windows 正式安装包/便携版分发的第三方组件许可与源码获取说明。另可参阅 [LICENSE](./LICENSE) 与 [NOTICE.md](./NOTICE.md)。
+本文件汇总 **ChatFolio（语册）** 自身许可证及随源码编入或随 Windows 正式安装包/便携版分发的第三方组件许可与源码获取说明。另可参阅 [LICENSE](./LICENSE) 与 [NOTICE.md](./NOTICE.md)。
 
 ---
 
-## 1. MemoTrace 主项目
+## 1. ChatFolio（语册）主项目
 
 - **许可证**：MIT License（完整文本见 [LICENSE](./LICENSE)）
 - **版权声明**：
-  - `Copyright (c) 2022-2024 SiYuan (Original WeChatMsg Project)`
-  - `Copyright (c) 2026 MemoTrace Community Contributors`
-- **说明**：本项目基于 Tauri v2 + Rust + React 从零重写，仅用于用户本地只读备份、浏览与离线导出本人拥有合法权限的微信 PC 4.x 聊天记录。
+  - `Copyright (c) 2026 ChatFolio Contributors`
+- **说明**：本项目基于 Tauri v2 + Rust + React 从零独立实现，仅用于用户本地只读备份、浏览与离线导出本人拥有合法权限的微信 PC 4.x 聊天记录。感谢原 `LC044/WeChatMsg` 项目（SiYuan）在早期理念与格式探索上的启发。
 
 ---
 

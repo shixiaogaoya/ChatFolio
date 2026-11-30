@@ -1,25 +1,25 @@
 [package]
-name = "memotrace-app"
+name = "chatfolio-app"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "MemoTrace Tauri v2 桌面宿主与本地配置持久化"
+description = "ChatFolio Tauri v2 桌面宿主与本地配置持久化"
 
 [lib]
-name = "memotrace_app_lib"
+name = "chatfolio_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-memotrace-core-crypto = { path = "../crates/core-crypto" }
-memotrace-core-db = { path = "../crates/core-db" }
-memotrace-core-export = { path = "../crates/core-export" }
-memotrace-core-key = { path = "../crates/core-key" }
-memotrace-core-media = { path = "../crates/core-media" }
+chatfolio-core-crypto = { path = "../crates/core-crypto" }
+chatfolio-core-db = { path = "../crates/core-db" }
+chatfolio-core-export = { path = "../crates/core-export" }
+chatfolio-core-key = { path = "../crates/core-key" }
+chatfolio-core-media = { path = "../crates/core-media" }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

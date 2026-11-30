@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本项目是 **MemoTrace（社区开源重写版）**，目标是在 Windows 10/11 下本地只读备份、浏览并离线导出微信 PC 4.x 聊天记录。
+本项目是 **ChatFolio（社区开源重写版）**，目标是在 Windows 10/11 下本地只读备份、浏览并离线导出微信 PC 4.x 聊天记录。
 
 ## 规范入口（OpenSpec）
 
@@ -18,7 +18,7 @@ crates/
 ├── core-db       # contact/session/message_*/media_*/head_image/hardlink 读取、Zstd/XML/卡片解码、独立 fts.db 检索
 ├── core-media    # V1/动态 V2 校验解密、WxAM(wxgf) 拆包交 ffmpeg 与缩略图降级、内嵌 SILK v3 双入口转 WAV
 ├── core-export   # file:// 分片 HTML（哈希去重 assets/ 与媒体开关）/ Markdown / 游标 JSON 导出
-└── cli           # 轻量 CLI 探针与自检入口（memotrace-cli）
+└── cli           # 轻量 CLI 探针与自检入口（chatfolio-cli）
 src-tauri/        # （init-tauri-shell 引入）Tauri v2 宿主、updater 与 ffmpeg sidecar
 src/              # （init-tauri-shell 引入）React + TypeScript + Vite + Tailwind + shadcn/ui
 ```
@@ -46,7 +46,7 @@ npx --yes @fission-ai/openspec validate --all --strict --no-interactive
 # Rust 代码静态检查、单测与 CLI 自检
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p memotrace-cli -- doctor
+cargo run -p chatfolio-cli -- doctor
 ```
 
 ## Review guidelines（Code Review 规则）

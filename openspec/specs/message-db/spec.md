@@ -47,10 +47,10 @@
 - **THEN** 读取层按确定性的分片与局部主键顺序返回后续增量消息及新的推进游标，不重不漏
 
 ### Requirement: 无真实隐私数据的合成回归基线
-`core-db` 必须（MUST）配备纯代码合成的明文测试数据库生成工具，覆盖 `contact.db`、`session.db`、`message_*.db`、`media_*.db`、`head_image.db`、`hardlink.db` 及合并转发/只读卡片用例，确保全部测试与 `memotrace-cli inspect-db` 探针验证不依赖任何真实个人聊天库即可在 CI 中执行。
+`core-db` 必须（MUST）配备纯代码合成的明文测试数据库生成工具，覆盖 `contact.db`、`session.db`、`message_*.db`、`media_*.db`、`head_image.db`、`hardlink.db` 及合并转发/只读卡片用例，确保全部测试与 `chatfolio-cli inspect-db` 探针验证不依赖任何真实个人聊天库即可在 CI 中执行。
 
 #### Scenario: 在无微信安装的构建机运行全量测试与探针
-- **WHEN** 在干净的 Windows 或 CI 环境中运行 `core-db` 单元测试或使用 `memotrace-cli inspect-db` 检查合成账号目录
+- **WHEN** 在干净的 Windows 或 CI 环境中运行 `core-db` 单元测试或使用 `chatfolio-cli inspect-db` 检查合成账号目录
 - **THEN** 所有分片查询、附属库读取、Zstd 解压与富消息摘要输出均使用代码现场合成的样本通过验证
 
 ### Requirement: 三栏离线聊天浏览会话列表与跨分片倒序游标分页
@@ -132,11 +132,11 @@
 - **THEN** 异常或取消时清理 `.tmp.db` 且原有 `fts.db` 保持完整可读；校验通过时关闭临时连接、清理旧 `-wal`/`-shm` 并原子 `rename` 替换正式 `fts.db`
 
 ### Requirement: 会话锚点上下文窗口查询与 CLI 离线探针
-`AccountDb::get_session_messages_around` 必须（MUST）依据 `(timestamp, local_id, shard)` 全序返回指定会话锚点消息前后的上下文窗口及双向翻页状态；命令行工具 `memotrace-cli` 必须（MUST）提供 `fts <build|search|status|demo>` 子命令以离线验证建库、查询与合成演示。
+`AccountDb::get_session_messages_around` 必须（MUST）依据 `(timestamp, local_id, shard)` 全序返回指定会话锚点消息前后的上下文窗口及双向翻页状态；命令行工具 `chatfolio-cli` 必须（MUST）提供 `fts <build|search|status|demo>` 子命令以离线验证建库、查询与合成演示。
 
 #### Scenario: 按锚点定位跨分片会话上下文并运行 CLI fts 演示命令
-- **WHEN** 调用 `AccountDb::get_session_messages_around` 定位跨分片会话中的某条历史消息，或执行 `memotrace-cli fts demo`
-- **THEN** 上下文接口按时间正序返回包含目标锚点及前后有限条数的去重消息窗口与前后翻页标记；`memotrace-cli fts` 基于合成或本地账号索引正常输出状态与短词检索结果且零网络请求
+- **WHEN** 调用 `AccountDb::get_session_messages_around` 定位跨分片会话中的某条历史消息，或执行 `chatfolio-cli fts demo`
+- **THEN** 上下文接口按时间正序返回包含目标锚点及前后有限条数的去重消息窗口与前后翻页标记；`chatfolio-cli fts` 基于合成或本地账号索引正常输出状态与短词检索结果且零网络请求
 
 ### Requirement: 桌面端 FtsState 并发协同与检索跳转 IPC
 桌面宿主必须（MUST）维护 `FtsState` 并与 `ViewerState` 双向协同，通过 `ACCOUNT_BUSY` 与 `FTS_INDEX_BUSY` 防止 `fts.db` 同步/重建与解密、切账号或并发查询之间发生句柄锁冲突，并经 `spawn_blocking` 提供 `get_fts_status`、`sync_fts_index`、`cancel_fts_index`、`search_fts_messages` 与 `get_session_messages_around` 5 个命令，返回脱敏 `AppError` 且不含 `aes_key`。

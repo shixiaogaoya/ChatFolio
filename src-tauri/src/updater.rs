@@ -336,7 +336,7 @@ pub fn is_portable_mode() -> bool {
     portable::detect_runtime_mode() == RuntimeMode::Portable
 }
 
-/// 在指定宿主目录中检测便携模式标记 `.memotrace-portable`（统一委托 `crate::portable::detect_runtime_mode_in_dir`）。
+/// 在指定宿主目录中检测便携模式标记 `.chatfolio-portable`（统一委托 `crate::portable::detect_runtime_mode_in_dir`）。
 #[must_use]
 pub fn is_portable_mode_in_dir(exe_dir: &Path) -> bool {
     portable::detect_runtime_mode_in_dir(Some(exe_dir)) == RuntimeMode::Portable
@@ -470,7 +470,7 @@ fn parse_https_endpoint(raw: &str) -> Option<Url> {
     Some(url)
 }
 
-/// 按“先 `tauri.conf.json` 的 `plugins.updater`，后编译期 `MEMOTRACE_UPDATER_PUBKEY`”规则解析更新配置。
+/// 按“先 `tauri.conf.json` 的 `plugins.updater`，后编译期 `CHATFOLIO_UPDATER_PUBKEY`”规则解析更新配置。
 #[must_use]
 pub fn resolve_updater_config_from_parts(
     tauri_plugin_updater_json: Option<&serde_json::Value>,
@@ -528,8 +528,8 @@ fn resolve_updater_config_from_app<R: Runtime>(app: &AppHandle<R>) -> ResolvedUp
     let plugin_json = app.config().plugins.0.get("updater");
     resolve_updater_config_from_parts(
         plugin_json,
-        option_env!("MEMOTRACE_UPDATER_PUBKEY"),
-        option_env!("MEMOTRACE_UPDATER_ENDPOINTS"),
+        option_env!("CHATFOLIO_UPDATER_PUBKEY"),
+        option_env!("CHATFOLIO_UPDATER_ENDPOINTS"),
     )
 }
 
@@ -1376,7 +1376,7 @@ mod tests {
             "pubkey": valid_config_key,
             "endpoints": [
                 "http://insecure.example.com/latest.json",
-                "https://github.com/shixiaogaoya/MemoTrace-dev/releases/latest/download/latest.json"
+                "https://github.com/shixiaogaoya/ChatFolio/releases/latest/download/latest.json"
             ]
         });
         let r1 = resolve_updater_config_from_parts(
@@ -1549,12 +1549,12 @@ mod tests {
         if symlink_ok {
             assert!(
                 !is_portable_mode_in_dir(&exe_dir),
-                "符号链接 .memotrace-portable 必须被拒绝"
+                "符号链接 .chatfolio-portable 必须被拒绝"
             );
             must_ok(fs::remove_file(&marker), "清理符号链接标记");
         }
 
-        // 常规文件 .memotrace-portable 生效
+        // 常规文件 .chatfolio-portable 生效
         must_ok(fs::write(&marker, b""), "写入便携标记文件");
         assert!(is_portable_mode_in_dir(&exe_dir));
 
@@ -1583,7 +1583,7 @@ mod tests {
         );
         assert_eq!(err.code, "UPDATER_PORTABLE_UNSUPPORTED");
 
-        // 位于微信源目录内的 .memotrace-portable 标记必须同样被拒绝
+        // 位于微信源目录内的 .chatfolio-portable 标记必须同样被拒绝
         let wechat_dir = temp.path().join("xwechat_files").join("acct_demo");
         must_ok(fs::create_dir_all(&wechat_dir), "创建微信源目录");
         must_ok(

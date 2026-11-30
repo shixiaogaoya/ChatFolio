@@ -7,12 +7,12 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memotrace_core_crypto::KeySet;
-use memotrace_core_db::{AccountDb, DiscoverConfig, discover_accounts};
-use memotrace_core_key::{
+use chatfolio_core_crypto::KeySet;
+use chatfolio_core_db::{AccountDb, DiscoverConfig, discover_accounts};
+use chatfolio_core_key::{
     load_and_verify_vault, read_secret_all_from_stdin, validate_account_id,
 };
-use memotrace_core_media::{
+use chatfolio_core_media::{
     AccountMediaCache, DecodeOutcome, MediaCacheCleanOptions, MediaCacheCleanScope,
     V2_HEADER_PREFIX, V2ImageKeySpec, WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat,
     decode_silk_bytes_to_wav_bytes, decode_silk_file_to_wav_file, decode_wxam_bytes_to_file,
@@ -398,11 +398,11 @@ fn decode_image_to_explicit_path(
     let (kind, plain) = if raw.starts_with(V2_HEADER_PREFIX) {
         let spec = v2_spec.ok_or_else(|| "V2 图片缺少已验真密钥".to_owned())?;
         let plain = decrypt_v2_bytes(raw, spec).map_err(|err| format!("V2 解密失败: {err}"))?;
-        (memotrace_core_media::MediaKind::V2AesImage, plain)
+        (chatfolio_core_media::MediaKind::V2AesImage, plain)
     } else {
         let (plain, _probe) =
             decrypt_v1_xor_bytes(raw).map_err(|err| format!("V1 XOR 解密失败: {err}"))?;
-        (memotrace_core_media::MediaKind::LegacyXorImage, plain)
+        (chatfolio_core_media::MediaKind::LegacyXorImage, plain)
     };
 
     if plain.starts_with(WXAM_HEADER_PREFIX) {
@@ -541,7 +541,7 @@ fn decode_single_voice_entry(
     db: &AccountDb,
     cache: Option<&AccountMediaCache>,
     idx: usize,
-    entry: &memotrace_core_db::VoiceBlobEntry,
+    entry: &chatfolio_core_db::VoiceBlobEntry,
 ) -> Result<bool, String> {
     if entry.chat_name.is_none() && entry.local_id.is_none() && entry.server_id.is_none() {
         eprintln!("  [FAIL] idx={idx} shard={}: 缺少检索标识字段", entry.shard);
@@ -898,7 +898,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn print_help() {
-    println!("用法: memotrace-cli decode-media [选项]");
+    println!("用法: chatfolio-cli decode-media [选项]");
     println!("图片解密模式:");
     println!("  --image <dat_path>       解密 V1 XOR / V2 AES / WxAM 图片容器");
     println!("  --wxid <wxid>            V2 密钥派生使用的账号 wxid");

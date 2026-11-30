@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use memotrace_core_crypto::{KeyHex, KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use chatfolio_core_crypto::{KeyHex, KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
 use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 

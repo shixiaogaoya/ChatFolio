@@ -5,16 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use memotrace_core_crypto::KeySet;
-use memotrace_core_db::{
+use chatfolio_core_crypto::KeySet;
+use chatfolio_core_db::{
     AccountBinding, AccountDb, AttachmentCategory, CardCategory, ContactInfo, ForwardedItem,
     HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord, SessionKind,
     TimelineCursor, read_account_self_avatar,
 };
-use memotrace_core_key::{
+use chatfolio_core_key::{
     VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
 };
-use memotrace_core_media::{
+use chatfolio_core_media::{
     AccountMediaCache, DecodeOutcome, EmoticonKeySpec, V2_HEADER_PREFIX, V2ImageKeySpec,
     WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat, detect_plaintext_image_format,
     find_kvcomm_statistic_files, resolve_and_verify_emoticon_key, resolve_and_verify_v2_key,
@@ -1480,13 +1480,13 @@ fn get_contact_avatar_bytes_inner(
     let Some(entry) = handle.db.read_head_image(target)? else {
         return Err(AppError::media_not_found(
             "本地头像库中未找到该联系人的头像缓存。",
-            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+            "ChatFolio 坚持纯离线只读原则，绝不联网拉取头像。",
         ));
     };
     if entry.bytes.is_empty() {
         return Err(AppError::media_not_found(
             "本地头像缓存数据为空。",
-            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+            "ChatFolio 坚持纯离线只读原则，绝不联网拉取头像。",
         ));
     }
     Ok(entry.bytes)
@@ -1546,13 +1546,13 @@ pub fn get_account_self_avatar_bytes_with_paths(
     let Some(entry) = read_account_self_avatar(&db_dir, &wxid)? else {
         return Err(AppError::media_not_found(
             "本地头像库中未找到该账号本人的头像缓存。",
-            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+            "ChatFolio 坚持纯离线只读原则，绝不联网拉取头像。",
         ));
     };
     if entry.bytes.is_empty() {
         return Err(AppError::media_not_found(
             "本地头像缓存数据为空。",
-            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+            "ChatFolio 坚持纯离线只读原则，绝不联网拉取头像。",
         ));
     }
     Ok(entry.bytes)
@@ -3066,13 +3066,13 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use memotrace_core_crypto::test_support::{
+    use chatfolio_core_crypto::test_support::{
         build_plaintext_sqlite_with_reserve, write_synthetic_encrypted_db,
     };
-    use memotrace_core_crypto::{KeyHex, OfflineV2MediaKey, SALT_SIZE};
-    use memotrace_core_db::synthetic::generate_synthetic_account;
-    use memotrace_core_key::{AccountSourceKind, save_verified_vault};
-    use memotrace_core_media::WXAM_HEADER_PREFIX;
+    use chatfolio_core_crypto::{KeyHex, OfflineV2MediaKey, SALT_SIZE};
+    use chatfolio_core_db::synthetic::generate_synthetic_account;
+    use chatfolio_core_key::{AccountSourceKind, save_verified_vault};
+    use chatfolio_core_media::WXAM_HEADER_PREFIX;
     use tempfile::TempDir;
 
     use crate::setup::{
@@ -3098,7 +3098,7 @@ mod tests {
     }
 
     fn test_paths_for(root: &Path) -> ConfigPaths {
-        let app_data_dir = root.join("MemoTrace");
+        let app_data_dir = root.join("ChatFolio");
         let default_workspace_dir = root.join("workspace");
         ConfigPaths {
             app_data_dir,
@@ -3106,7 +3106,7 @@ mod tests {
         }
     }
 
-    fn setup_synthetic_viewer_env() -> (TempDir, ConfigPaths, memotrace_core_db::synthetic::SyntheticWorkspace) {
+    fn setup_synthetic_viewer_env() -> (TempDir, ConfigPaths, chatfolio_core_db::synthetic::SyntheticWorkspace) {
         let temp = must_ok(TempDir::new(), "创建临时测试目录");
         let synth = must_ok(generate_synthetic_account(temp.path()), "生成合成账号库");
         let paths = test_paths_for(temp.path());
@@ -3129,7 +3129,7 @@ mod tests {
 
     fn save_vault_for_synthetic_account(
         workspace_dir: &Path,
-        synth: &memotrace_core_db::synthetic::SyntheticWorkspace,
+        synth: &chatfolio_core_db::synthetic::SyntheticWorkspace,
         v2_media_key: Option<OfflineV2MediaKey>,
     ) {
         let scratch = synth.root_dir.join("_vault_scratch");
@@ -3401,7 +3401,7 @@ mod tests {
 
         // 验证包含 aes_key 的 Image 原始消息映射到 ViewerMessageDto 后 JSON 绝不泄漏 aes_key
         let rich_with_aes = RichMessageRecord {
-            record: memotrace_core_db::MessageRecord {
+            record: chatfolio_core_db::MessageRecord {
                 local_id: 99,
                 server_id: 9900,
                 session_id: synth.direct_session_id.clone(),
@@ -4357,7 +4357,7 @@ mod tests {
     fn quote_mapping_sanitizes_residual_xml_and_aeskey_at_host_boundary() {
         let make_quote = |text: &str, quoted_content: &str, quoted_type: Option<i32>, record_text: &str| {
             RichMessageRecord {
-                record: memotrace_core_db::MessageRecord {
+                record: chatfolio_core_db::MessageRecord {
                     local_id: 201,
                     server_id: 900_201,
                     session_id: "wxid_synthetic_alice".to_owned(),

@@ -139,9 +139,9 @@ const TEXT_ONLY_MEDIA_OPTIONS: ExportMediaOptionsInput = {
 };
 
 const DEMO_DEFAULT_OUTPUT_DIRS: Record<ExportFormatTab, string> = {
-  html: "C:\\MemoTrace\\exports\\html-archive",
-  markdown: "C:\\MemoTrace\\exports\\markdown-archive",
-  json: "C:\\MemoTrace\\exports\\json-archive",
+  html: "C:\\ChatFolio\\exports\\html-archive",
+  markdown: "C:\\ChatFolio\\exports\\markdown-archive",
+  json: "C:\\ChatFolio\\exports\\json-archive",
 };
 
 function joinDirAndFilename(dir: string, fileName: string): string {
@@ -1750,10 +1750,10 @@ export function ExportWorkspace({
                     )}
                     placeholder={
                       formatTab === "html"
-                        ? "例如 D:\\MemoTraceExports\\2026-html"
+                        ? "例如 D:\\ChatFolioExports\\2026-html"
                         : formatTab === "markdown"
-                          ? "例如 D:\\MemoTraceExports\\2026-markdown"
-                          : "例如 D:\\MemoTraceExports\\2026-json"
+                          ? "例如 D:\\ChatFolioExports\\2026-markdown"
+                          : "例如 D:\\ChatFolioExports\\2026-json"
                     }
                     value={outputDir}
                     disabled={isExporting}

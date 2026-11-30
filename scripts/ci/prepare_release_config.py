@@ -129,7 +129,7 @@ def write_overlay_atomic(output_path: Path, overlay: dict[str, Any]) -> None:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="生成 MemoTrace 发布期 Tauri 叠加配置 JSON")
+    parser = argparse.ArgumentParser(description="生成 ChatFolio 发布期 Tauri 叠加配置 JSON")
     parser.add_argument(
         "--output",
         type=Path,

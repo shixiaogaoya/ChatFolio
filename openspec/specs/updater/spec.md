@@ -2,7 +2,7 @@
 
 ## Purpose
 
-定义 MemoTrace 桌面端基于 `tauri-plugin-updater` 的宿主独占签名更新检查、minisign 强制验签与未配置安全降级、默认关闭零请求、代理协议校验与凭据脱敏、并发取消控制，以及 Windows NSIS 安装版与免安装便携版（Portable ZIP）路径隔离和公开首发脱敏核验规则。
+定义 ChatFolio 桌面端基于 `tauri-plugin-updater` 的宿主独占签名更新检查、minisign 强制验签与未配置安全降级、默认关闭零请求、代理协议校验与凭据脱敏、并发取消控制，以及 Windows NSIS 安装版与免安装便携版（Portable ZIP）路径隔离和公开首发脱敏核验规则。
 
 ## Requirements
 
@@ -10,7 +10,7 @@
 自动更新能力必须（MUST）仅在 `src-tauri` 桌面宿主通过 `tauri-plugin-updater` 集成，`crates/core-*` 必须（MUST）保持绝对零网络依赖；基础 `src-tauri/tauri.conf.json` 必须（MUST）保持不开启 `createUpdaterArtifacts`，且严禁将任何签名私钥提交进仓库。
 
 #### Scenario: 接入更新插件后核心层仍通过零网络红线审计
-- **WHEN** 在 `src-tauri` 注册 `tauri-plugin-updater` 并运行 `python -B scripts/ci/audit_redlines.py` 与 `cargo test -p memotrace-app`
+- **WHEN** 在 `src-tauri` 注册 `tauri-plugin-updater` 并运行 `python -B scripts/ci/audit_redlines.py` 与 `cargo test -p chatfolio-app`
 - **THEN** 全部 `crates/core-*` 正常依赖树与源码均保持零网络依赖并通过红线审计，基础 `tauri.conf.json` 不含 `createUpdaterArtifacts` 且未配置更新私钥时可正常编译测试
 
 ### Requirement: Minisign 强制验签与未配置安全降级
@@ -35,21 +35,21 @@
 - **THEN** 合法代理经 `redact_proxy_url` 在 `UpdaterStatusDto.proxy_display` 与错误消息中剥离 `user:secret@` 后再返回；非法协议或缺少 host 的配置被明确拒绝且不泄露凭据
 
 ### Requirement: 便携模式安装保护与前端安全呈现
-桌面宿主必须（MUST）通过 `fs::symlink_metadata` 检测可执行文件同目录是否存在非符号链接的常规文件 `.memotrace-portable`；便携模式下必须（MUST）设置 `portable_mode = true` 与 `can_auto_install = false`，允许只读检查更新但拦截 `download_and_install_update` 并返回 `UPDATER_PORTABLE_UNSUPPORTED`；前端设置页必须（MUST）以纯文本安全展示更新说明（严禁 `dangerouslySetInnerHTML`）并在非桌面浏览器模式保持零外连本地演示。
+桌面宿主必须（MUST）通过 `fs::symlink_metadata` 检测可执行文件同目录是否存在非符号链接的常规文件 `.chatfolio-portable`；便携模式下必须（MUST）设置 `portable_mode = true` 与 `can_auto_install = false`，允许只读检查更新但拦截 `download_and_install_update` 并返回 `UPDATER_PORTABLE_UNSUPPORTED`；前端设置页必须（MUST）以纯文本安全展示更新说明（严禁 `dangerouslySetInnerHTML`）并在非桌面浏览器模式保持零外连本地演示。
 
 #### Scenario: 便携模式拦截自动安装且前端纯文本安全展示状态
-- **WHEN** 可执行同目录存在常规 `.memotrace-portable` 文件（或符号链接伪造文件）时查询状态与触发安装，并在前端 `UpdaterSection` 渲染包含 HTML 标签文本的更新说明或处于非桌面浏览器预览环境
+- **WHEN** 可执行同目录存在常规 `.chatfolio-portable` 文件（或符号链接伪造文件）时查询状态与触发安装，并在前端 `UpdaterSection` 渲染包含 HTML 标签文本的更新说明或处于非桌面浏览器预览环境
 - **THEN** 常规标记文件触发便携模式拦截安装返回 `UPDATER_PORTABLE_UNSUPPORTED`（符号链接不视为有效标记）；前端以纯文本安全展示更新说明与便携提示，浏览器演示模式零外连运行
 
 ### Requirement: 便携模式统一运行形态与程序目录路径隔离
-桌面宿主必须（MUST）通过统一模块 `src-tauri/src/portable.rs` 检测可执行同目录非符号链接常规文件 `.memotrace-portable`（且程序目录不落入微信源目录），将运行形态划分为 `installed` 与 `portable`；便携模式下 `config.rs` 必须（MUST）将 `app_data_dir` 与默认工作目录隔离至程序目录 `data/` 与 `workspace/` 而不写入 `%LOCALAPPDATA%`，`updater.rs` 必须（MUST）复用同一探测逻辑，`AppShellStatus` 必须（MUST）暴露 `runtime_mode` 供前端呈现运行形态徽标与便携手动升级指引。
+桌面宿主必须（MUST）通过统一模块 `src-tauri/src/portable.rs` 检测可执行同目录非符号链接常规文件 `.chatfolio-portable`（且程序目录不落入微信源目录），将运行形态划分为 `installed` 与 `portable`；便携模式下 `config.rs` 必须（MUST）将 `app_data_dir` 与默认工作目录隔离至程序目录 `data/` 与 `workspace/` 而不写入 `%LOCALAPPDATA%`，`updater.rs` 必须（MUST）复用同一探测逻辑，`AppShellStatus` 必须（MUST）暴露 `runtime_mode` 供前端呈现运行形态徽标与便携手动升级指引。
 
 #### Scenario: 便携标记存在时路径完全隔离至程序目录并拒绝伪造标记
-- **WHEN** 可执行同目录存在常规 `.memotrace-portable` 文件、符号链接标记文件，或目录位于微信 `xwechat_files` 源目录内部时调用路径解析与状态查询
+- **WHEN** 可执行同目录存在常规 `.chatfolio-portable` 文件、符号链接标记文件，或目录位于微信 `xwechat_files` 源目录内部时调用路径解析与状态查询
 - **THEN** 合法常规标记触发 `RuntimeMode::Portable`，配置与工作区指向 `exe_dir/data` 与 `exe_dir/workspace` 且更新器拦截自动安装；符号链接或微信源目录内标记被拒绝并回落 `Installed`
 
 ### Requirement: Windows NSIS 安装版与免安装 Portable ZIP 组装
-项目必须（MUST）在 `src-tauri/tauri.conf.json` 配置 `bundle.windows.nsis`（`currentUser`、简体中文/英文、`lzma`）且保持不含 `externalBin` 与 `createUpdaterArtifacts`；发布流水线必须（MUST）通过 `scripts/ci/prepare_release_config.py` 动态注入发布叠加配置，并通过 `scripts/ci/build_portable_zip.py` 组装包含 `MemoTrace.exe`、`ffmpeg.exe`、`.memotrace-portable`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt` 与 `README-PORTABLE.txt` 的规范 Portable ZIP。
+项目必须（MUST）在 `src-tauri/tauri.conf.json` 配置 `bundle.windows.nsis`（`currentUser`、简体中文/英文、`lzma`）且保持不含 `externalBin` 与 `createUpdaterArtifacts`；发布流水线必须（MUST）通过 `scripts/ci/prepare_release_config.py` 动态注入发布叠加配置，并通过 `scripts/ci/build_portable_zip.py` 组装包含 `ChatFolio.exe`、`ffmpeg.exe`、`.chatfolio-portable`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt` 与 `README-PORTABLE.txt` 的规范 Portable ZIP。
 
 #### Scenario: 动态生成发布叠加配置并组装合规便携包
 - **WHEN** 运行 `prepare_release_config.py`（分别覆盖仅 FFmpeg 叠加与含 minisign 公钥/HTTPS 端点叠加）及 `build_portable_zip.py`

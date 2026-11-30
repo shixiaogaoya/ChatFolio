@@ -2,11 +2,11 @@
 //!
 //! 所有返回给前端的错误码、消息与建议均经过脱敏约束，严禁输出任何密钥明文或真实个人隐私信息。
 
-use memotrace_core_crypto::CryptoError;
-use memotrace_core_db::DbError;
-use memotrace_core_export::ExportError;
-use memotrace_core_key::KeyError;
-use memotrace_core_media::MediaError;
+use chatfolio_core_crypto::CryptoError;
+use chatfolio_core_db::DbError;
+use chatfolio_core_export::ExportError;
+use chatfolio_core_key::KeyError;
+use chatfolio_core_media::MediaError;
 use serde::Serialize;
 
 /// 桌面宿主统一结构化脱敏错误 DTO（与引导向导及聊天浏览前端契约完全兼容）。
@@ -125,7 +125,7 @@ impl AppError {
         Self::new(
             "INTERNAL_TASK_ERROR",
             format!("后台任务执行异常终止: {}", detail.into()),
-            "请重试操作；若持续出现该错误，请重启 MemoTrace 桌面端。",
+            "请重试操作；若持续出现该错误，请重启 ChatFolio 桌面端。",
         )
     }
 
@@ -176,7 +176,7 @@ impl AppError {
     pub fn updater_portable_unsupported() -> Self {
         Self::new(
             "UPDATER_PORTABLE_UNSUPPORTED",
-            "当前处于便携模式（检测到 .memotrace-portable 标记），禁止自动下载并覆写本机程序。",
+            "当前处于便携模式（检测到 .chatfolio-portable 标记），禁止自动下载并覆写本机程序。",
             "请前往发布页面手动下载新版压缩包或安装包并自行覆盖升级。",
         )
     }
@@ -203,7 +203,7 @@ impl AppError {
         Self::new(
             "UPDATER_CHECK_FAILED",
             message,
-            "请检查网络连接、代理设置或稍后重试；MemoTrace 仅通过 HTTPS 与官方签名清单检查更新。",
+            "请检查网络连接、代理设置或稍后重试；ChatFolio 仅通过 HTTPS 与官方签名清单检查更新。",
         )
     }
 

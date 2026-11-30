@@ -25,8 +25,8 @@ pub use model::{
     year_month_from_timestamp,
 };
 
-use memotrace_core_db::MessageRecord;
-use memotrace_core_media::DecodeOutcome;
+use chatfolio_core_db::MessageRecord;
+use chatfolio_core_media::DecodeOutcome;
 
 /// V1 支持的离线导出格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub fn summarize_single_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memotrace_core_db::MessageKind;
+    use chatfolio_core_db::MessageKind;
 
     #[test]
     fn summarize_counts_fallback_honestly() {

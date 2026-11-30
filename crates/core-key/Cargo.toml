@@ -1,5 +1,5 @@
 [package]
-name = "memotrace-core-key"
+name = "chatfolio-core-key"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ description = "微信 4.x 只读密钥扫描、DPAPI 保险库与外部 KeyProvi
 
 [dependencies]
 goblin = "0.9"
-memotrace-core-crypto = { path = "../core-crypto" }
+chatfolio-core-crypto = { path = "../core-crypto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

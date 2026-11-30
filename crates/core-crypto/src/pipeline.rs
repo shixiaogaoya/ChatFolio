@@ -919,7 +919,7 @@ fn create_exclusive_temp_file(target: &Path, label: &str) -> Result<(PathBuf, Fi
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("memotrace");
+        .unwrap_or("chatfolio");
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

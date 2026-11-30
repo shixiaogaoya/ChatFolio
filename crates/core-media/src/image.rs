@@ -11,7 +11,7 @@ use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockDecryptMut, KeyInit};
 use ecb::Decryptor;
 use md5::{Digest as _, Md5};
-use memotrace_core_crypto::{KeySet, OfflineV2MediaKey};
+use chatfolio_core_crypto::{KeySet, OfflineV2MediaKey};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 

@@ -1,4 +1,4 @@
-//! `MemoTrace` M0 命令行探针与环境自检入口。
+//! `ChatFolio` M0 命令行探针与环境自检入口。
 
 mod cmd_decode_media;
 mod cmd_decrypt;
@@ -10,12 +10,12 @@ mod cmd_scan_key;
 use std::env;
 use std::process::ExitCode;
 
-use memotrace_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
-use memotrace_core_export::ExportFormat;
-use memotrace_core_key::{
+use chatfolio_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
+use chatfolio_core_export::ExportFormat;
+use chatfolio_core_key::{
     DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS,
 };
-use memotrace_core_media::{
+use chatfolio_core_media::{
     SILK_WAV_BITS_PER_SAMPLE, SILK_WAV_CHANNELS, SILK_WAV_SAMPLE_RATE, V2_HEADER_PREFIX,
     WXAM_HEADER_PREFIX,
 };
@@ -59,7 +59,7 @@ pub(crate) fn parse_flag_value(
 }
 
 fn print_doctor() {
-    println!("MemoTrace M0 底层探针与环境自检通过 (Windows 原生 MSVC 运行正常)");
+    println!("ChatFolio M0 底层探针与环境自检通过 (Windows 原生 MSVC 运行正常)");
     println!(
         "core-crypto : page={SQLCIPHER4_PAGE_SIZE}B, salt={SALT_SIZE}B, pbkdf2={PBKDF2_ROUNDS}, reserve={RESERVE_SIZE}B (SQLCipher 4 + WAL 合并 + 并行增量解密)"
     );
@@ -87,7 +87,7 @@ fn print_doctor() {
 }
 
 fn print_help() {
-    println!("用法: memotrace-cli <子命令> [选项]");
+    println!("用法: chatfolio-cli <子命令> [选项]");
     println!("  doctor        输出 5 个核心 crate 协议基线、红线状态与 M0 能力就绪汇总");
     println!("  decrypt       SQLCipher 4 并行增量解密、-wal 帧合并与 --dry-run 差异预检");
     println!("  scan-key      只读内存扫描 / 手动导入 / 外部 KeyProvider / DPAPI 保险库（add-key-provider）");

@@ -10,15 +10,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{AccountBinding, AccountDb};
-use memotrace_core_export::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{AccountBinding, AccountDb};
+use chatfolio_core_export::{
     ExportAccountSource, ExportProgress, HtmlExportReport, HtmlExportRequest, HtmlThemeDefault,
     JsonExportReport, JsonExportRequest, MarkdownExportReport, MarkdownExportRequest,
     MediaExportOptions, export_accounts_html, export_accounts_json, export_accounts_markdown,
 };
-use memotrace_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
-use memotrace_core_media::{AccountMediaCache, V2ImageKeySpec};
+use chatfolio_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
+use chatfolio_core_media::{AccountMediaCache, V2ImageKeySpec};
 
 use crate::parse_flag_value;
 
@@ -374,7 +374,7 @@ fn open_synthetic_export_source(synth_base: &Path) -> Result<(ExportAccountSourc
 
 fn run_demo_html(args: &[String]) -> Result<(), String> {
     let parsed = parse_demo_args(args)?;
-    let temp_guard = create_exclusive_temp_dir("memotrace_export_demo")?;
+    let temp_guard = create_exclusive_temp_dir("chatfolio_export_demo")?;
     let temp_root = temp_guard.path().to_path_buf();
     let synth_base = temp_root.join("synthetic_ws");
     let (source, _) = open_synthetic_export_source(&synth_base)?;
@@ -418,7 +418,7 @@ fn run_demo_html(args: &[String]) -> Result<(), String> {
 
 fn run_demo(args: &[String]) -> Result<(), String> {
     let parsed = parse_demo_args(args)?;
-    let temp_guard = create_exclusive_temp_dir("memotrace_export_full_demo")?;
+    let temp_guard = create_exclusive_temp_dir("chatfolio_export_full_demo")?;
     let temp_root = temp_guard.path().to_path_buf();
     let synth_base = temp_root.join("synthetic_ws");
     let (source, direct_id) = open_synthetic_export_source(&synth_base)?;
@@ -582,7 +582,7 @@ fn verify_demo_html_output(
     let manifest_path = out_dir.join("data").join("manifest.js");
     let manifest_js = fs::read_to_string(&manifest_path)
         .map_err(|err| format!("读取导出 manifest.js 失败: {err}"))?;
-    if !manifest_js.starts_with("window.__MEMOTRACE_REGISTER_MANIFEST__(") {
+    if !manifest_js.starts_with("window.__CHATFOLIO_REGISTER_MANIFEST__(") {
         return Err("manifest.js 缺少 JSONP 注册回调".to_owned());
     }
 
@@ -594,7 +594,7 @@ fn verify_demo_html_output(
     for chunk in chunk_files {
         let content = fs::read_to_string(&chunk)
             .map_err(|err| format!("读取分片 {} 失败: {err}", chunk.display()))?;
-        if !content.starts_with("window.__MEMOTRACE_REGISTER_CHUNK__(") {
+        if !content.starts_with("window.__CHATFOLIO_REGISTER_CHUNK__(") {
             return Err(format!("分片 {} 缺少 JSONP 注册回调", chunk.display()));
         }
         assert_no_aes_key_leak(&content, &chunk)?;
@@ -1010,7 +1010,7 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
 }
 
 pub fn print_help() {
-    println!("用法: memotrace-cli export <子命令> [选项]");
+    println!("用法: chatfolio-cli export <子命令> [选项]");
     println!("  html       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media] [--theme system|light|dark] [--ffmpeg <path>] [--source-dir <dir>]");
     println!("  markdown   --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media] [--ffmpeg <path>] [--source-dir <dir>]");
     println!("  json       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--cursor <file>] [--cursor-out <file>] [--no-media] [--ffmpeg <path>] [--source-dir <dir>]");

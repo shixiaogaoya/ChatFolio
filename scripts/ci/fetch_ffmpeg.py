@@ -302,7 +302,7 @@ def _download_archive_streaming(url: str, dest_dir: Path, expected_sha256: str) 
     opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "MemoTrace-CI-FFmpeg-Fetcher/1.0"},
+        headers={"User-Agent": "ChatFolio-CI-FFmpeg-Fetcher/1.0"},
     )
     digest = hashlib.sha256()
     total_bytes = 0
@@ -638,7 +638,7 @@ def fetch_and_install_ffmpeg(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="MemoTrace CI 构建期 LGPL FFmpeg 清单校验与安全获取工具"
+        description="ChatFolio CI 构建期 LGPL FFmpeg 清单校验与安全获取工具"
     )
     parser.add_argument(
         "--manifest",

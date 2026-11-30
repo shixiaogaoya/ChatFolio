@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use memotrace_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
-use memotrace_core_db::{ContactInfo, MAX_FORWARD_DEPTH, ZSTD_MAGIC};
-use memotrace_core_export::ExportFormat;
-use memotrace_core_key::{
+use chatfolio_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
+use chatfolio_core_db::{ContactInfo, MAX_FORWARD_DEPTH, ZSTD_MAGIC};
+use chatfolio_core_export::ExportFormat;
+use chatfolio_core_key::{
     DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS, ScanControl,
 };
-use memotrace_core_media::{
+use chatfolio_core_media::{
     SILK_WAV_BITS_PER_SAMPLE, SILK_WAV_CHANNELS, SILK_WAV_SAMPLE_RATE, V2_HEADER_PREFIX,
     WXAM_HEADER_PREFIX,
 };
@@ -141,35 +141,35 @@ fn collect_core_capabilities() -> Vec<CoreCapabilityStatus> {
 
     vec![
         CoreCapabilityStatus {
-            module: "memotrace-core-crypto".to_owned(),
+            module: "chatfolio-core-crypto".to_owned(),
             status: "ready".to_owned(),
             detail: format!(
                 "SQLCipher 4 页 {SQLCIPHER4_PAGE_SIZE}B / 盐 {SALT_SIZE}B / PBKDF2 {PBKDF2_ROUNDS} / 保留区 {RESERVE_SIZE}B"
             ),
         },
         CoreCapabilityStatus {
-            module: "memotrace-core-key".to_owned(),
+            module: "chatfolio-core-key".to_owned(),
             status: "ready".to_owned(),
             detail: format!(
                 "最小只读权限 0x{MIN_PROCESS_READ_ACCESS:04x} / Provider 协议 v{KEY_REQUEST_SCHEMA_VERSION} / 超时 {DEFAULT_PROVIDER_TIMEOUT_SEC}s"
             ),
         },
         CoreCapabilityStatus {
-            module: "memotrace-core-db".to_owned(),
+            module: "chatfolio-core-db".to_owned(),
             status: "ready".to_owned(),
             detail: format!(
                 "SQLite 只读连接 / Zstd 魔数 {ZSTD_MAGIC:02x?} / 合并转发最大深度 {MAX_FORWARD_DEPTH}"
             ),
         },
         CoreCapabilityStatus {
-            module: "memotrace-core-media".to_owned(),
+            module: "chatfolio-core-media".to_owned(),
             status: "ready".to_owned(),
             detail: format!(
                 "V2={V2_HEADER_PREFIX:02x?} / WxAM={WXAM_HEADER_PREFIX:02x?} / SILK={SILK_WAV_SAMPLE_RATE}Hz {SILK_WAV_BITS_PER_SAMPLE}bit {SILK_WAV_CHANNELS}ch"
             ),
         },
         CoreCapabilityStatus {
-            module: "memotrace-core-export".to_owned(),
+            module: "chatfolio-core-export".to_owned(),
             status: "ready".to_owned(),
             detail: format!("支持离线导出格式：{export_formats}"),
         },
@@ -225,7 +225,7 @@ pub fn get_default_workspace_dir() -> Result<String, String> {
     config::get_default_workspace_dir()
 }
 
-/// 返回系统下载目录下的默认导出目录（`<Downloads>\MemoTrace-Export`），不提前创建目录。
+/// 返回系统下载目录下的默认导出目录（`<Downloads>\ChatFolio-Export`），不提前创建目录。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn get_default_export_dir(app: tauri::AppHandle) -> Result<String, AppError> {
@@ -237,7 +237,7 @@ pub fn get_default_export_dir(app: tauri::AppHandle) -> Result<String, AppError>
         )
     })?;
     Ok(download_dir
-        .join("MemoTrace-Export")
+        .join("ChatFolio-Export")
         .to_string_lossy()
         .into_owned())
 }
@@ -298,7 +298,7 @@ pub async fn scan_account_key(
         let active_guard = slot_guard;
         let cancel_flag = Arc::clone(&active_guard.flag);
         let emitter_handle = app_handle.clone();
-        let on_progress = move |progress: memotrace_core_key::ScanProgress| {
+        let on_progress = move |progress: chatfolio_core_key::ScanProgress| {
             let dto = ScanProgressDto::from(progress);
             let _ = emitter_handle.emit("setup:scan-progress", &dto);
         };
@@ -782,11 +782,11 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "memotrace-core-crypto",
-                "memotrace-core-key",
-                "memotrace-core-db",
-                "memotrace-core-media",
-                "memotrace-core-export",
+                "chatfolio-core-crypto",
+                "chatfolio-core-key",
+                "chatfolio-core-db",
+                "chatfolio-core-media",
+                "chatfolio-core-export",
             ]
         );
         assert!(caps.iter().all(|item| item.status == "ready" && !item.detail.is_empty()));
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn app_shell_status_reflects_ffmpeg_source_and_availability_consistently() {
         let temp = must_ok(TempDir::new(), "创建临时目录");
-        let app_data_dir = temp.path().join("MemoTrace");
+        let app_data_dir = temp.path().join("ChatFolio");
         let default_workspace_dir = app_data_dir.join("workspace");
         let paths = config::ConfigPaths {
             app_data_dir,

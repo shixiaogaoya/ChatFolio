@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{
     AccountDb, AttachmentCategory, CardCategory, DiscoverConfig, MAX_FORWARD_DEPTH, MessageCursor,
     MessageKind, MessageRecord, ParsedContent, SourceKind, discover_accounts, open_offline_source,
     open_readonly_sqlite, parse_message_payload,
@@ -392,7 +392,7 @@ fn scan_db_dir_ignores_fts_and_resource_auxiliary_dbs() -> Result<(), Box<dyn st
         fs::copy(db_dir.join("message_0.db"), db_dir.join(extra))?;
     }
 
-    let inv = memotrace_core_db::scan_account_db_dir(db_dir)?;
+    let inv = chatfolio_core_db::scan_account_db_dir(db_dir)?;
     let msg_names: Vec<&str> = inv.message_shards.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         msg_names,
@@ -617,7 +617,7 @@ fn incremental_cursor_picks_up_new_rows_written_to_earlier_shard_tables()
     let empty_next = db.read_messages_after_cursor(delta.next_cursor.as_ref(), 10)?;
     assert_eq!(
         empty_next.messages,
-        [] as [memotrace_core_db::RichMessageRecord; 0]
+        [] as [chatfolio_core_db::RichMessageRecord; 0]
     );
     Ok(())
 }
@@ -761,7 +761,7 @@ fn hardlink_md5_pushdown_returns_multi_candidates_and_supports_case_and_blob()
     // 空白 MD5 返回空
     assert_eq!(
         db.resolve_hardlinks_by_md5("   ")?,
-        [] as [memotrace_core_db::HardlinkAttachment; 0]
+        [] as [chatfolio_core_db::HardlinkAttachment; 0]
     );
     assert_eq!(db.resolve_hardlink_by_md5("")?, None);
 
@@ -932,7 +932,7 @@ fn session_last_message_preview_supports_summary_digest_missing_column_and_serde
 -> Result<(), Box<dyn std::error::Error>> {
     // 1. JSON 向后兼容：旧版无 last_message_preview 字段反序列化为 None
     let legacy_json = r#"{"session_id":"wxid_synthetic_alice","title":"Alice","is_group":false,"last_timestamp":1764317200}"#;
-    let parsed: memotrace_core_db::ChatSession = serde_json::from_str(legacy_json)?;
+    let parsed: chatfolio_core_db::ChatSession = serde_json::from_str(legacy_json)?;
     assert_eq!(parsed.last_message_preview, None);
 
     // 2. 合成库默认包含 summary 列
@@ -1433,7 +1433,7 @@ fn non_message_msg_prefixed_aux_table_does_not_break_cursor_reads()
 #[test]
 fn list_sessions_filters_placeholders_and_marks_folded_groups()
 -> Result<(), Box<dyn std::error::Error>> {
-    use memotrace_core_db::CONTACT_FLAG_FOLDED;
+    use chatfolio_core_db::CONTACT_FLAG_FOLDED;
 
     let tmp = tempdir()?;
     let db_dir = tmp.path().join("with_flag");
@@ -1519,7 +1519,7 @@ fn list_sessions_filters_placeholders_and_marks_folded_groups()
 #[test]
 fn biz_message_shards_biz_info_classification_and_self_identity_work()
 -> Result<(), Box<dyn std::error::Error>> {
-    use memotrace_core_db::{
+    use chatfolio_core_db::{
         SessionKind, read_account_self_avatar, read_account_self_identity,
     };
 

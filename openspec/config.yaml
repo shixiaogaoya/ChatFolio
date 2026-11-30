@@ -2,7 +2,7 @@ schema: spec-driven
 
 context: |
   Language: zh-CN
-  项目：MemoTrace 社区开源重写版（Windows 10/11 + 微信 4.x，Tauri v2 + Rust Workspace + React/TS/Tailwind/shadcn/ui）。
+  项目：ChatFolio 社区开源重写版（Windows 10/11 + 微信 4.x，Tauri v2 + Rust Workspace + React/TS/Tailwind/shadcn/ui）。
   命名规范：OpenSpec 变更目录名严格采用 <init|add|fix|refactor>-<1~2词> 小切片英文 kebab-case 命名（例如 add-db-decrypt、add-key-provider、init-tauri-shell、fix-wxam-header）；禁止把整个大阶段堆进单个变更。
   语言规范：所有 OpenSpec 文档标题与正文一律使用精简中文；为兼容 OpenSpec 严格校验，spec.md 中的结构关键字（## Purpose、## ADDED Requirements、### Requirement:、#### Scenario:、**WHEN**、**THEN**、MUST/SHALL）保持规范写法，并在 openspec/README.md 维护对照表。
   红线：

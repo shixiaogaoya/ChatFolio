@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use memotrace_core_crypto::{KeyHex, KeySet, OfflineV2MediaKey};
-use memotrace_core_db::{DiscoverConfig, discover_accounts};
-use memotrace_core_key::{
+use chatfolio_core_crypto::{KeyHex, KeySet, OfflineV2MediaKey};
+use chatfolio_core_db::{DiscoverConfig, discover_accounts};
+use chatfolio_core_key::{
     AccountSourceKind, ExternalKeyProvider, KeyError, KeyProvider, KeyRequest, ManualKeyProvider,
     ReadOnlyMemoryScanner, VaultMetadata, VerifiedKeySetReport, discover_providers,
     load_and_verify_vault, read_secret_all_from_stdin, read_secret_line_from_stdin,
@@ -370,7 +370,7 @@ fn print_keyset_summary(key_set: &KeySet, report: &VerifiedKeySetReport) {
 }
 
 pub fn print_help() {
-    println!("用法: memotrace-cli scan-key [选项]");
+    println!("用法: chatfolio-cli scan-key [选项]");
     println!("  --db-storage <dir>       目标账号 db_storage 目录（省略时尝试只读自动探测）");
     println!("  --manual-key-stdin       通过无回显终端/标准输入导入 64 位十六进制主密钥并强制逐库验真");
     println!("  --keyset-stdin           通过无回显终端/标准输入导入 KeySet JSON 并强制逐库验真");

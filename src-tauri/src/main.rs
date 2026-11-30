@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    memotrace_app_lib::run();
+    chatfolio_app_lib::run();
 }

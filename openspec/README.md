@@ -1,6 +1,6 @@
 # OpenSpec 规范索引
 
-本目录采用 **OpenSpec** 管理 MemoTrace（Tauri v2 + Rust 社区重写版）的需求基线与小切片增量演进。
+本目录采用 **OpenSpec** 管理 ChatFolio（Tauri v2 + Rust 社区重写版）的需求基线与小切片增量演进。
 
 ## 变更命名规范
 
@@ -18,7 +18,7 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 与 M0–M4 全部 17 个规划/修复切片均已完成本地门禁验收并归档至 `openspec/specs/`（其中需真实微信 4.x 真机环境或真实 GitHub Actions 打包发布的验收项均在各自归档 `tasks.md` 中如实保留 `[ ]` 留痕）。
+> 说明：6-crate Cargo Workspace 与 M0–M4 全部 18 个规划/修复切片均已完成本地门禁验收并归档至 `openspec/specs/`（其中需真实微信 4.x 真机环境或真实 GitHub Actions 打包发布的验收项均在各自归档 `tasks.md` 中如实保留 `[ ]` 留痕）。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |

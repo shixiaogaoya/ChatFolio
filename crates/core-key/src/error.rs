@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use memotrace_core_crypto::CryptoError;
+use chatfolio_core_crypto::CryptoError;
 
 /// `core-key` 统一错误类型，附带结构化诊断码且保证不回显明文密钥。
 #[derive(Debug, Clone, PartialEq, Eq)]

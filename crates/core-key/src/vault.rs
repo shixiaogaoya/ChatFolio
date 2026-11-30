@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use memotrace_core_crypto::{KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use chatfolio_core_crypto::{KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -406,7 +406,7 @@ pub fn remove_vault(workspace_dir: &Path, account_id: &str) -> Result<bool, KeyE
 }
 
 fn account_entropy(account_id: &str) -> Vec<u8> {
-    format!("memotrace:vault:v1:{account_id}").into_bytes()
+    format!("chatfolio:vault:v1:{account_id}").into_bytes()
 }
 
 fn build_keyset_json_from_vault(parsed: &VaultPayloadSerDe) -> Result<Zeroizing<String>, KeyError> {

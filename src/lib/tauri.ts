@@ -37,7 +37,7 @@ import {
 } from "@/lib/syntheticViewerDemo";
 
 export type ThemePreference = "system" | "light" | "dark";
-export type ThemePreset = "anthropic" | "neutral" | "sage" | "slate";
+export type ThemePreset = "warm" | "neutral" | "sage" | "slate";
 export type FontPreference = "auto" | "sans" | "serif";
 export type RadiusPreference = "auto" | "none" | "sm" | "md" | "lg";
 export type DensityPreference = "compact" | "default" | "comfortable";
@@ -93,9 +93,14 @@ export function normalizeGlobalConfigAppearance(
     "theme" | "theme_preset" | "font_family" | "ui_radius" | "ui_density"
   >
 > {
+  const rawPreset = cfg.theme_preset as string | undefined;
+  const themePreset: ThemePreset =
+    rawPreset === "neutral" || rawPreset === "sage" || rawPreset === "slate"
+      ? rawPreset
+      : "warm";
   return {
     theme: cfg.theme ?? "system",
-    theme_preset: cfg.theme_preset ?? "anthropic",
+    theme_preset: themePreset,
     font_family: cfg.font_family ?? "auto",
     ui_radius: cfg.ui_radius ?? "auto",
     ui_density: cfg.ui_density ?? "default",
@@ -761,8 +766,8 @@ export function sniffImageMime(bytes: ArrayBuffer | Uint8Array): string {
 // 既有壳层与引导向导演示数据
 // ---------------------------------------------------------------------------
 
-const DEMO_WORKSPACE_DIR = "C:\\MemoTrace\\workspace";
-const DEMO_CONFIG_PATH = "C:\\MemoTrace\\workspace\\config.json";
+const DEMO_WORKSPACE_DIR = "C:\\ChatFolio\\workspace";
+const DEMO_CONFIG_PATH = "C:\\ChatFolio\\workspace\\config.json";
 
 const DEMO_SHELL_STATUS: AppShellStatus = {
   app_version: "0.1.0",
@@ -808,7 +813,7 @@ const DEMO_GLOBAL_CONFIG: GlobalConfig = {
   update_check_enabled: false,
   proxy_url: null,
   theme: "system",
-  theme_preset: "anthropic",
+  theme_preset: "warm",
   font_family: "auto",
   ui_radius: "auto",
   ui_density: "default",
@@ -821,12 +826,12 @@ const DEMO_SETUP_ACCOUNTS: SetupAccountItem[] = [
     wxid: "wxid_synthetic_demo_01",
     display_name: "林安（演示账号）",
     nick_name: "林安（演示账号）",
-    alias: "memotrace_demo",
+    alias: "chatfolio_demo",
     has_avatar: true,
     source_kind: "auto_default",
-    source_account_dir: "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_01",
+    source_account_dir: "C:\\ChatFolio\\demo-source\\wxid_synthetic_demo_01",
     db_storage_dir:
-      "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_01\\db_storage",
+      "C:\\ChatFolio\\demo-source\\wxid_synthetic_demo_01\\db_storage",
     has_source_db_storage: true,
     has_vault: true,
     has_decrypted_db: true,
@@ -842,9 +847,9 @@ const DEMO_SETUP_ACCOUNTS: SetupAccountItem[] = [
     alias: null,
     has_avatar: false,
     source_kind: "auto_config",
-    source_account_dir: "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_02",
+    source_account_dir: "C:\\ChatFolio\\demo-source\\wxid_synthetic_demo_02",
     db_storage_dir:
-      "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_02\\db_storage",
+      "C:\\ChatFolio\\demo-source\\wxid_synthetic_demo_02\\db_storage",
     has_source_db_storage: true,
     has_vault: false,
     has_decrypted_db: false,
@@ -889,7 +894,7 @@ function createDemoHostRequiredError(actionLabel: string): AppError {
   return {
     code: "DESKTOP_HOST_REQUIRED",
     message: `当前处于纯浏览器只读演示模式，无法执行「${actionLabel}」。`,
-    hint: "请通过 `npm run tauri dev` 或打包后的 MemoTrace 桌面客户端启动，再执行本地扫 Key、DPAPI 保险库写入或只读解密。",
+    hint: "请通过 `npm run tauri dev` 或打包后的 ChatFolio 桌面客户端启动，再执行本地扫 Key、DPAPI 保险库写入或只读解密。",
   };
 }
 

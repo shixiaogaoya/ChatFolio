@@ -1,6 +1,6 @@
-//! `add-release-bundle` 便携模式检测（`.memotrace-portable`）与运行期路径隔离。
+//! `add-release-bundle` 便携模式检测（`.chatfolio-portable`）与运行期路径隔离。
 //!
-//! 当可执行文件同目录存在常规文件 `.memotrace-portable`（拒绝目录、符号链接及微信源目录内路径）时，
+//! 当可执行文件同目录存在常规文件 `.chatfolio-portable`（拒绝目录、符号链接及微信源目录内路径）时，
 //! 应用切换为 `RuntimeMode::Portable`，将 `bootstrap.json` 与默认工作区完全隔离在程序同级的
 //! `data/` 与 `workspace/` 目录，不触碰系统 `%LOCALAPPDATA%`。
 
@@ -13,7 +13,7 @@ use crate::config::{self, ConfigPaths};
 use crate::ffmpeg;
 
 /// 便携模式标记文件名（仅接受宿主可执行文件同目录的常规文件）。
-pub const PORTABLE_MARKER_FILE: &str = ".memotrace-portable";
+pub const PORTABLE_MARKER_FILE: &str = ".chatfolio-portable";
 
 /// 应用当前运行形态（安装版或便携版）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -33,7 +33,7 @@ pub fn detect_runtime_mode() -> RuntimeMode {
 
 /// 在指定宿主目录中检测运行形态：
 /// - `exe_dir` 必须非空、存在，且自身及其规范化路径均不落入微信源目录（`xwechat_files` / `db_storage`）；
-/// - `<exe_dir>/.memotrace-portable` 必须存在且经 `fs::symlink_metadata` 确认为常规文件（拒绝符号链接与目录）。
+/// - `<exe_dir>/.chatfolio-portable` 必须存在且经 `fs::symlink_metadata` 确认为常规文件（拒绝符号链接与目录）。
 #[must_use]
 pub fn detect_runtime_mode_in_dir(exe_dir: Option<&Path>) -> RuntimeMode {
     let Some(dir) = exe_dir.filter(|p| !p.as_os_str().is_empty()) else {
@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn detects_portable_only_for_regular_marker_file_outside_wechat_source() {
         let temp = must_ok(TempDir::new(), "创建临时目录");
-        let exe_dir = temp.path().join("MemoTracePortable");
+        let exe_dir = temp.path().join("ChatFolioPortable");
         must_ok(fs::create_dir_all(&exe_dir), "创建便携宿主目录");
 
         assert_eq!(detect_runtime_mode_in_dir(None), RuntimeMode::Installed);
@@ -178,7 +178,7 @@ mod tests {
             assert_eq!(
                 detect_runtime_mode_in_dir(Some(&exe_dir)),
                 RuntimeMode::Installed,
-                "符号链接 .memotrace-portable 必须被拒绝"
+                "符号链接 .chatfolio-portable 必须被拒绝"
             );
             must_ok(fs::remove_file(&marker), "清理符号链接标记");
         }

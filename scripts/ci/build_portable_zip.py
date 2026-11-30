@@ -3,7 +3,7 @@
 
 仅依赖 Python 3 标准库：
 - 组装根目录必需文件：
-  `MemoTrace.exe`、`ffmpeg.exe`、`.memotrace-portable`、`LICENSE`、
+  `ChatFolio.exe`、`ffmpeg.exe`、`.chatfolio-portable`、`LICENSE`、
   `THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt`、`README-PORTABLE.txt`。
 - 拒绝符号链接源文件、空文件、隐私扩展名/目录及文本中的真实 wxid / 私钥泄露。
 - 通过临时文件写入并原子替换目标 ZIP，任意失败立即清理临时文件。
@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_redlines as redlines  # noqa: E402
 
 
-PORTABLE_MARKER_NAME = ".memotrace-portable"
+PORTABLE_MARKER_NAME = ".chatfolio-portable"
 PORTABLE_README_NAME = "README-PORTABLE.txt"
 FFMPEG_NOTICE_NAME = "THIRD_PARTY_FFMPEG_LGPL.txt"
 
@@ -74,24 +74,24 @@ def _scan_text_for_privacy(content: str, label: str) -> None:
 def _render_portable_readme(version: str) -> str:
     ver_label = version.strip() or "unknown"
     return (
-        f"MemoTrace Portable ({ver_label})\n"
+        f"ChatFolio Portable ({ver_label})\n"
         "========================================\n"
         "\n"
         "1. 便携模式说明\n"
-        "   - 本目录包含 `.memotrace-portable` 标记文件，程序启动后会自动进入便携模式。\n"
+        "   - 本目录包含 `.chatfolio-portable` 标记文件，程序启动后会自动进入便携模式。\n"
         "   - 所有本地配置与工作目录数据统一保存在当前程序目录下的 `data/` 与 `workspace/`，\n"
         "     不会写入系统 `%LOCALAPPDATA%` 目录。\n"
         "   - 程序对微信 `xwechat_files` 原目录全程保持严格只读，且禁止将本便携目录放在\n"
         "     微信 `xwechat_files` 或 `db_storage` 源目录内部。\n"
         "\n"
         "2. 随包内置组件\n"
-        "   - `MemoTrace.exe`：主程序。\n"
+        "   - `ChatFolio.exe`：主程序。\n"
         "   - `ffmpeg.exe`：CI 构建期校验注入的 LGPL 静态版 FFmpeg，用于离线解帧 WxAM 原图。\n"
         "   - `LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt`：开源与第三方合规声明。\n"
         "\n"
         "3. 便携版升级方式\n"
         "   - 便携版支持在设置页检查新版本，但为保护本地目录结构与数据隔离，不执行自动就地覆盖安装。\n"
-        "   - 升级时请关闭 MemoTrace，下载新版 Portable ZIP 后仅覆盖程序与声明文件，保留现有 `data/` 与 `workspace/`。\n"
+        "   - 升级时请关闭 ChatFolio，下载新版 Portable ZIP 后仅覆盖程序与声明文件，保留现有 `data/` 与 `workspace/`。\n"
     )
 
 
@@ -112,7 +112,7 @@ def build_portable_zip(
     if output_zip.suffix.lower() != ".zip":
         raise PortableBuildError(f"输出文件必须以 `.zip` 结尾：{output_zip}")
 
-    _validate_regular_non_empty_file(app_exe, "主程序 MemoTrace.exe")
+    _validate_regular_non_empty_file(app_exe, "主程序 ChatFolio.exe")
     _validate_regular_non_empty_file(ffmpeg_exe, "FFmpeg sidecar 可执行文件")
     _validate_regular_non_empty_file(license_file, "LICENSE 文件")
     _validate_regular_non_empty_file(third_party_notices, "THIRD_PARTY_NOTICES.md")
@@ -121,7 +121,7 @@ def build_portable_zip(
     license_text = license_file.read_text(encoding="utf-8")
     notices_text = third_party_notices.read_text(encoding="utf-8")
     ffmpeg_notice_text = ffmpeg_notice.read_text(encoding="utf-8")
-    marker_text = "MemoTrace Portable Mode Marker\n"
+    marker_text = "ChatFolio Portable Mode Marker\n"
     readme_text = _render_portable_readme(version)
 
     _scan_text_for_privacy(license_text, "LICENSE")
@@ -133,7 +133,7 @@ def build_portable_zip(
     tmp_zip = output_zip.parent / f".portable-{os.getpid()}-{secrets.token_hex(6)}.zip.tmp"
 
     file_entries: tuple[tuple[str, Path], ...] = (
-        ("MemoTrace.exe", app_exe),
+        ("ChatFolio.exe", app_exe),
         ("ffmpeg.exe", ffmpeg_exe),
     )
     text_entries: tuple[tuple[str, str], ...] = (
@@ -172,7 +172,7 @@ def build_portable_zip(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     repo_root = _default_repo_root()
-    parser = argparse.ArgumentParser(description="组装 MemoTrace Windows Portable ZIP")
+    parser = argparse.ArgumentParser(description="组装 ChatFolio Windows Portable ZIP")
     parser.add_argument("--app-exe", type=Path, required=True, help="编译产物主程序 .exe 路径")
     parser.add_argument(
         "--ffmpeg-exe",

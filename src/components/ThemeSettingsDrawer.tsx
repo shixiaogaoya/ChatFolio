@@ -35,8 +35,8 @@ export const THEME_PRESET_OPTIONS: {
   primaryDot: string;
 }[] = [
   {
-    id: "anthropic",
-    label: "Anthropic",
+    id: "warm",
+    label: "暖纸陶土",
     swatch: "linear-gradient(135deg, #FAF9F5 0%, #F0D9CE 50%, #C96442 100%)",
     bgPreview: "#FAF9F5",
     primaryDot: "#C96442",

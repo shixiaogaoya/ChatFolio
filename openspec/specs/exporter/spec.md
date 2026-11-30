@@ -7,11 +7,11 @@
 ## Requirements
 
 ### Requirement: 纯 file:// 协议按月 JSONP 分片 HTML 架构与零外部依赖
-导出引擎必须（MUST）生成完全离线自包含的 HTML 归档目录（零 HTTP/localhost 服务依赖、零外部 CDN/脚本/字体/样式表请求），兼容 Chrome、Edge 与 Firefox 的 `file://` 双击直开模式；`<output_dir>/index.html` 必须（MUST）初始加载 `data/manifest.js`（调用 `window.__MEMOTRACE_REGISTER_MANIFEST__`），并在切换账号、会话或自然月（`YYYY-MM`）时动态插入 `<script src="data/accounts/<safe_acc>/sessions/<session_hash>/<YYYY-MM>.js">`（调用 `window.__MEMOTRACE_REGISTER_CHUNK__`）按需注册分片消息数据，其中 `<safe_acc>` 与 `<session_hash>` 必须（MUST）为安全无非法字符的路径片段。
+导出引擎必须（MUST）生成完全离线自包含的 HTML 归档目录（零 HTTP/localhost 服务依赖、零外部 CDN/脚本/字体/样式表请求），兼容 Chrome、Edge 与 Firefox 的 `file://` 双击直开模式；`<output_dir>/index.html` 必须（MUST）初始加载 `data/manifest.js`（调用 `window.__CHATFOLIO_REGISTER_MANIFEST__`），并在切换账号、会话或自然月（`YYYY-MM`）时动态插入 `<script src="data/accounts/<safe_acc>/sessions/<session_hash>/<YYYY-MM>.js">`（调用 `window.__CHATFOLIO_REGISTER_CHUNK__`）按需注册分片消息数据，其中 `<safe_acc>` 与 `<session_hash>` 必须（MUST）为安全无非法字符的路径片段。
 
 #### Scenario: 双击 file:// index.html 按账号、会话与月份动态加载 JSONP 分片
 - **WHEN** 用户在不启动任何本地 HTTP 服务器的环境下，使用 Chrome/Edge/Firefox 通过 `file://` 协议打开导出的 `<output_dir>/index.html` 并切换账号、会话与自然月
-- **THEN** 页面首先加载 `data/manifest.js` 注册账号与会话月度索引，切换目标时动态插入对应 `data/accounts/<safe_acc>/sessions/<session_hash>/<YYYY-MM>.js` 经 `window.__MEMOTRACE_REGISTER_CHUNK__` 完成渲染，全程无任何网络或外部 CDN 请求
+- **THEN** 页面首先加载 `data/manifest.js` 注册账号与会话月度索引，切换目标时动态插入对应 `data/accounts/<safe_acc>/sessions/<session_hash>/<YYYY-MM>.js` 经 `window.__CHATFOLIO_REGISTER_CHUNK__` 完成渲染，全程无任何网络或外部 CDN 请求
 
 ### Requirement: JSONP 注入防护、安全 DOM 渲染与敏感字段剥离
 导出引擎在生成 `manifest.js` 与各 `<YYYY-MM>.js` JSONP 脚本时必须（MUST）严格转义 `</` 为 `<\/`、`<!--` 为 `<\!--` 以及 `\u2028` / `\u2029` 分隔符以防止 `<script>` 闭合与语法破坏；静态模板内建原生 JavaScript 必须（MUST）全程使用 `textContent` 与受控安全 DOM API 渲染所有消息、联系人、文件名与卡片字段，严禁使用 `innerHTML` 拼接用户消息内容；消息序列化前必须（MUST）彻底剥离 `aes_key` 与 `Quote` 原始 XML 敏感属性。
@@ -41,11 +41,11 @@
 - **WHEN** 传入指向 `xwechat_files` 或 `accounts/<id>/db` 的 `<output_dir>`，或以多账号/时间区间/取消令牌执行导出并调用 `summarize_single_record`
 - **THEN** 重叠输出路径被立即拒绝且不写入任何文件；合法路径按账号/会话/时间区间精确过滤并在收到取消信号后安全退出；既有 `ExportFormat`、`ExportCursor`、`ExportSummary` 与 `summarize_single_record` 编译和语义保持完全兼容
 
-### Requirement: memotrace-cli 离线 HTML 导出与合成演示子命令
+### Requirement: chatfolio-cli 离线 HTML 导出与合成演示子命令
 `crates/cli` 必须（MUST）新增 `export html`（支持 `--workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media]`）与 `export demo-html` 子命令，严格只读工作区与源目录并在命令行输出脱敏导出统计汇总；`export demo-html` 必须（MUST）使用 `wxid_synthetic_*` 代码合成样本生成可双击直开的演示归档而不依赖真实微信数据。
 
 #### Scenario: 通过 CLI 导出工作区账号与运行 demo-html 合成归档
-- **WHEN** 执行 `memotrace-cli export html --workspace <dir> --account all --out <out> --no-media` 或 `memotrace-cli export demo-html --out <demo_out>`
+- **WHEN** 执行 `chatfolio-cli export html --workspace <dir> --account all --out <out> --no-media` 或 `chatfolio-cli export demo-html --out <demo_out>`
 - **THEN** 命令分别基于指定工作区账号或纯代码合成账号输出完整 `index.html`、`data/manifest.js` 与按月分片 `.js` 文件，且不修改工作区或微信源目录并打印脱敏统计报告
 
 ### Requirement: 桌面端 ExportState 互斥调度、锁协同、密钥擦除与 IPC 命令
@@ -97,11 +97,11 @@
 - **WHEN** 将 `output_dir` 或 `cursor_out_path` 指向受保护的 `xwechat_files` 或 `accounts/<id>/db` 目录，或在增量导出期间触发取消令牌
 - **THEN** 路径冲突请求立即被拒绝且不修改磁盘；导出取消时返回 `cancelled = true` 并不覆盖已有 `cursor.json` 水位
 
-### Requirement: memotrace-cli Markdown、游标 JSON 与端到端 Demo 子命令
-`crates/cli` 必须（MUST）在 `export` 子命令下新增 `markdown`、`json`（支持 `--cursor <file>` 与 `--cursor-out <file>`）与 `demo` 子命令；`markdown` 与 `json` 必须（MUST）严格只读工作区并输出脱敏统计摘要；`memotrace-cli export demo` 必须（MUST）使用 `wxid_synthetic_*` 合成账号端到端验证 HTML、Markdown 与两轮增量游标 JSON 续导。
+### Requirement: chatfolio-cli Markdown、游标 JSON 与端到端 Demo 子命令
+`crates/cli` 必须（MUST）在 `export` 子命令下新增 `markdown`、`json`（支持 `--cursor <file>` 与 `--cursor-out <file>`）与 `demo` 子命令；`markdown` 与 `json` 必须（MUST）严格只读工作区并输出脱敏统计摘要；`chatfolio-cli export demo` 必须（MUST）使用 `wxid_synthetic_*` 合成账号端到端验证 HTML、Markdown 与两轮增量游标 JSON 续导。
 
 #### Scenario: 通过 CLI 执行 Markdown、两轮游标 JSON 及全链路 Demo 导出
-- **WHEN** 运行 `memotrace-cli export markdown --workspace <dir> --account all --out <md_out>`、`memotrace-cli export json --workspace <dir> --account <id> --out <json_out> --cursor <prev_cursor> --cursor-out <next_cursor>` 或 `memotrace-cli export demo --out <demo_out>`
+- **WHEN** 运行 `chatfolio-cli export markdown --workspace <dir> --account all --out <md_out>`、`chatfolio-cli export json --workspace <dir> --account <id> --out <json_out> --cursor <prev_cursor> --cursor-out <next_cursor>` 或 `chatfolio-cli export demo --out <demo_out>`
 - **THEN** 各命令分别生成合法的 Markdown 归档、推进并输出新 `next_since` 游标 JSON 或完成 HTML + Markdown + 两轮增量 JSON 全链路合成验证，且不写入工作区或真实微信目录
 
 ### Requirement: 桌面端 run_markdown_export 与 run_json_export IPC 命令及锁协同

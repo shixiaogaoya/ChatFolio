@@ -22,7 +22,7 @@ import type {
 
 const SYNTH_ACCOUNT_ID = "wxid_synthetic_demo_01";
 const SYNTH_DB_STORAGE_DIR =
-  "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_01\\db_storage";
+  "C:\\ChatFolio\\demo-source\\wxid_synthetic_demo_01\\db_storage";
 
 interface SyntheticMediaFileItem {
   id: string;
@@ -164,7 +164,7 @@ export function getSyntheticSyncOverview(
       account_id: resolvedAccountId,
       wxid: resolvedAccountId,
       source_kind: "auto_config",
-      db_storage_dir: `C:\\MemoTrace\\demo-source\\${resolvedAccountId}\\db_storage`,
+      db_storage_dir: `C:\\ChatFolio\\demo-source\\${resolvedAccountId}\\db_storage`,
       source_available: true,
       has_decrypted_db: false,
       last_synced_unix: null,

@@ -5,10 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use memotrace_core_crypto::test_support::{
+use chatfolio_core_crypto::test_support::{
     write_synthetic_encrypted_db, write_synthetic_raw_key_encrypted_db,
 };
-use memotrace_core_key::{
+use chatfolio_core_key::{
     AccountSourceKind, CandidateKeyEncoding, ConfigCipherRule, ExternalKeyProvider,
     InMemoryScanSource, KeyError, KeyHex, KeyMode, KeyProvider, KeyRequest, KeyResponse, KeySet,
     MIN_PROCESS_READ_ACCESS, ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey,

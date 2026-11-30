@@ -310,7 +310,7 @@ fn render_readme_markdown(
     let generated = current_unix_secs();
     let generated_i64 = i64::try_from(generated).unwrap_or(0);
 
-    let _ = writeln!(out, "# MemoTrace 离线聊天归档（Markdown）");
+    let _ = writeln!(out, "# ChatFolio 离线聊天归档（Markdown）");
     let _ = writeln!(out);
     let _ = writeln!(
         out,

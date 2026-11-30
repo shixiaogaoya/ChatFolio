@@ -1661,7 +1661,7 @@ mod tests {
     #[test]
     fn tokenize_and_match_query_cover_cjk_alnum_and_injection() {
         assert_eq!(tokenize_for_fts("明早十点开会"), "明 早 十 点 开 会");
-        assert_eq!(tokenize_for_fts("MemoTrace架构v4.2"), "memotrace 架 构 v4 2");
+        assert_eq!(tokenize_for_fts("ChatFolio架构v4.2"), "chatfolio 架 构 v4 2");
         assert_eq!(tokenize_for_fts("ひらがなカタカナ한글"), "ひ ら が な カ タ カ ナ 한 글");
 
         assert_eq!(build_fts_match_query("   *** \"\" "), None);

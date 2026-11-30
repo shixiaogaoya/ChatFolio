@@ -1,19 +1,19 @@
-//! `memotrace-core-export` Markdown 归档与增量游标 JSON 导出集成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
+//! `chatfolio-core-export` Markdown 归档与增量游标 JSON 导出集成测试（零真实隐私数据、零 `.unwrap()` / `.expect()`）。
 
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{AccountBinding, AccountDb, MessageKind, MessageRecord};
-use memotrace_core_export::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{AccountBinding, AccountDb, MessageKind, MessageRecord};
+use chatfolio_core_export::{
     ExportAccountSource, ExportCursor, ExportCursorFile, ExportError, ExportFormat, ExportProgress,
     ExportSummary, JsonExportRequest, MarkdownExportRequest, MediaExportOptions,
     export_accounts_json, export_accounts_markdown, summarize_single_record,
     validate_export_output_dir,
 };
-use memotrace_core_media::{AccountMediaCache, DecodeOutcome, WXAM_HEADER_PREFIX};
+use chatfolio_core_media::{AccountMediaCache, DecodeOutcome, WXAM_HEADER_PREFIX};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -349,7 +349,7 @@ fn markdown_export_covers_16_kinds_escaping_relative_dedup_assets_and_text_only(
     assert!(combined_md.contains("![图片缩略图](../../assets/"));
     assert!(combined_md.contains("ffmpeg"));
     assert!(combined_md.contains("[文件] report.pdf"));
-    assert!(combined_md.contains("[MemoTrace 架构文档](https://example.invalid/doc)"));
+    assert!(combined_md.contains("[ChatFolio 架构文档](https://example.invalid/doc)"));
     assert!(combined_md.contains("> 引用 Alice："));
     assert!(combined_md.contains("**[合并转发] 项目周会记录**"));
     assert!(combined_md.contains("  - **Charlie**"));
@@ -439,7 +439,7 @@ fn run_json_round(
     media: MediaExportOptions,
     cursor_path: Option<PathBuf>,
     cursor_out_path: Option<PathBuf>,
-) -> memotrace_core_export::JsonExportReport {
+) -> chatfolio_core_export::JsonExportReport {
     must_ok(
         export_accounts_json(
             &JsonExportRequest {
@@ -754,8 +754,8 @@ fn reopen_source(orig: &ExportAccountSource) -> ExportAccountSource {
 
 #[test]
 fn sanitize_rich_message_strips_xml_and_aeskey_across_media_and_cards() {
-    use memotrace_core_db::{CardCategory, InfoCard, ParsedContent, RichMessageRecord};
-    use memotrace_core_export::sanitize_rich_message;
+    use chatfolio_core_db::{CardCategory, InfoCard, ParsedContent, RichMessageRecord};
+    use chatfolio_core_export::sanitize_rich_message;
 
     let rich_video = RichMessageRecord {
         shard: "message_0.db::Msg_demo".to_owned(),

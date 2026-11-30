@@ -3,8 +3,8 @@
 use core::fmt;
 use std::path::PathBuf;
 
-use memotrace_core_db::DbError;
-use memotrace_core_media::MediaError;
+use chatfolio_core_db::DbError;
+use chatfolio_core_media::MediaError;
 
 /// 离线导出过程中可能返回的错误。
 #[derive(Debug)]

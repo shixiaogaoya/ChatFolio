@@ -8,18 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use memotrace_core_crypto::{DecryptManifest, KeySet};
-use memotrace_core_db::{AccountBinding, AccountDb, AttachmentCategory};
-use memotrace_core_export::{
+use chatfolio_core_crypto::{DecryptManifest, KeySet};
+use chatfolio_core_db::{AccountBinding, AccountDb, AttachmentCategory};
+use chatfolio_core_export::{
     ExportAccountSource, ExportProgress, HtmlExportReport, HtmlExportRequest, HtmlThemeDefault,
     JsonExportReport, JsonExportRequest, MarkdownExportReport, MarkdownExportRequest,
     MediaExportOptions, export_accounts_html, export_accounts_json, export_accounts_markdown,
     validate_export_output_dir,
 };
-use memotrace_core_key::{
+use chatfolio_core_key::{
     KeyError, VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
 };
-use memotrace_core_media::{
+use chatfolio_core_media::{
     AccountMediaCache, EmoticonKeySpec, V2_HEADER_PREFIX, V2ImageKeySpec,
     detect_plaintext_image_format, resolve_and_verify_emoticon_key, resolve_and_verify_v2_key,
 };
@@ -1659,14 +1659,14 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    use memotrace_core_crypto::test_support::{
+    use chatfolio_core_crypto::test_support::{
         build_plaintext_sqlite_with_reserve, write_synthetic_encrypted_db,
     };
-    use memotrace_core_crypto::{DecryptAccountOptions, KeyHex, OfflineV2MediaKey, SALT_SIZE};
-    use memotrace_core_db::synthetic::generate_synthetic_account;
-    use memotrace_core_export::ExportCursorFile;
-    use memotrace_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
-    use memotrace_core_media::V2_HEADER_PREFIX;
+    use chatfolio_core_crypto::{DecryptAccountOptions, KeyHex, OfflineV2MediaKey, SALT_SIZE};
+    use chatfolio_core_db::synthetic::generate_synthetic_account;
+    use chatfolio_core_export::ExportCursorFile;
+    use chatfolio_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
+    use chatfolio_core_media::V2_HEADER_PREFIX;
     use tempfile::TempDir;
 
     const SYNTHETIC_HEX: &str =
@@ -1688,7 +1688,7 @@ mod tests {
 
     fn test_paths_for(root: &Path) -> ConfigPaths {
         ConfigPaths {
-            app_data_dir: root.join("MemoTrace"),
+            app_data_dir: root.join("ChatFolio"),
             default_workspace_dir: root.join("workspace"),
         }
     }
@@ -1699,7 +1699,7 @@ mod tests {
     ) -> (
         ConfigPaths,
         PathBuf,
-        Vec<memotrace_core_db::synthetic::SyntheticWorkspace>,
+        Vec<chatfolio_core_db::synthetic::SyntheticWorkspace>,
     ) {
         let paths = test_paths_for(root);
         let workspace_dir = paths.default_workspace_dir.clone();
@@ -1955,7 +1955,7 @@ mod tests {
         assert!(Path::new(&report.index_html_path).is_file());
         let manifest_path = out_dir.join("data").join("manifest.js");
         let manifest_js = must_ok(fs::read_to_string(&manifest_path), "读取 manifest.js");
-        assert!(manifest_js.starts_with("window.__MEMOTRACE_REGISTER_MANIFEST__("));
+        assert!(manifest_js.starts_with("window.__CHATFOLIO_REGISTER_MANIFEST__("));
         assert!(manifest_js.contains("wxid_synthetic_multi_a"));
         assert!(manifest_js.contains("wxid_synthetic_multi_b"));
 
@@ -1964,7 +1964,7 @@ mod tests {
         assert!(chunk_files.len() >= 4);
         for chunk in &chunk_files {
             let content = must_ok(fs::read_to_string(chunk), "读取 JSONP 分片");
-            assert!(content.starts_with("window.__MEMOTRACE_REGISTER_CHUNK__("));
+            assert!(content.starts_with("window.__CHATFOLIO_REGISTER_CHUNK__("));
             assert!(!content.contains("aes_key"));
             assert!(!content.contains("aeskey"));
         }
@@ -2555,7 +2555,7 @@ mod tests {
         drop(wg);
     }
 
-    fn find_session_watermark(cursor: &ExportCursorFile, session_id: &str) -> memotrace_core_export::ExportSessionCursor {
+    fn find_session_watermark(cursor: &ExportCursorFile, session_id: &str) -> chatfolio_core_export::ExportSessionCursor {
         must_ok(
             cursor
                 .sessions

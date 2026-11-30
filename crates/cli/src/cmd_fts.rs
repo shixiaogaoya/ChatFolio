@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{
     AccountBinding, AccountDb, DEFAULT_FTS_BATCH_SIZE, FtsIndex, FtsQuery, FtsSearchHit,
     FtsSearchResult, FtsSortOrder, FtsSyncOptions, FtsSyncPhase, FtsSyncProgress, TimelineCursor,
     validate_account_id,
@@ -340,7 +340,7 @@ fn run_demo(args: &[String]) -> Result<(), String> {
         return Err(format!("demo 子命令不接受额外参数: {}", args.join(" ")));
     }
 
-    let demo_guard = create_exclusive_temp_dir("memotrace_fts_demo")?;
+    let demo_guard = create_exclusive_temp_dir("chatfolio_fts_demo")?;
     let demo_root = demo_guard.path().to_path_buf();
 
     let synth = generate_synthetic_account(&demo_root)
@@ -618,7 +618,7 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
 }
 
 pub fn print_help() {
-    println!("用法: memotrace-cli fts <子命令> [选项]");
+    println!("用法: chatfolio-cli fts <子命令> [选项]");
     println!("  build   --workspace <dir> --account <id> [--rebuild] [--batch-size <n>]");
     println!("  search  --workspace <dir> --account <id> --query <text> [--session <id>] [--sender <text>] [--kind <kind>] [--from-ts <ts>] [--to-ts <ts>] [--sort timestamp_desc|relevance] [--limit <n>] [--offset <n>] [--json]");
     println!("  status  --workspace <dir> --account <id>");

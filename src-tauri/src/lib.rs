@@ -1,4 +1,4 @@
-//! `MemoTrace` Tauri v2 桌面宿主核心入口。
+//! `ChatFolio` Tauri v2 桌面宿主核心入口。
 
 pub mod commands;
 pub mod config;
@@ -12,7 +12,7 @@ pub mod sync;
 pub mod updater;
 pub mod viewer;
 
-/// 启动 `MemoTrace` Tauri 桌面应用并注册 IPC 命令。
+/// 启动 `ChatFolio` Tauri 桌面应用并注册 IPC 命令。
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(updater::build_updater_plugin())
@@ -69,7 +69,7 @@ pub fn run() {
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("MemoTrace Tauri 宿主启动失败: {err}");
+        eprintln!("ChatFolio Tauri 宿主启动失败: {err}");
         std::process::exit(1);
     }
 }

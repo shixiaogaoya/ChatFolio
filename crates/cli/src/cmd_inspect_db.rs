@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{
     AccountBinding, AccountDb, DiscoverConfig, ParsedContent, RichMessageRecord,
     discover_accounts, open_offline_source,
 };
-use memotrace_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
+use chatfolio_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
 
 use crate::parse_flag_value;
 
@@ -342,7 +342,7 @@ fn print_account_inspection(
     Ok(())
 }
 
-fn print_inventory(inv: &memotrace_core_db::AccountDbInventory) {
+fn print_inventory(inv: &chatfolio_core_db::AccountDbInventory) {
     let flag = |opt: &Option<PathBuf>| -> &'static str {
         if opt.is_some() { "present" } else { "missing" }
     };
@@ -373,7 +373,7 @@ fn print_inventory(inv: &memotrace_core_db::AccountDbInventory) {
 
 fn print_auxiliary_summary(
     db: &AccountDb,
-    contacts: &[memotrace_core_db::ContactInfo],
+    contacts: &[chatfolio_core_db::ContactInfo],
 ) -> Result<(), String> {
     let voices = db
         .list_voice_blobs()
@@ -513,7 +513,7 @@ fn describe_parsed_content(content: &ParsedContent) -> String {
     }
 }
 
-fn print_forwarded_items(items: &[memotrace_core_db::ForwardedItem], indent: usize) {
+fn print_forwarded_items(items: &[chatfolio_core_db::ForwardedItem], indent: usize) {
     let pad = " ".repeat(indent * 2);
     for item in items {
         println!(
@@ -527,7 +527,7 @@ fn print_forwarded_items(items: &[memotrace_core_db::ForwardedItem], indent: usi
 }
 
 pub fn print_help() {
-    println!("用法: memotrace-cli inspect-db [选项]");
+    println!("用法: chatfolio-cli inspect-db [选项]");
     println!("  --discover                   只读探测本机候选微信账号列表（无参数时默认执行）");
     println!("  --workspace <dir>            工作目录根路径");
     println!("  --account <account_id>       账号隔离标识（打开 accounts/<account_id>/db）");

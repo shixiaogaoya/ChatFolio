@@ -237,7 +237,7 @@ fn create_message_shard_0(
         r"<msg><appmsg><type>6</type><title>report.pdf</title><md5>{file_md5}</md5><appattach><totallen>20480</totallen><fileext>pdf</fileext></appattach></appmsg></msg>"
     );
     let quote_xml = r"<msg><appmsg><type>57</type><title>收到，明天评审</title><refermsg><type>1</type><svrid>700001</svrid><displayname>Alice</displayname><content>明早十点开会</content></refermsg></appmsg></msg>";
-    let link_xml = r"<msg><appmsg><type>5</type><title>MemoTrace 架构文档</title><des>本地离线备份工具设计说明</des><url>https://example.invalid/doc</url></appmsg><appinfo><appname>技术周刊</appname></appinfo></msg>";
+    let link_xml = r"<msg><appmsg><type>5</type><title>ChatFolio 架构文档</title><des>本地离线备份工具设计说明</des><url>https://example.invalid/doc</url></appmsg><appinfo><appname>技术周刊</appname></appinfo></msg>";
     let emoji_xml = r#"<msg><emoji md5="eeee4444eeee4444eeee4444eeee4444" productid="com.synthetic.pack" cdnurl="https://example.invalid/never-fetch" width="240" height="240" /></msg>"#;
 
     conn.execute(

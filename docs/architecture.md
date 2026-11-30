@@ -1,6 +1,6 @@
-# MemoTrace 架构与技术说明
+# ChatFolio 架构与技术说明
 
-本文档说明 MemoTrace（社区开源重写版）的分层架构、Rust 核心 crates 职责、桌面宿主与便携模式边界、密钥获取与验真流程、工作目录布局以及外部 `KeyProvider` 协议概要。各小切片规格与验收标准以 [openspec/README.md](../openspec/README.md) 为准。
+本文档说明 ChatFolio（社区开源重写版）的分层架构、Rust 核心 crates 职责、桌面宿主与便携模式边界、密钥获取与验真流程、工作目录布局以及外部 `KeyProvider` 协议概要。各小切片规格与验收标准以 [openspec/README.md](../openspec/README.md) 为准。
 
 ## 分层架构
 
@@ -18,7 +18,7 @@ flowchart TD
         Db["core-db (分片库/附属库读取、Zstd/XML 解码、独立 fts.db)"]
         Media["core-media (V1/V2/4.x 表情解密、WxAM 拆包降级、SILK 转 WAV)"]
         Export["core-export (file:// 分片 HTML、Markdown、游标 JSON)"]
-        Cli["cli (memotrace-cli 探针与自检入口)"]
+        Cli["cli (chatfolio-cli 探针与自检入口)"]
     end
 
     Host --> crates
@@ -33,8 +33,8 @@ flowchart TD
 | `core-db` | 消息分片库读取与检索 | 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`；Zstd/XML 解码、16 种消息类型与合并转发递归；独立 `fts.db`（Rust CJK 单字 + 英数原词预分词写入 SQLite FTS5，游标增量同步） | [add-message-db](../openspec/changes/archive/2026-11-29-add-message-db/proposal.md)、[add-fts-search](../openspec/changes/archive/2026-11-29-add-fts-search/proposal.md) |
 | `core-media` | 离线媒体解码与降级 | V1 异或、动态 V2（`kvcomm` 或离线 `KeySet` 兜底 + 样本魔数头校验）、微信 4.x `AES-128-CBC` 自定义表情、WxAM（`wxgf`）拆包交外部 LGPL `ffmpeg`（不可解返回 `FallbackThumbnail`）、内嵌 SILK v3 双入口直转 24kHz WAV 及缓存统计清理 | [add-media-decode](../openspec/changes/archive/2026-11-29-add-media-decode/proposal.md)、[fix-emoji-cache](../openspec/changes/archive/2026-11-29-fix-emoji-cache/proposal.md) |
 | `core-export` | 多格式离线导出 | 单/多/全账号与时间区间筛选；纯 `file://` 按月 JSONP 分片 HTML（跨账号内容哈希去重 `assets/`、防 XSS 注入与媒体携带开关）、Markdown 归档及带 `next_since` 游标的结构化 JSON | [add-html-export](../openspec/changes/archive/2026-11-29-add-html-export/proposal.md)、[add-data-export](../openspec/changes/archive/2026-11-29-add-data-export/proposal.md) |
-| `cli` | 本地自检与核心探针 | `memotrace-cli` 提供 `doctor`、`decrypt`、`scan-key`、`inspect-db`、`decode-media` 与 `export` 子命令，用于离线自检与合成样本验证 | M0–M3 各切片 |
-| `src-tauri` | 桌面宿主、sidecar 与更新 | 引导初始化、三栏浏览与增量刷新读写守卫、`Custom > Sidecar > None` LGPL `ffmpeg` 解析、便携模式（`.memotrace-portable`）路径隔离及默认关闭的 minisign 验签更新器（唯一允许按用户授权外连的模块） | [add-ffmpeg-ci](../openspec/changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md)、[add-auto-updater](../openspec/changes/archive/2026-11-30-add-auto-updater/proposal.md)、[add-release-bundle](../openspec/changes/archive/2026-11-30-add-release-bundle/proposal.md) |
+| `cli` | 本地自检与核心探针 | `chatfolio-cli` 提供 `doctor`、`decrypt`、`scan-key`、`inspect-db`、`decode-media` 与 `export` 子命令，用于离线自检与合成样本验证 | M0–M3 各切片 |
+| `src-tauri` | 桌面宿主、sidecar 与更新 | 引导初始化、三栏浏览与增量刷新读写守卫、`Custom > Sidecar > None` LGPL `ffmpeg` 解析、便携模式（`.chatfolio-portable`）路径隔离及默认关闭的 minisign 验签更新器（唯一允许按用户授权外连的模块） | [add-ffmpeg-ci](../openspec/changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md)、[add-auto-updater](../openspec/changes/archive/2026-11-30-add-auto-updater/proposal.md)、[add-release-bundle](../openspec/changes/archive/2026-11-30-add-release-bundle/proposal.md) |
 
 ## 密钥获取与验真流程
 
@@ -72,8 +72,8 @@ sequenceDiagram
 ## 统一工作目录与便携模式布局
 
 工作目录与微信 `xwechat_files` 原目录相互隔离，源目录全程只读：
-- **安装版（`installed`）**：配置与默认工作目录位于 `%LOCALAPPDATA%\MemoTrace\workspace`（用户可在引导或设置页自定义独立目录）。
-- **便携版（`portable`）**：当程序同目录存在常规非符号链接标记文件 `.memotrace-portable` 且程序目录不在微信源目录内时，配置与工作目录自动隔离至程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%`，且更新器允许只读检查但拦截自动覆写。
+- **安装版（`installed`）**：配置与默认工作目录位于 `%LOCALAPPDATA%\ChatFolio\workspace`（用户可在引导或设置页自定义独立目录）。
+- **便携版（`portable`）**：当程序同目录存在常规非符号链接标记文件 `.chatfolio-portable` 且程序目录不在微信源目录内时，配置与工作目录自动隔离至程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%`，且更新器允许只读检查但拦截自动覆写。
 
 ```text
 workspace/
@@ -100,7 +100,7 @@ workspace/
 
 ## 相关文档
 
-- 全部 17 个小切片规划与能力域总索引：[openspec/README.md](../openspec/README.md)
+- 全部 18 个小切片规划与能力域总索引：[openspec/README.md](../openspec/README.md)
 - 工程红线、Rust 安全规范与代码审查清单：[AGENTS.md](../AGENTS.md)
 - Windows 双形态发布、minisign 密钥与首发脱敏核验指南：[docs/release.md](./release.md)
 - 第三方开源组件与 LGPL FFmpeg 随包分发声明：[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use memotrace_core_crypto::{
+use chatfolio_core_crypto::{
     KeyHex, KeySet, KeyVerifyStatus, normalize_rel_path, verify_first_page_file,
 };
 

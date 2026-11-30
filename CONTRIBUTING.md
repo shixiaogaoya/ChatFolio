@@ -1,6 +1,6 @@
 # 参与贡献
 
-欢迎参与 MemoTrace（社区开源重写版）的开发与文档改进。提交代码或文档前，请先确认本地开发环境、OpenSpec 小切片流程与安全红线约束。
+欢迎参与 ChatFolio（社区开源重写版）的开发与文档改进。提交代码或文档前，请先确认本地开发环境、OpenSpec 小切片流程与安全红线约束。
 
 ## 本地开发环境
 
@@ -57,7 +57,7 @@ npm run build
 # Rust 静态检查、单元测试与 CLI 自检
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p memotrace-cli -- doctor
+cargo run -p chatfolio-cli -- doctor
 
 # 红线审计与 OpenSpec 严格校验
 python scripts/ci/audit_redlines.py

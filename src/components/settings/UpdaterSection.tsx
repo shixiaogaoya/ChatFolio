@@ -384,7 +384,7 @@ export function UpdaterSection({
             <div>
               {installResult.message}
               {installResult.restart_recommended
-                ? " 请重启 MemoTrace 应用以使新版本生效。"
+                ? " 请重启 ChatFolio 应用以使新版本生效。"
                 : ""}
             </div>
           </div>

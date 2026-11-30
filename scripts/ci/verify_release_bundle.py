@@ -10,7 +10,7 @@
 2. `--dist-dir <dir>`（接入发布流水线）：
    - 执行上述全部 `--repo-only` 检查（如指定 `--tag` 同步核验版本号）；
    - 遍历 `dist-dir` 与解压校验其中每个 Portable ZIP：拦截禁用扩展名/敏感目录、zip-slip、符号链接与真实 `wxid` / 私钥泄露；
-   - 核验 Portable ZIP 必含 `MemoTrace.exe`、`ffmpeg.exe`、`.memotrace-portable`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt`、`README-PORTABLE.txt`；
+   - 核验 Portable ZIP 必含 `ChatFolio.exe`、`ffmpeg.exe`、`.chatfolio-portable`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt`、`README-PORTABLE.txt`；
    - 复算并全量核对 `SHA256SUMS.txt`；
    - 校验存在的 `latest.json`（`--require-updater` 时强制存在）结构、HTTPS URL 与对应安装包存在性。
 """
@@ -35,9 +35,9 @@ import fetch_ffmpeg as ffmpeg_fetcher  # noqa: E402
 
 
 REQUIRED_PORTABLE_MEMBERS = frozenset({
-    "MemoTrace.exe",
+    "ChatFolio.exe",
     "ffmpeg.exe",
-    ".memotrace-portable",
+    ".chatfolio-portable",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "THIRD_PARTY_FFMPEG_LGPL.txt",
@@ -85,7 +85,7 @@ TEXT_SCAN_EXTS = frozenset({
 
 TEXT_SCAN_EXACT_NAMES = frozenset({
     "LICENSE",
-    ".memotrace-portable",
+    ".chatfolio-portable",
 })
 
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$")
@@ -771,8 +771,8 @@ def verify_dist_dir(
 
     _verify_sha256sums(dist_dir, violations)
     if resolved_version:
-        expected_nsis = f"MemoTrace_{resolved_version}_x64-setup.exe"
-        expected_zip = f"MemoTrace-{resolved_version}-windows-x64-portable.zip"
+        expected_nsis = f"ChatFolio_{resolved_version}_x64-setup.exe"
+        expected_zip = f"ChatFolio-{resolved_version}-windows-x64-portable.zip"
         if not (dist_dir / expected_nsis).is_file():
             violations.append(
                 f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的 NSIS 安装包 `{expected_nsis}`"
@@ -808,7 +808,7 @@ def verify_dist_dir(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="MemoTrace 公开首发脱敏与完整性核验脚本")
+    parser = argparse.ArgumentParser(description="ChatFolio 公开首发脱敏与完整性核验脚本")
     parser.add_argument(
         "--repo-root",
         type=Path,

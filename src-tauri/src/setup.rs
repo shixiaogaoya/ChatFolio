@@ -6,14 +6,14 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use memotrace_core_crypto::{
+use chatfolio_core_crypto::{
     DbDecryptOutcome, DecryptAccountOptions, KeyHex, KeyMode, KeySet, OfflineV2MediaKey,
     decrypt_account,
 };
-use memotrace_core_db::{
+use chatfolio_core_db::{
     DiscoverConfig, SourceKind, discover_accounts, read_account_self_identity,
 };
-use memotrace_core_key::{
+use chatfolio_core_key::{
     AccountSourceKind, ExternalKeyProvider, KeyError, KeyProvider, KeyRequest,
     ReadOnlyMemoryScanner, ScanControl, ScanProgress, VaultMetadata, VerifiedKeySetReport,
     discover_providers, list_vault_accounts, load_and_verify_vault, save_verified_vault,
@@ -282,14 +282,14 @@ fn resolve_account_identity_if_ready(
     db_dir: &Path,
     has_decrypted_db: bool,
     viewer: Option<&ViewerState>,
-) -> memotrace_core_db::AccountSelfIdentity {
+) -> chatfolio_core_db::AccountSelfIdentity {
     if !has_decrypted_db || !db_dir.is_dir() {
-        return memotrace_core_db::AccountSelfIdentity::default();
+        return chatfolio_core_db::AccountSelfIdentity::default();
     }
     let _read_guard = match viewer {
         Some(v) => match v.acquire_read_guard(account_id) {
             Ok(guard) => Some(guard),
-            Err(_) => return memotrace_core_db::AccountSelfIdentity::default(),
+            Err(_) => return chatfolio_core_db::AccountSelfIdentity::default(),
         },
         None => None,
     };
@@ -297,7 +297,7 @@ fn resolve_account_identity_if_ready(
 }
 
 fn build_discovered_setup_item(
-    acct: memotrace_core_db::DiscoveredAccount,
+    acct: chatfolio_core_db::DiscoveredAccount,
     workspace_dir: &Path,
     active_account_id: Option<&str>,
     viewer: Option<&ViewerState>,
@@ -499,8 +499,8 @@ pub fn list_external_providers_in_dirs(
                 }
             });
         let source = match entry.source {
-            memotrace_core_key::ProviderSource::Workspace => "workspace",
-            memotrace_core_key::ProviderSource::InstallDir => "install_dir",
+            chatfolio_core_key::ProviderSource::Workspace => "workspace",
+            chatfolio_core_key::ProviderSource::InstallDir => "install_dir",
         };
 
         items.push(ExternalProviderItem {
@@ -1408,11 +1408,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memotrace_core_crypto::test_support::{
+    use chatfolio_core_crypto::test_support::{
         SyntheticWalFrame, build_encrypted_wal, write_synthetic_encrypted_db,
         write_synthetic_raw_key_encrypted_db,
     };
-    use memotrace_core_crypto::{KeyHex, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
+    use chatfolio_core_crypto::{KeyHex, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
     use tempfile::TempDir;
 
     fn must_ok<T, E: fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -1430,7 +1430,7 @@ mod tests {
     }
 
     fn test_paths(temp: &TempDir) -> ConfigPaths {
-        let app_data_dir = temp.path().join("MemoTrace");
+        let app_data_dir = temp.path().join("ChatFolio");
         let default_workspace_dir = app_data_dir.join("workspace");
         ConfigPaths {
             app_data_dir,
@@ -1919,7 +1919,7 @@ mod tests {
         let temp = must_ok(TempDir::new(), "tempdir");
         let paths = test_paths(&temp);
         let synth = must_ok(
-            memotrace_core_db::synthetic::generate_synthetic_account(temp.path()),
+            chatfolio_core_db::synthetic::generate_synthetic_account(temp.path()),
             "generate synthetic account",
         );
 

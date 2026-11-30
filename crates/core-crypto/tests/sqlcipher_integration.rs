@@ -3,13 +3,13 @@
 use std::fs;
 use std::path::Path;
 
-use memotrace_core_crypto::test_support::{
+use chatfolio_core_crypto::test_support::{
     SyntheticWalFrame, build_encrypted_wal, build_encrypted_wal_with_raw_enc_key,
     build_plaintext_sqlite_with_reserve, encrypt_sqlite_bytes,
     encrypt_sqlite_bytes_with_raw_enc_key, write_synthetic_encrypted_db,
     write_synthetic_raw_key_encrypted_db,
 };
-use memotrace_core_crypto::{
+use chatfolio_core_crypto::{
     CryptoError, DecryptAccountOptions, DecryptManifest, KeyHex, KeyMode, KeySet, KeyVerifyStatus,
     OfflineV2MediaKey, ResolvedKeyMode, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC,
     SyncDbChangeReason, decrypt_account, decrypt_database, inspect_account_sync_diff,
@@ -143,7 +143,7 @@ fn first_page_verification_and_multipage_roundtrip() -> TestResult {
     let mut inserts = Vec::new();
     for i in 0..120 {
         inserts.push(format!(
-            "INSERT INTO messages (id, body) VALUES ({i}, 'hello memotrace message payload #{i:04} padding_0123456789abcdef');"
+            "INSERT INTO messages (id, body) VALUES ({i}, 'hello chatfolio message payload #{i:04} padding_0123456789abcdef');"
         ));
     }
     for sql in &inserts {

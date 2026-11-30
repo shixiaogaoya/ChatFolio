@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memotrace_core_db::{ChatSession, SessionKind, TimelineCursor};
+use chatfolio_core_db::{ChatSession, SessionKind, TimelineCursor};
 
 use crate::assets::{AccountMediaResolver, ExportAssetStore};
 use crate::error::ExportError;
@@ -224,7 +224,7 @@ pub(crate) fn collect_target_sessions(
             .unwrap_or_else(|| sid.clone());
         let is_group = sid.ends_with("@chatroom");
         let is_folded =
-            contact.is_some_and(|c| (c.flag & memotrace_core_db::CONTACT_FLAG_FOLDED) != 0);
+            contact.is_some_and(|c| (c.flag & chatfolio_core_db::CONTACT_FLAG_FOLDED) != 0);
         let session_kind = if is_folded {
             SessionKind::FoldedGroup
         } else if is_group {

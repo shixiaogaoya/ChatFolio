@@ -78,7 +78,7 @@ mod tests {
     use aes::cipher::{BlockEncryptMut as _, KeyInit};
     use ecb::Encryptor;
     use md5::{Digest as _, Md5};
-    use memotrace_core_crypto::{KeySet, OfflineV2MediaKey};
+    use chatfolio_core_crypto::{KeySet, OfflineV2MediaKey};
     use tempfile::TempDir;
 
     fn must_ok<T, E: core::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use memotrace_core_crypto::{KeyHex, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use chatfolio_core_crypto::{KeyHex, KeySet, OfflineV2MediaKey, normalize_rel_path};
 
 use crate::error::KeyError;
 use crate::model::{KeyProvider, KeyRequest};

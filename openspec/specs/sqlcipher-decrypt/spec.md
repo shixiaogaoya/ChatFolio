@@ -78,10 +78,10 @@
 - **THEN** 成功落盘后的 `manifest.json` 自动记录 `last_synced_unix: Some(ts)`，旧版清单 JSON 无报错反序列化为 `last_synced_unix: None`
 
 ### Requirement: 纯只读账户增量同步差异预检接口
-`core-crypto` 必须（MUST）提供纯只读 `inspect_account_sync_diff(options)` 返回 `SyncDiffPreview { total_source_dbs, unchanged_dbs, changed_dbs: Vec<SyncDbDiffItem>, pending_wal_dbs, manifest_exists, last_synced_unix }`（含 `NewDb`、`TargetMissing`、`DbModified`、`WalModified`、`DbAndWalModified` 原因）；该接口必须（MUST）仅比对源 `.db`/`-wal` 元数据、`manifest.json` 与 `accounts/<account_id>/db/` 文件，不创建/修改文件、不加锁且不要求密钥，并支撑 `memotrace-cli decrypt --dry-run`。
+`core-crypto` 必须（MUST）提供纯只读 `inspect_account_sync_diff(options)` 返回 `SyncDiffPreview { total_source_dbs, unchanged_dbs, changed_dbs: Vec<SyncDbDiffItem>, pending_wal_dbs, manifest_exists, last_synced_unix }`（含 `NewDb`、`TargetMissing`、`DbModified`、`WalModified`、`DbAndWalModified` 原因）；该接口必须（MUST）仅比对源 `.db`/`-wal` 元数据、`manifest.json` 与 `accounts/<account_id>/db/` 文件，不创建/修改文件、不加锁且不要求密钥，并支撑 `chatfolio-cli decrypt --dry-run`。
 
 #### Scenario: 无密钥只读预检精确识别新增、目标缺失与主库/WAL 变更
-- **WHEN** 在不提供任何密钥的情况下调用 `inspect_account_sync_diff`（或运行 `memotrace-cli decrypt --dry-run`）检查包含未变更库、新增库、目标明文库缺失、`db` 修改、`-wal` 修改及双修改的 `db_storage` 目录
+- **WHEN** 在不提供任何密钥的情况下调用 `inspect_account_sync_diff`（或运行 `chatfolio-cli decrypt --dry-run`）检查包含未变更库、新增库、目标明文库缺失、`db` 修改、`-wal` 修改及双修改的 `db_storage` 目录
 - **THEN** 接口准确返回总源库数、未变更数、待合并 `-wal` 数、`manifest_exists`、`last_synced_unix` 与逐库 `SyncDiffReason`，且源目录、目标 `db/` 目录及 `manifest.json` 均保持未创建/未修改状态
 
 ### Requirement: 增量同步重叠校验、保险库复验与失败保护已有可用副本

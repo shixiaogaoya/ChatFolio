@@ -3,11 +3,11 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use memotrace_core_crypto::{
+use chatfolio_core_crypto::{
     DecryptAccountOptions, KeyHex, KeySet, OfflineV2MediaKey, SyncDbChangeReason, decrypt_account,
     inspect_account_sync_diff,
 };
-use memotrace_core_key::{
+use chatfolio_core_key::{
     load_and_verify_vault, read_secret_all_from_stdin, read_secret_line_from_stdin,
     validate_account_id,
 };
@@ -377,7 +377,7 @@ fn load_key_set(
 }
 
 pub fn print_help() {
-    println!("用法: memotrace-cli decrypt [选项]");
+    println!("用法: chatfolio-cli decrypt [选项]");
     println!("  --source <db_storage_dir>    源微信 db_storage 目录（严格只读）");
     println!("  --workspace <dir>            工作目录根路径");
     println!("  --account <account_id>       账号隔离标识");

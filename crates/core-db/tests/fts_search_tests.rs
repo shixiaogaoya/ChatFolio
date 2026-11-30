@@ -3,8 +3,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use memotrace_core_db::synthetic::generate_synthetic_account;
-use memotrace_core_db::{
+use chatfolio_core_db::synthetic::generate_synthetic_account;
+use chatfolio_core_db::{
     AccountDb, FtsIndex, FtsQuery, FtsSortOrder, FtsSyncOptions, FtsSyncPhase, FtsSyncProgress,
     TimelineCursor, build_fts_match_query, fts_db_path, open_offline_source, open_readonly_sqlite,
     tokenize_for_fts,

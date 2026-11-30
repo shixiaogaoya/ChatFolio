@@ -221,8 +221,8 @@ jobs:
       - name: Run workspace doctests
         run: cargo test --workspace --doc
 
-      - name: Run memotrace-cli doctor
-        run: cargo run -p memotrace-cli -- doctor
+      - name: Run chatfolio-cli doctor
+        run: cargo run -p chatfolio-cli -- doctor
 
   bundle-windows:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
@@ -305,7 +305,7 @@ jobs:
         shell: pwsh
         env:
           IS_MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          MEMOTRACE_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.MEMOTRACE_UPDATER_PUBKEY || '' }}
+          CHATFOLIO_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CHATFOLIO_UPDATER_PUBKEY || '' }}
           HAS_SIGNING_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -314,16 +314,16 @@ jobs:
           $argsList = @("-B", "scripts/ci/prepare_release_config.py", "--output", $overlayPath)
 
           $isMainPush = ($env:IS_MAIN_PUSH -eq "true")
-          $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:MEMOTRACE_UPDATER_PUBKEY)
+          $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:CHATFOLIO_UPDATER_PUBKEY)
           $hasSigningKey = ($env:HAS_SIGNING_KEY -eq "true")
           if ($isMainPush -and ($hasPubkey -ne $hasSigningKey)) {
-            throw "更新签名 Secrets 配置不完整：MEMOTRACE_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY 必须成对配置（详见 docs/release.md）"
+            throw "更新签名 Secrets 配置不完整：CHATFOLIO_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY 必须成对配置（详见 docs/release.md）"
           }
 
           $signed = "false"
           if ($isMainPush -and $hasPubkey -and $hasSigningKey) {
             $endpoint = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
-            $argsList += @("--updater-pubkey", $env:MEMOTRACE_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
+            $argsList += @("--updater-pubkey", $env:CHATFOLIO_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
             $signed = "true"
           } else {
             Write-Host "未注入签名密钥或非 main 分支推送，构建无签名产物（metadata 将标记 unsigned）。"
@@ -338,7 +338,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          MEMOTRACE_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.MEMOTRACE_UPDATER_PUBKEY || '' }}
+          CHATFOLIO_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CHATFOLIO_UPDATER_PUBKEY || '' }}
         run: |
           $ErrorActionPreference = "Stop"
           npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.overlay_path }}"
@@ -368,7 +368,7 @@ jobs:
 
           $appExe = $null
           foreach ($dir in $releaseDirs) {
-            foreach ($name in @("memotrace-app.exe", "MemoTrace.exe")) {
+            foreach ($name in @("chatfolio-app.exe", "ChatFolio.exe")) {
               $candidate = Join-Path $dir $name
               if (Test-Path $candidate) {
                 $appExe = $candidate
@@ -378,7 +378,7 @@ jobs:
             if ($appExe) { break }
           }
           if (-not $appExe) {
-            throw "未找到编译产物主程序可执行文件 (memotrace-app.exe / MemoTrace.exe)"
+            throw "未找到编译产物主程序可执行文件 (chatfolio-app.exe / ChatFolio.exe)"
           }
 
           $nsisExe = $null
@@ -406,7 +406,7 @@ jobs:
             Copy-Item -LiteralPath $sigSource -Destination $destSig -Force
           }
 
-          $portableZip = Join-Path $distDir "MemoTrace-$version-windows-x64-portable.zip"
+          $portableZip = Join-Path $distDir "ChatFolio-$version-windows-x64-portable.zip"
           & python -B scripts/ci/build_portable_zip.py `
             --app-exe $appExe `
             --ffmpeg-exe "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" `
@@ -464,7 +464,7 @@ jobs:
       - name: Upload CI Windows bundle artifact
         uses: actions/upload-artifact@v7
         with:
-          name: memotrace-windows-${{ github.sha }}
+          name: chatfolio-windows-${{ github.sha }}
           path: ${{ steps.bundle.outputs.artifact_root }}
           retention-days: 30
           if-no-files-found: error

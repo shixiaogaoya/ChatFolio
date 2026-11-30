@@ -120,7 +120,7 @@ jobs:
             --repo "${{ github.repository }}" \
             --sha "${{ github.sha }}" \
             --workflow ci.yml \
-            --artifact-name "memotrace-windows-${{ github.sha }}" \
+            --artifact-name "chatfolio-windows-${{ github.sha }}" \
             --timeout-seconds 1800 \
             --poll-interval 20 \
             --github-output "$GITHUB_OUTPUT"
@@ -128,7 +128,7 @@ jobs:
       - name: Download CI Windows bundle artifact
         uses: actions/download-artifact@v8
         with:
-          name: memotrace-windows-${{ github.sha }}
+          name: chatfolio-windows-${{ github.sha }}
           run-id: ${{ steps.wait_ci.outputs.ci_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: ${{ runner.temp }}/ci-bundle
@@ -205,9 +205,9 @@ jobs:
           fi
 
           if [[ "$is_prerelease" == "true" ]]; then
-            title="MemoTrace ${tag} (Pre-release)"
+            title="ChatFolio ${tag} (Pre-release)"
           else
-            title="MemoTrace ${tag}"
+            title="ChatFolio ${tag}"
           fi
 
           if gh release view "$tag" --json id >/dev/null 2>&1; then

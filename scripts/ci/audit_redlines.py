@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MemoTrace 仓库五条红线与工程门禁自动化审计脚本。
+"""ChatFolio 仓库五条红线与工程门禁自动化审计脚本。
 
 仅依赖 Python 3 标准库，兼容 Windows 与 Linux：
 1. Workspace Lints 守卫：校验根 Cargo.toml 与 crates/*/Cargo.toml 的 lints 继承。
@@ -660,7 +660,7 @@ def _is_normal_dep(dep_entry: dict[str, Any]) -> bool:
 
 
 def audit_cargo_metadata_dict(metadata: dict[str, Any]) -> list[AuditViolation]:
-    """基于解析后的 `cargo metadata` JSON 字典审计 `memotrace-core-*` 正常依赖树。"""
+    """基于解析后的 `cargo metadata` JSON 字典审计 `chatfolio-core-*` 正常依赖树。"""
     violations: list[AuditViolation] = []
     packages = metadata.get("packages", [])
     resolve = metadata.get("resolve", {})
@@ -678,13 +678,13 @@ def audit_cargo_metadata_dict(metadata: dict[str, Any]) -> list[AuditViolation]:
         for pkg in packages
         if isinstance(pkg, dict)
         and isinstance(pkg.get("name"), str)
-        and pkg["name"].startswith("memotrace-core-")
+        and pkg["name"].startswith("chatfolio-core-")
     ]
 
     for root_pkg in sorted(core_roots, key=lambda p: str(p.get("name", ""))):
         root_id = root_pkg["id"]
         root_name = root_pkg["name"]
-        manifest_path = root_pkg.get("manifest_path") or f"crates/{root_name.removeprefix('memotrace-')}/Cargo.toml"
+        manifest_path = root_pkg.get("manifest_path") or f"crates/{root_name.removeprefix('chatfolio-')}/Cargo.toml"
         visited: set[str] = {root_id}
         queue: deque[tuple[str, list[str]]] = deque([(root_id, [root_name])])
         reported_for_root: set[str] = set()
@@ -732,7 +732,7 @@ def audit_cargo_metadata_dict(metadata: dict[str, Any]) -> list[AuditViolation]:
 
 
 def audit_core_network_deps(repo_root: Path) -> list[AuditViolation]:
-    """调用 `cargo metadata` 并检查 `memotrace-core-*` 正常依赖树。"""
+    """调用 `cargo metadata` 并检查 `chatfolio-core-*` 正常依赖树。"""
     cmd = [
         "cargo",
         "metadata",
@@ -1054,7 +1054,7 @@ def _default_repo_root() -> Path:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="MemoTrace 红线自动化审计脚本")
+    parser = argparse.ArgumentParser(description="ChatFolio 红线自动化审计脚本")
     parser.add_argument(
         "--repo-root",
         type=Path,

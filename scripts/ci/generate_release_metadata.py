@@ -118,7 +118,7 @@ def generate_latest_json(
         raise ReleaseMetadataError(f"签名文件为空：{sig_file}")
     _scan_text_clean(signature, sig_file.name)
 
-    clean_notes = notes.strip() or f"MemoTrace {clean_version} Windows 发布版本。"
+    clean_notes = notes.strip() or f"ChatFolio {clean_version} Windows 发布版本。"
     _scan_text_clean(clean_notes, "release notes")
 
     base_url = _validate_https_base_url(download_base_url)

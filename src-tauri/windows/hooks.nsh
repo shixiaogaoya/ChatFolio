@@ -1,15 +1,15 @@
-; MemoTrace Windows NSIS installer hooks (Tauri v2).
+; ChatFolio Windows NSIS installer hooks (Tauri v2).
 ;
 ; Goals:
 ; 1. Never remove registry keys or user data during in-app updates ($UpdateMode = 1).
 ; 2. On normal uninstall ($UpdateMode <> 1), remove installer-memory registry keys
-;    so no stale HKCU\Software\MemoTrace (or legacy HKCU\Software\github\MemoTrace)
+;    so no stale HKCU\Software\ChatFolio (or legacy HKCU\Software\github\ChatFolio)
 ;    entries remain even when the user keeps application data.
 ; 3. When the user checks the delete-app-data checkbox ($DeleteAppDataCheckboxState = 1)
-;    on normal uninstall (or passes /DELETEAPPDATA), also remove MemoTrace's own
-;    %LOCALAPPDATA%\MemoTrace\bootstrap.json and %LOCALAPPDATA%\MemoTrace\workspace
+;    on normal uninstall (or passes /DELETEAPPDATA), also remove ChatFolio's own
+;    %LOCALAPPDATA%\ChatFolio\bootstrap.json and %LOCALAPPDATA%\ChatFolio\workspace
 ;    in addition to Tauri's built-in %LOCALAPPDATA%\${BUNDLEID} (WebView2 cache),
-;    then remove %LOCALAPPDATA%\MemoTrace only if empty (non-recursive) so unrelated
+;    then remove %LOCALAPPDATA%\ChatFolio only if empty (non-recursive) so unrelated
 ;    files are never touched. Custom workspaces outside the default path are preserved.
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -29,11 +29,11 @@
     ${If} $DeleteAppDataCheckboxState = 1
       SetShellVarContext current
 
-      ; Remove MemoTrace bootstrap pointer and any leftover atomic temp files
+      ; Remove ChatFolio bootstrap pointer and any leftover atomic temp files
       Delete "$LOCALAPPDATA\${PRODUCTNAME}\bootstrap.json"
       Delete "$LOCALAPPDATA\${PRODUCTNAME}\.bootstrap.json.tmp.*"
 
-      ; Remove MemoTrace default workspace (config.json, providers/, accounts/)
+      ; Remove ChatFolio default workspace (config.json, providers/, accounts/)
       RMDir /r "$LOCALAPPDATA\${PRODUCTNAME}\workspace"
 
       ; Remove default app directory only if completely empty

@@ -3,18 +3,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use memotrace_core_crypto::{
+use chatfolio_core_crypto::{
     DecryptAccountOptions, DecryptManifest, decrypt_account, inspect_account_sync_diff,
 };
-pub use memotrace_core_crypto::{
+pub use chatfolio_core_crypto::{
     SyncDbChangeReason, SyncDbDiffItem as SyncDbDiffItemDto, SyncDiffPreview as SyncDiffPreviewDto,
 };
-use memotrace_core_db::{AccountBinding, AccountDb};
-use memotrace_core_key::{
+use chatfolio_core_db::{AccountBinding, AccountDb};
+use chatfolio_core_key::{
     KeyError, load_and_verify_vault, read_vault_metadata_and_v2_key,
 };
-use memotrace_core_media::{AccountMediaCache, MediaCacheCleanOptions};
-pub use memotrace_core_media::{
+use chatfolio_core_media::{AccountMediaCache, MediaCacheCleanOptions};
+pub use chatfolio_core_media::{
     MediaCacheCleanReport as MediaCacheCleanReportDto, MediaCacheCleanScope,
     MediaCacheStats as MediaCacheStatsDto,
 };
@@ -534,11 +534,11 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use memotrace_core_crypto::test_support::{
+    use chatfolio_core_crypto::test_support::{
         SyntheticWalFrame, build_encrypted_wal, write_synthetic_encrypted_db,
     };
-    use memotrace_core_crypto::{KeyHex, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
-    use memotrace_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
+    use chatfolio_core_crypto::{KeyHex, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
+    use chatfolio_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
     use tempfile::TempDir;
 
     use crate::config::GlobalConfig;
@@ -567,7 +567,7 @@ mod tests {
 
     fn test_paths_for(root: &Path) -> ConfigPaths {
         ConfigPaths {
-            app_data_dir: root.join("MemoTrace"),
+            app_data_dir: root.join("ChatFolio"),
             default_workspace_dir: root.join("workspace"),
         }
     }
@@ -1415,7 +1415,7 @@ mod tests {
     fn incremental_sync_fts_stage_respects_cancel_fts_index() {
         let temp = must_ok(TempDir::new(), "创建临时目录");
         let synth = must_ok(
-            memotrace_core_db::synthetic::generate_synthetic_account(temp.path()),
+            chatfolio_core_db::synthetic::generate_synthetic_account(temp.path()),
             "生成合成账号",
         );
         let fts = FtsState::default();

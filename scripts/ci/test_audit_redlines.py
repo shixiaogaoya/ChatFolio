@@ -46,7 +46,7 @@ expect_used = "deny"
         "crates/core-media/Cargo.toml",
         "crates/cli/Cargo.toml",
     ):
-        name = f"memotrace-{Path(rel).parent.name}"
+        name = f"chatfolio-{Path(rel).parent.name}"
         _write_text(
             root,
             rel,
@@ -124,7 +124,7 @@ unwrap_used = "deny"
                 root,
                 "crates/core-key/Cargo.toml",
                 """[package]
-name = "memotrace-core-key"
+name = "chatfolio-core-key"
 version = "0.1.0"
 edition = "2024"
 """,
@@ -143,7 +143,7 @@ class CoreNetworkDepsTests(unittest.TestCase):
         core_dep_kinds: list[dict[str, object]] | None = None,
         dep_crate_name: str = "reqwest",
         transitive: bool = False,
-        root_name: str = "memotrace-core-key",
+        root_name: str = "chatfolio-core-key",
     ) -> dict[str, object]:
         root_id = f"path+file:///repo/crates/root#{root_name}@0.1.0"
         helper_id = "registry+https://crates.io#helper@0.1.0"
@@ -189,7 +189,7 @@ class CoreNetworkDepsTests(unittest.TestCase):
         )
         violations = audit.audit_cargo_metadata_dict(meta)
         self.assertEqual(1, len(violations))
-        self.assertIn("memotrace-core-key -> helper -> rustls", violations[0].reason)
+        self.assertIn("chatfolio-core-key -> helper -> rustls", violations[0].reason)
 
     def test_dev_and_build_deps_ignored(self) -> None:
         for kind in ("dev", "build"):
@@ -200,7 +200,7 @@ class CoreNetworkDepsTests(unittest.TestCase):
         meta = self._build_metadata(
             core_dep_kinds=[{"kind": None}],
             dep_crate_name="reqwest",
-            root_name="memotrace-cli",
+            root_name="chatfolio-cli",
         )
         self.assertEqual([], audit.audit_cargo_metadata_dict(meta))
 

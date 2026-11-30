@@ -15,7 +15,7 @@ pub use external::{
     load_provider_manifest,
 };
 pub use manual::ManualKeyProvider;
-pub use memotrace_core_crypto::{
+pub use chatfolio_core_crypto::{
     CryptoError, KeyHex, KeyMode, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, OfflineV2MediaKey,
     ResolvedKeyMode, V2_AES_KEY_BYTES, normalize_rel_path,
 };

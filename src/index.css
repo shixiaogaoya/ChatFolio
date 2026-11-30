@@ -55,9 +55,9 @@
   font-display: swap;
 }
 
-/* 默认 Anthropic（Claude 暖羊皮纸风格） */
+/* 默认暖纸陶土风格 */
 :root,
-[data-theme-preset="anthropic"] {
+[data-theme-preset="warm"] {
   --background: #FAF9F5;
   --foreground: #1F1E1C;
   --card: #FFFFFF;
@@ -85,7 +85,7 @@
 }
 
 .dark,
-.dark[data-theme-preset="anthropic"] {
+.dark[data-theme-preset="warm"] {
   --background: #1B1A18;
   --foreground: #F1EFEA;
   --card: #24221F;
@@ -283,8 +283,8 @@
   --font-chat: var(--font-sans-stack);
 }
 
-[data-theme-preset="anthropic"][data-font="auto"],
-[data-theme-preset="anthropic"]:not([data-font]),
+[data-theme-preset="warm"][data-font="auto"],
+[data-theme-preset="warm"]:not([data-font]),
 [data-font="serif"] {
   --font-body: var(--font-serif-stack);
   --font-heading: var(--font-serif-stack);

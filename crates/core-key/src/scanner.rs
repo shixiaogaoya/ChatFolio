@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use goblin::pe::PE;
-use memotrace_core_crypto::{
+use chatfolio_core_crypto::{
     KeyHex, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, SALT_SIZE, SQLCIPHER4_PAGE_SIZE,
     normalize_rel_path, verify_first_page,
 };
@@ -1862,7 +1862,7 @@ fn read_first_page(db_path: &Path) -> Result<[u8; SQLCIPHER4_PAGE_SIZE], KeyErro
         }
         total += n;
     }
-    memotrace_core_crypto::validate_first_page_len(total)?;
+    chatfolio_core_crypto::validate_first_page_len(total)?;
     Ok(buf)
 }
 

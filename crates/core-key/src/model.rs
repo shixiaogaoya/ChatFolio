@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use memotrace_core_crypto::{KeyHex, KeySet};
+use chatfolio_core_crypto::{KeyHex, KeySet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::KeyError;

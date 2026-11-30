@@ -551,6 +551,116 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chatfolio-app"
+version = "0.1.0"
+dependencies = [
+ "chatfolio-core-crypto",
+ "chatfolio-core-db",
+ "chatfolio-core-export",
+ "chatfolio-core-key",
+ "chatfolio-core-media",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-updater",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "chatfolio-cli"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "chatfolio-core-crypto",
+ "chatfolio-core-db",
+ "chatfolio-core-export",
+ "chatfolio-core-key",
+ "chatfolio-core-media",
+ "ecb",
+ "rusqlite",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "chatfolio-core-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "cbc",
+ "hmac",
+ "pbkdf2",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "walkdir",
+ "zeroize",
+]
+
+[[package]]
+name = "chatfolio-core-db"
+version = "0.1.0"
+dependencies = [
+ "quick-xml 0.37.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "walkdir",
+ "winreg 0.55.0",
+ "zstd",
+]
+
+[[package]]
+name = "chatfolio-core-export"
+version = "0.1.0"
+dependencies = [
+ "chatfolio-core-db",
+ "chatfolio-core-media",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "chatfolio-core-key"
+version = "0.1.0"
+dependencies = [
+ "chatfolio-core-crypto",
+ "goblin",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "chatfolio-core-media"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "cbc",
+ "cc",
+ "chatfolio-core-crypto",
+ "ecb",
+ "md-5",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2380,116 +2490,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "memotrace-app"
-version = "0.1.0"
-dependencies = [
- "memotrace-core-crypto",
- "memotrace-core-db",
- "memotrace-core-export",
- "memotrace-core-key",
- "memotrace-core-media",
- "rfd",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-updater",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
-name = "memotrace-cli"
-version = "0.1.0"
-dependencies = [
- "aes",
- "ecb",
- "memotrace-core-crypto",
- "memotrace-core-db",
- "memotrace-core-export",
- "memotrace-core-key",
- "memotrace-core-media",
- "rusqlite",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
-name = "memotrace-core-crypto"
-version = "0.1.0"
-dependencies = [
- "aes",
- "cbc",
- "hmac",
- "pbkdf2",
- "rayon",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "walkdir",
- "zeroize",
-]
-
-[[package]]
-name = "memotrace-core-db"
-version = "0.1.0"
-dependencies = [
- "quick-xml 0.37.5",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "walkdir",
- "winreg 0.55.0",
- "zstd",
-]
-
-[[package]]
-name = "memotrace-core-export"
-version = "0.1.0"
-dependencies = [
- "memotrace-core-db",
- "memotrace-core-media",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
-name = "memotrace-core-key"
-version = "0.1.0"
-dependencies = [
- "goblin",
- "memotrace-core-crypto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "windows-sys 0.59.0",
- "zeroize",
-]
-
-[[package]]
-name = "memotrace-core-media"
-version = "0.1.0"
-dependencies = [
- "aes",
- "cbc",
- "cc",
- "ecb",
- "md-5",
- "memotrace-core-crypto",
- "serde",
- "sha2 0.10.9",
- "tempfile",
- "zeroize",
 ]
 
 [[package]]

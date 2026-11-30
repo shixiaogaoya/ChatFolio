@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memotrace_core_db::{AttachmentCategory, CardCategory, ParsedContent, RichMessageRecord};
-use memotrace_core_media::{
+use chatfolio_core_db::{AttachmentCategory, CardCategory, ParsedContent, RichMessageRecord};
+use chatfolio_core_media::{
     AccountMediaCache, DecodeOutcome, DetectedImageFormat, EmoticonKeySpec, V2_HEADER_PREFIX,
     V2ImageKeySpec, WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat,
     decode_silk_bytes_to_wav_bytes, decode_wxam_bytes_to_file, decrypt_emoticon_bytes,

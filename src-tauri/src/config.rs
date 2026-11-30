@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// 当前 `GlobalConfig` 与 `bootstrap.json` 的结构版本。
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-const APP_DIR_NAME: &str = "MemoTrace";
+const APP_DIR_NAME: &str = "ChatFolio";
 const DEFAULT_WORKSPACE_DIR_NAME: &str = "workspace";
 const CONFIG_FILE_NAME: &str = "config.json";
 const BOOTSTRAP_FILE_NAME: &str = "bootstrap.json";
@@ -35,7 +35,8 @@ pub enum ThemePreference {
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreset {
     #[default]
-    Anthropic,
+    #[serde(alias = "anthropic")]
+    Warm,
     Neutral,
     Sage,
     Slate,
@@ -108,7 +109,7 @@ impl Default for GlobalConfig {
             update_check_enabled: false,
             proxy_url: None,
             theme: ThemePreference::System,
-            theme_preset: ThemePreset::Anthropic,
+            theme_preset: ThemePreset::Warm,
             font_family: FontPreference::Auto,
             ui_radius: RadiusPreference::Auto,
             ui_density: DensityPreference::Default,
@@ -117,7 +118,7 @@ impl Default for GlobalConfig {
     }
 }
 
-/// 位于 `<app_local_data>\MemoTrace\bootstrap.json` 的工作目录指针。
+/// 位于 `<app_local_data>\ChatFolio\bootstrap.json` 的工作目录指针。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BootstrapPointer {
     schema_version: u32,
@@ -140,10 +141,10 @@ impl ConfigPaths {
 }
 
 /// 解析默认应用数据目录与默认工作目录：
-/// - 若当前宿主处于便携模式（可执行文件同目录存在常规文件 `.memotrace-portable`），
+/// - 若当前宿主处于便携模式（可执行文件同目录存在常规文件 `.chatfolio-portable`），
 ///   隔离返回 `<exe_dir>/data` 与 `<exe_dir>/workspace`，绝不触碰 `%LOCALAPPDATA%`；
-/// - 否则 Windows 优先使用 `%LOCALAPPDATA%\MemoTrace\workspace`，缺失时回退至
-///   `%USERPROFILE%\AppData\Local\MemoTrace\workspace`。
+/// - 否则 Windows 优先使用 `%LOCALAPPDATA%\ChatFolio\workspace`，缺失时回退至
+///   `%USERPROFILE%\AppData\Local\ChatFolio\workspace`。
 pub fn resolve_config_paths() -> Result<ConfigPaths, String> {
     let exe_dir = crate::ffmpeg::current_exe_dir();
     resolve_config_paths_for_exe_dir(exe_dir.as_deref())
@@ -253,7 +254,7 @@ fn load_global_config_with_paths_locked(paths: &ConfigPaths) -> Result<GlobalCon
         update_check_enabled: false,
         proxy_url: None,
         theme: ThemePreference::System,
-        theme_preset: ThemePreset::Anthropic,
+        theme_preset: ThemePreset::Warm,
         font_family: FontPreference::Auto,
         ui_radius: RadiusPreference::Auto,
         ui_density: DensityPreference::Default,
@@ -626,7 +627,7 @@ mod tests {
     }
 
     fn test_paths(temp: &TempDir) -> ConfigPaths {
-        let app_data_dir = temp.path().join("MemoTrace");
+        let app_data_dir = temp.path().join("ChatFolio");
         let default_workspace_dir = app_data_dir.join("workspace");
         ConfigPaths {
             app_data_dir,
@@ -799,7 +800,7 @@ mod tests {
             paths.default_workspace_dir.to_string_lossy()
         );
         assert_eq!(loaded.theme, ThemePreference::Dark);
-        assert_eq!(loaded.theme_preset, ThemePreset::Anthropic);
+        assert_eq!(loaded.theme_preset, ThemePreset::Warm);
         assert_eq!(loaded.font_family, FontPreference::Auto);
         assert_eq!(loaded.ui_radius, RadiusPreference::Auto);
         assert_eq!(loaded.ui_density, DensityPreference::Default);
@@ -939,10 +940,10 @@ mod tests {
     #[test]
     fn portable_marker_isolates_config_paths_from_local_app_data() {
         let temp = must_ok(TempDir::new(), "create temp dir");
-        let portable_exe_dir = temp.path().join("MemoTrace_Portable");
+        let portable_exe_dir = temp.path().join("ChatFolio_Portable");
         must_ok(fs::create_dir_all(&portable_exe_dir), "create portable dir");
 
-        // 无 .memotrace-portable 标记时保持原系统默认路径（不指向程序目录）
+        // 无 .chatfolio-portable 标记时保持原系统默认路径（不指向程序目录）
         let installed_paths = must_ok(
             resolve_config_paths_for_exe_dir(Some(&portable_exe_dir)),
             "resolve installed config paths",
@@ -953,7 +954,7 @@ mod tests {
             portable_exe_dir.join("workspace")
         );
 
-        // 写入常规文件 .memotrace-portable 后，数据与工作区完全隔离在程序同级目录
+        // 写入常规文件 .chatfolio-portable 后，数据与工作区完全隔离在程序同级目录
         must_ok(
             fs::write(
                 portable_exe_dir.join(crate::portable::PORTABLE_MARKER_FILE),

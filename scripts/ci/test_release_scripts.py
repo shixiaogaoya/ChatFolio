@@ -47,13 +47,13 @@ def _create_minimal_repo(root: Path, *, version: str = "0.1.0") -> None:
         encoding="utf-8",
     )
     (root / "src-tauri" / "Cargo.toml").write_text(
-        f'[package]\nname = "memotrace-app"\nversion = "{version}"\n',
+        f'[package]\nname = "chatfolio-app"\nversion = "{version}"\n',
         encoding="utf-8",
     )
     (root / "src-tauri" / "tauri.conf.json").write_text(
         json.dumps(
             {
-                "productName": "MemoTrace",
+                "productName": "ChatFolio",
                 "version": version,
                 "bundle": {
                     "active": True,
@@ -65,7 +65,7 @@ def _create_minimal_repo(root: Path, *, version: str = "0.1.0") -> None:
         encoding="utf-8",
     )
     (root / "package.json").write_text(
-        json.dumps({"name": "memotrace-app", "version": version}),
+        json.dumps({"name": "chatfolio-app", "version": version}),
         encoding="utf-8",
     )
     (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
@@ -81,14 +81,14 @@ def _build_valid_dist(root: Path, *, version: str = "0.1.0", include_updater: bo
     stage = root / "stage"
     stage.mkdir(parents=True, exist_ok=True)
 
-    app_exe = stage / "MemoTrace.exe"
+    app_exe = stage / "ChatFolio.exe"
     ffmpeg_exe = stage / "ffmpeg-x86_64-pc-windows-msvc.exe"
     ffmpeg_notice = stage / "THIRD_PARTY_FFMPEG_LGPL.txt"
     app_exe.write_bytes(b"MZ-synthetic-app")
     ffmpeg_exe.write_bytes(b"MZ-synthetic-ffmpeg-lgpl")
     ffmpeg_notice.write_text("FFmpeg LGPL-2.1-or-later\n", encoding="utf-8")
 
-    portable_zip = dist_dir / f"MemoTrace-{version}-windows-x64-portable.zip"
+    portable_zip = dist_dir / f"ChatFolio-{version}-windows-x64-portable.zip"
     portable_builder.build_portable_zip(
         app_exe=app_exe,
         ffmpeg_exe=ffmpeg_exe,
@@ -99,18 +99,18 @@ def _build_valid_dist(root: Path, *, version: str = "0.1.0", include_updater: bo
         version=version,
     )
 
-    nsis_exe = dist_dir / f"MemoTrace_{version}_x64-setup.exe"
+    nsis_exe = dist_dir / f"ChatFolio_{version}_x64-setup.exe"
     nsis_exe.write_bytes(b"MZ-synthetic-nsis-installer")
 
     if include_updater:
-        sig_file = dist_dir / f"MemoTrace_{version}_x64-setup.exe.sig"
+        sig_file = dist_dir / f"ChatFolio_{version}_x64-setup.exe.sig"
         sig_file.write_text("dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=\n", encoding="utf-8")
         meta_gen.generate_latest_json(
             dist_dir=dist_dir,
             nsis_exe=nsis_exe,
             sig_file=sig_file,
             version=version,
-            download_base_url=f"https://github.com/example/MemoTrace/releases/download/v{version}",
+            download_base_url=f"https://github.com/example/ChatFolio/releases/download/v{version}",
             notes=f"Release v{version} notes",
         )
     meta_gen.generate_sha256sums(dist_dir)
@@ -139,7 +139,7 @@ class PrepareReleaseConfigTests(unittest.TestCase):
                     "--updater-pubkey",
                     SYNTHETIC_MINISIGN_PUBKEY,
                     "--endpoints",
-                    "https://github.com/example/MemoTrace/releases/latest/download/latest.json",
+                    "https://github.com/example/ChatFolio/releases/latest/download/latest.json",
                     "--require-updater",
                 ],
             )
@@ -148,7 +148,7 @@ class PrepareReleaseConfigTests(unittest.TestCase):
             self.assertTrue(data2["bundle"]["createUpdaterArtifacts"])
             self.assertEqual(SYNTHETIC_MINISIGN_PUBKEY, data2["plugins"]["updater"]["pubkey"])
             self.assertEqual(
-                ["https://github.com/example/MemoTrace/releases/latest/download/latest.json"],
+                ["https://github.com/example/ChatFolio/releases/latest/download/latest.json"],
                 data2["plugins"]["updater"]["endpoints"],
             )
 
@@ -197,7 +197,7 @@ class PortableZipAndMetadataTests(unittest.TestCase):
             root = Path(tmp)
             _create_minimal_repo(root)
             dist = _build_valid_dist(root, version="0.1.0", include_updater=True)
-            zpath = dist / "MemoTrace-0.1.0-windows-x64-portable.zip"
+            zpath = dist / "ChatFolio-0.1.0-windows-x64-portable.zip"
             self.assertTrue(zpath.is_file())
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = set(zf.namelist())
@@ -208,9 +208,9 @@ class PortableZipAndMetadataTests(unittest.TestCase):
             root = Path(tmp)
             dist = root / "dist"
             dist.mkdir()
-            nsis = dist / "MemoTrace_0.1.0_x64-setup.exe"
+            nsis = dist / "ChatFolio_0.1.0_x64-setup.exe"
             nsis.write_bytes(b"MZ-nsis")
-            sig = dist / "MemoTrace_0.1.0_x64-setup.exe.sig"
+            sig = dist / "ChatFolio_0.1.0_x64-setup.exe.sig"
             sig.write_text("sig-content\n", encoding="utf-8")
 
             code_http, _o, err_http = _run_main(
@@ -282,7 +282,7 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             root = Path(tmp)
             _create_minimal_repo(root, version="0.1.0")
             (root / "package.json").write_text(
-                json.dumps({"name": "memotrace-app", "version": "0.2.0"}),
+                json.dumps({"name": "chatfolio-app", "version": "0.2.0"}),
                 encoding="utf-8",
             )
             code, _o, err = _run_main(verifier, ["--repo-root", str(root), "--repo-only"])
@@ -290,7 +290,7 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             self.assertIn("四方版本号不一致", err)
 
             (root / "package.json").write_text(
-                json.dumps({"name": "memotrace-app", "version": "0.1.0"}),
+                json.dumps({"name": "chatfolio-app", "version": "0.1.0"}),
                 encoding="utf-8",
             )
             (root / "Cargo.toml").write_text(
@@ -337,12 +337,12 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             lang_en_path = src_tauri / "windows" / "languages" / "English.nsh"
 
             conf = {
-                "productName": "MemoTrace",
+                "productName": "ChatFolio",
                 "version": "0.1.0",
                 "bundle": {
                     "active": True,
                     "targets": "all",
-                    "publisher": "MemoTrace",
+                    "publisher": "ChatFolio",
                     "windows": {
                         "nsis": {
                             "installMode": "currentUser",
@@ -434,7 +434,7 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             dist = _build_valid_dist(root, version="0.1.0", include_updater=True)
 
             # 1) Portable ZIP 中混入 .db 与真实 wxid
-            zpath = dist / "MemoTrace-0.1.0-windows-x64-portable.zip"
+            zpath = dist / "ChatFolio-0.1.0-windows-x64-portable.zip"
             with zipfile.ZipFile(zpath, "a") as zf:
                 zf.writestr("xwechat_files/message_0.db", b"sqlite")
                 zf.writestr("leak.txt", "account=wxid_z9x8c7v6b5n4m3\n")
@@ -453,7 +453,7 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             sums.write_text(
                 sums.read_text(encoding="utf-8").replace("a", "b", 1)
                 if "a" in sums.read_text(encoding="utf-8")
-                else "0" * 64 + "  MemoTrace_0.1.0_x64-setup.exe\n",
+                else "0" * 64 + "  ChatFolio_0.1.0_x64-setup.exe\n",
                 encoding="utf-8",
             )
             code2, _o2, err2 = _run_main(
@@ -464,7 +464,7 @@ class VerifyReleaseBundleTests(unittest.TestCase):
 
             # 3) Portable ZIP 包含符号链接成员
             dist3 = _build_valid_dist(root, version="0.1.0", include_updater=False)
-            zpath3 = dist3 / "MemoTrace-0.1.0-windows-x64-portable.zip"
+            zpath3 = dist3 / "ChatFolio-0.1.0-windows-x64-portable.zip"
             with zipfile.ZipFile(zpath3, "a") as zf:
                 sym = zipfile.ZipInfo("evil-link")
                 sym.create_system = 3
@@ -482,7 +482,7 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             latest_path = dist4 / "latest.json"
             latest_obj = json.loads(latest_path.read_text(encoding="utf-8"))
             latest_obj["platforms"]["windows-x86_64"]["url"] = (
-                "https://github.com/example/MemoTrace/releases/download/v0.1.0/memotrace_0.1.0_x64-setup.exe"
+                "https://github.com/example/ChatFolio/releases/download/v0.1.0/chatfolio_0.1.0_x64-setup.exe"
             )
             latest_path.write_text(
                 json.dumps(latest_obj, ensure_ascii=False, indent=2) + "\n",
@@ -678,13 +678,13 @@ class VerifyReleaseBundleTests(unittest.TestCase):
                     "--dist-dir",
                     str(dist_signed),
                     "--nsis-exe",
-                    str(dist_signed / "MemoTrace_0.1.0_x64-setup.exe"),
+                    str(dist_signed / "ChatFolio_0.1.0_x64-setup.exe"),
                     "--sig-file",
-                    str(dist_signed / "MemoTrace_0.1.0_x64-setup.exe.sig"),
+                    str(dist_signed / "ChatFolio_0.1.0_x64-setup.exe.sig"),
                     "--version",
                     "0.1.0",
                     "--download-base-url",
-                    "https://github.com/example/MemoTrace/releases/download/v0.1.0",
+                    "https://github.com/example/ChatFolio/releases/download/v0.1.0",
                     "--require-updater",
                     "--bundle-metadata",
                     str(meta_signed),
@@ -752,14 +752,14 @@ class WaitCiBundleTests(unittest.TestCase):
             },
             "repos/o/r/actions/runs/12/artifacts?per_page=100": {
                 "artifacts": [
-                    {"id": 777, "name": f"memotrace-windows-{SYNTHETIC_SHA_A}", "expired": False}
+                    {"id": 777, "name": f"chatfolio-windows-{SYNTHETIC_SHA_A}", "expired": False}
                 ]
             },
         }
         match = ci_waiter.wait_for_ci_bundle(
             repo="o/r",
             sha=SYNTHETIC_SHA_A,
-            artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+            artifact_name=f"chatfolio-windows-{SYNTHETIC_SHA_A}",
             api_get=lambda ep: responses[ep],
             log_fn=lambda _msg: None,
         )
@@ -795,13 +795,13 @@ class WaitCiBundleTests(unittest.TestCase):
                     ]
                 }
             return {
-                "artifacts": [{"id": 888, "name": f"memotrace-windows-{SYNTHETIC_SHA_A}", "expired": False}]
+                "artifacts": [{"id": 888, "name": f"chatfolio-windows-{SYNTHETIC_SHA_A}", "expired": False}]
             }
 
         match = ci_waiter.wait_for_ci_bundle(
             repo="o/r",
             sha=SYNTHETIC_SHA_A,
-            artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+            artifact_name=f"chatfolio-windows-{SYNTHETIC_SHA_A}",
             timeout_seconds=120,
             poll_interval=15,
             api_get=fake_api,
@@ -830,7 +830,7 @@ class WaitCiBundleTests(unittest.TestCase):
             ci_waiter.wait_for_ci_bundle(
                 repo="o/r",
                 sha=SYNTHETIC_SHA_A,
-                artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+                artifact_name=f"chatfolio-windows-{SYNTHETIC_SHA_A}",
                 api_get=lambda ep: failed_responses[ep],
                 log_fn=lambda _msg: None,
             )
@@ -842,7 +842,7 @@ class WaitCiBundleTests(unittest.TestCase):
             ci_waiter.wait_for_ci_bundle(
                 repo="o/r",
                 sha=SYNTHETIC_SHA_A,
-                artifact_name=f"memotrace-windows-{SYNTHETIC_SHA_A}",
+                artifact_name=f"chatfolio-windows-{SYNTHETIC_SHA_A}",
                 api_get=denied,
                 log_fn=lambda _msg: None,
             )
@@ -868,7 +868,7 @@ class WorkflowStructureTests(unittest.TestCase):
             "fetch_ffmpeg.py --verify-lgpl",
             "npx tauri build --bundles nsis",
             "retention-days: 30",
-            "memotrace-windows-${{ github.sha }}",
+            "chatfolio-windows-${{ github.sha }}",
             "github.event_name == 'push' && github.ref == 'refs/heads/main'",
         ):
             self.assertIn(required, ci_text, msg=f"ci.yml 缺少关键配置：{required}")
@@ -891,7 +891,7 @@ class WorkflowStructureTests(unittest.TestCase):
             "run-id: ${{ steps.wait_ci.outputs.ci_run_id }}",
             "verify_release_bundle.py",
             "--require-signed --require-updater",
-            "memotrace-windows-${{ github.sha }}",
+            "chatfolio-windows-${{ github.sha }}",
         ):
             self.assertIn(required, rel_text, msg=f"release.yml 缺少关键配置：{required}")
 

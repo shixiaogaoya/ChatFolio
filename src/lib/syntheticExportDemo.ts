@@ -59,7 +59,7 @@ const SYNTH_SESSIONS_BY_ACCOUNT: Readonly<
     },
     {
       session_id: "1988000001@chatroom",
-      title: "MemoTrace 合成研发群",
+      title: "ChatFolio 合成研发群",
       is_group: true,
       last_timestamp: 1_764_318_400,
     },
@@ -175,8 +175,8 @@ function validateDemoSafePath(
       code: "INVALID_ARGUMENT",
       message: `${fieldLabel}必须为绝对路径。`,
       hint: isFilePath
-        ? "例如 C:\\MemoTrace\\exports\\json-archive\\cursor.json。"
-        : "例如 C:\\MemoTrace\\exports\\html-archive。",
+        ? "例如 C:\\ChatFolio\\exports\\json-archive\\cursor.json。"
+        : "例如 C:\\ChatFolio\\exports\\html-archive。",
     } satisfies AppError;
   }
 

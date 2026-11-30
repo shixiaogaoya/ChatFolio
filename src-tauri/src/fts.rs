@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use memotrace_core_db::{
+use chatfolio_core_db::{
     AccountDb, DEFAULT_FTS_BATCH_SIZE, DEFAULT_FTS_SEARCH_LIMIT, FtsIndex, FtsQuery, FtsSearchHit,
     FtsSnippetSegment, FtsSortOrder, FtsStatus, FtsSyncOptions, FtsSyncPhase, FtsSyncProgress,
     FtsSyncReport, TimelineCursor, validate_account_id,
@@ -771,7 +771,7 @@ pub fn search_fts_messages_with_paths(
 fn map_search_hit_to_dto(
     hit: FtsSearchHit,
     session_titles: &HashMap<String, String>,
-    db: &memotrace_core_db::AccountDb,
+    db: &chatfolio_core_db::AccountDb,
 ) -> FtsSearchHitDto {
     let session_title = session_titles
         .get(&hit.session_id)
@@ -926,12 +926,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use memotrace_core_crypto::KeyHex;
-    use memotrace_core_crypto::SALT_SIZE;
-    use memotrace_core_crypto::test_support::write_synthetic_encrypted_db;
-    use memotrace_core_db::synthetic::{SyntheticWorkspace, generate_synthetic_account};
-    use memotrace_core_db::{MessageKind, MessageRecord, ParsedContent, RichMessageRecord};
-    use memotrace_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
+    use chatfolio_core_crypto::KeyHex;
+    use chatfolio_core_crypto::SALT_SIZE;
+    use chatfolio_core_crypto::test_support::write_synthetic_encrypted_db;
+    use chatfolio_core_db::synthetic::{SyntheticWorkspace, generate_synthetic_account};
+    use chatfolio_core_db::{MessageKind, MessageRecord, ParsedContent, RichMessageRecord};
+    use chatfolio_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
     use tempfile::TempDir;
 
     use crate::config::GlobalConfig;
@@ -959,7 +959,7 @@ mod tests {
 
     fn test_paths_for(root: &Path) -> ConfigPaths {
         ConfigPaths {
-            app_data_dir: root.join("MemoTrace"),
+            app_data_dir: root.join("ChatFolio"),
             default_workspace_dir: root.join("workspace"),
         }
     }

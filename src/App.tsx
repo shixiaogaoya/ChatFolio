@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import chatfolioLogo from "@/assets/chatfolio-logo.png";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
 import {
   type AppearanceSettings,
@@ -119,7 +120,7 @@ const SIDEBAR_NAV: NavItem[] = PRIMARY_NAV.filter(
 
 const DEFAULT_APPEARANCE: AppearanceSettings = {
   theme: "system",
-  theme_preset: "anthropic",
+  theme_preset: "warm",
   font_family: "auto",
   ui_radius: "auto",
   ui_density: "default",
@@ -486,7 +487,7 @@ export default function App() {
     setSaveFeedback(null);
     try {
       const picked = await pickDirectory(
-        "选择 MemoTrace 独立工作目录",
+        "选择 ChatFolio 独立工作目录",
         draftConfig.workspace_dir,
       );
       if (picked) {
@@ -644,14 +645,16 @@ export default function App() {
       <aside className="flex w-16 shrink-0 flex-col border-r bg-sidebar md:w-60 lg:w-64">
         <div className="flex h-15 items-center justify-center px-2 md:justify-between md:px-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-semibold shadow-xs">
-              MT
-            </div>
+            <img
+              src={chatfolioLogo}
+              alt="ChatFolio"
+              className="h-8 w-8 shrink-0 rounded-lg object-contain"
+            />
             <span
               className="hidden text-base font-semibold tracking-tight md:inline"
               style={{ fontFamily: "var(--font-heading)" }}
             >
-              MemoTrace
+              ChatFolio
             </span>
           </div>
           <Badge variant="outline" className="hidden font-mono text-[11px] md:inline-flex">
@@ -840,7 +843,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             <h1 className="text-lg font-semibold">
               {PRIMARY_NAV.find((i) => i.id === activeNav)?.label ??
-                "MemoTrace"}
+                "ChatFolio"}
             </h1>
             {!desktopHost && (
               <Badge variant="warning">演示模式</Badge>
@@ -1042,7 +1045,7 @@ export default function App() {
                               workspaceValidationError &&
                                 "border-destructive focus-visible:ring-destructive",
                             )}
-                            placeholder="例如 D:\MemoTrace\workspace"
+                            placeholder="例如 D:\ChatFolio\workspace"
                             value={draftConfig?.workspace_dir ?? ""}
                             disabled={isLoading || !draftConfig}
                             onChange={(e) => {

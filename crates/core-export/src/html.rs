@@ -323,7 +323,7 @@ pub fn export_accounts_html(
                 };
                 write_jsonp_file(
                     &chunk_path,
-                    "window.__MEMOTRACE_REGISTER_CHUNK__",
+                    "window.__CHATFOLIO_REGISTER_CHUNK__",
                     &chunk_payload,
                 )?;
 
@@ -425,7 +425,7 @@ pub fn export_accounts_html(
     let manifest_path = output_dir.join("data").join("manifest.js");
     write_jsonp_file(
         &manifest_path,
-        "window.__MEMOTRACE_REGISTER_MANIFEST__",
+        "window.__CHATFOLIO_REGISTER_MANIFEST__",
         &manifest,
     )?;
     write_bytes_atomic(&index_html_path, INDEX_HTML_TEMPLATE.as_bytes())?;
@@ -529,7 +529,7 @@ const INDEX_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MemoTrace 离线聊天归档</title>
+<title>ChatFolio 离线聊天归档</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -1004,7 +1004,7 @@ html, body {
   <aside class="sidebar">
     <div class="brand">
       <div>
-        <div class="brand-title">MemoTrace 离线归档</div>
+        <div class="brand-title">ChatFolio 离线归档</div>
         <div class="brand-sub" id="archiveSubtitle">正在加载索引...</div>
       </div>
       <button type="button" class="btn" id="themeToggleBtn">主题: 跟随系统</button>
@@ -1621,7 +1621,7 @@ html, body {
     }
   });
 
-  window.__MEMOTRACE_REGISTER_MANIFEST__ = function (payload) {
+  window.__CHATFOLIO_REGISTER_MANIFEST__ = function (payload) {
     manifestData = payload;
     applyTheme((payload && payload.theme_default) || "system");
     var s = (payload && payload.stats) || {};
@@ -1639,7 +1639,7 @@ html, body {
     }
   };
 
-  window.__MEMOTRACE_REGISTER_CHUNK__ = function (payload) {
+  window.__CHATFOLIO_REGISTER_CHUNK__ = function (payload) {
     if (!payload) return;
     var key = chunkCacheKey(payload.account_key, payload.session_hash, payload.month);
     loadedChunks[key] = Array.isArray(payload.messages) ? payload.messages : [];

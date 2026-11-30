@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "MemoTrace default window capability",
+  "description": "ChatFolio default window capability",
   "windows": ["main"],
   "permissions": ["core:default"]
 }

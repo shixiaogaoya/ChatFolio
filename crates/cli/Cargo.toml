@@ -1,18 +1,18 @@
 [package]
-name = "memotrace-cli"
+name = "chatfolio-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "MemoTrace M0 底层探针与环境自检命令行工具"
+description = "ChatFolio M0 底层探针与环境自检命令行工具"
 
 [dependencies]
-memotrace-core-crypto = { path = "../core-crypto" }
-memotrace-core-db = { path = "../core-db" }
-memotrace-core-export = { path = "../core-export" }
-memotrace-core-key = { path = "../core-key" }
-memotrace-core-media = { path = "../core-media" }
+chatfolio-core-crypto = { path = "../core-crypto" }
+chatfolio-core-db = { path = "../core-db" }
+chatfolio-core-export = { path = "../core-export" }
+chatfolio-core-key = { path = "../core-key" }
+chatfolio-core-media = { path = "../core-media" }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]

@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use memotrace_core_db::{
+use chatfolio_core_db::{
     AccountDb, CardCategory, ForwardedItem, InfoCard, MessageKind, ParsedContent, RichMessageRecord,
 };
-use memotrace_core_media::{AccountMediaCache, EmoticonKeySpec, V2ImageKeySpec};
+use chatfolio_core_media::{AccountMediaCache, EmoticonKeySpec, V2ImageKeySpec};
 use serde::{Deserialize, Serialize};
 
 /// 离线导出媒体携带选项（支持按类开关或纯文本轻量模式）。

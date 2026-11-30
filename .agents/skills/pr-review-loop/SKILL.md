@@ -54,7 +54,7 @@ gh api "repos/$repo/issues/$num/comments" --paginate | ConvertFrom-Json |
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p memotrace-cli -- doctor
+cargo run -p chatfolio-cli -- doctor
 npx --yes @fission-ai/openspec validate --all --strict --no-interactive
 ```
 
