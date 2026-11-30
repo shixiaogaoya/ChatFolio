@@ -28,8 +28,49 @@ expect_used = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 
+# 工作区 7 个小 crate 保留最小 opt-level=1，配合下方加密依赖 opt-level=3 让泛型 pbkdf2_hmac 单态化外层提速，
+# 同时不加 package."*"，避免 300+ 非加密依赖在 CI 编译/Clippy 时承受 LLVM 优化开销
 [profile.dev]
 opt-level = 1
 
-[profile.dev.package."*"]
-opt-level = 2
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
+[profile.dev.package.cbc]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.cpufeatures]
+opt-level = 3
+
+[profile.dev.package.crypto-common]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.ecb]
+opt-level = 3
+
+[profile.dev.package.generic-array]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.md-5]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.subtle]
+opt-level = 3

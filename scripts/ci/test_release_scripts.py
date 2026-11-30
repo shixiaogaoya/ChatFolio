@@ -862,8 +862,10 @@ class WorkflowStructureTests(unittest.TestCase):
             "CARGO_PROFILE_DEV_DEBUG: \"line-tables-only\"",
             "Set-MpPreference -DisableRealtimeMonitoring $true",
             "Swatinem/rust-cache@v2",
+            "prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}",
             "shared-key: windows-test",
             "shared-key: windows-release",
+            "run_bundle:",
             "cargo nextest run --workspace",
             "fetch_ffmpeg.py --verify-lgpl",
             "npx tauri build --bundles nsis",
@@ -873,10 +875,12 @@ class WorkflowStructureTests(unittest.TestCase):
         ):
             self.assertIn(required, ci_text, msg=f"ci.yml 缺少关键配置：{required}")
 
-        # bundle-windows 不得依赖 rust-windows，也不得在 pull_request 运行
+        # bundle-windows 仅可依赖轻量的 changes 分流作业，严禁依赖 rust-windows，也不得在 pull_request 运行
         bundle_section = ci_text.split("  bundle-windows:", 1)[1]
-        self.assertNotIn("needs:", bundle_section)
+        self.assertIn("needs: changes", bundle_section)
+        self.assertNotIn("rust-windows", bundle_section)
         self.assertNotIn("pull_request", bundle_section)
+        self.assertIn('RUSTFLAGS: "-C linker=lld-link"', bundle_section)
 
         # release.yml: Ubuntu runner、actions:read、仅等 CI + 下载 + 复验 + 发布，不编译也不含 FFmpeg 下载
         for required in (

@@ -282,6 +282,7 @@ fn fts_never_leaks_aes_key_and_avoids_cross_sentence_phrase_false_positives()
     };
     {
         let conn = Connection::open(&msg0_path)?;
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;")?;
         let img_secret =
             r#"<msg><img md5="9999" aeskey="SYNTHETIC_SECRET_AESKEY_999" length="512" /></msg>"#;
         let quote_secret = r"<msg><appmsg><type>57</type><title>普通回复合同</title><refermsg><type>3</type><svrid>700002</svrid><displayname>Alice</displayname><content>&lt;msg&gt;&lt;img aeskey=&quot;QUOTE_SECRET_888&quot; /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>";
@@ -301,6 +302,7 @@ fn fts_never_leaks_aes_key_and_avoids_cross_sentence_phrase_false_positives()
             &format!("INSERT INTO \"{direct_table}\" VALUES (904, 700904, 1, 2, 1764317930, 0, ?1, NULL)"),
             ["请签署正式合同文档"],
         )?;
+        conn.execute_batch("COMMIT;")?;
     }
 
     let db = AccountDb::open_db_dir(
@@ -467,6 +469,7 @@ fn seed_pure_media_batch_plus_text(
         tbl
     };
     let conn = Connection::open(msg0_path)?;
+    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;")?;
     let img_xml = r#"<msg><img md5="abcd" length="100" /></msg>"#;
     for lid in 950..956 {
         conn.execute(
@@ -478,6 +481,7 @@ fn seed_pure_media_batch_plus_text(
         &format!("INSERT INTO \"{direct_table}\" VALUES (960, 700960, 1, 2, 1764319000, 0, ?1, NULL)"),
         ["纯媒体批之后的合同v4"],
     )?;
+    conn.execute_batch("COMMIT;")?;
     Ok(direct_table)
 }
 
@@ -492,10 +496,12 @@ fn append_followup_message_and_verify(
 ) -> Result<(), Box<dyn std::error::Error>> {
     {
         let conn = Connection::open(msg0_path)?;
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;")?;
         conn.execute(
             &format!("INSERT INTO \"{direct_table}\" VALUES (961, 700961, 1, 2, 1764319100, 0, ?1, NULL)"),
             ["增量追加的合同v4报告"],
         )?;
+        conn.execute_batch("COMMIT;")?;
     }
     let db2 = AccountDb::open_db_dir(decrypted_db_dir, wxid, Some(source_account_dir))?;
     let status_before_inc = FtsIndex::status_readonly(workspace_dir, account_id, Some(&db2))?;

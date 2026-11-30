@@ -23,6 +23,23 @@ fn must_ok<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
     }
 }
 
+fn open_fast_test_db(path: &Path, ctx: &str) -> Connection {
+    let conn = must_ok(Connection::open(path), ctx);
+    must_ok(
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             BEGIN;",
+        ),
+        "开启测试库事务写盘模式",
+    );
+    conn
+}
+
+fn commit_fast_test_db(conn: Connection) {
+    must_ok(conn.execute_batch("COMMIT;"), "提交测试库事务");
+}
+
 fn synthetic_jpeg_bytes(payload_len: usize) -> Vec<u8> {
     let mut img = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
     for idx in img.len()..payload_len {
@@ -149,7 +166,7 @@ fn inject_extra_media_fixtures(
         "写入本地明文表情 PNG",
     );
 
-    let hardlink_conn = must_ok(Connection::open(db_dir.join("hardlink.db")), "打开 hardlink.db");
+    let hardlink_conn = open_fast_test_db(&db_dir.join("hardlink.db"), "打开 hardlink.db");
     must_ok(
         hardlink_conn.execute(
             "INSERT INTO image_hardlink_info_v4 VALUES (?1, 'v1_valid.dat', 400, NULL, 1)",
@@ -171,8 +188,9 @@ fn inject_extra_media_fixtures(
         ),
         "插入 WxAM 缩略图 hardlink",
     );
+    commit_fast_test_db(hardlink_conn);
 
-    let media_conn = must_ok(Connection::open(db_dir.join("media_0.db")), "打开 media_0.db");
+    let media_conn = open_fast_test_db(&db_dir.join("media_0.db"), "打开 media_0.db");
     must_ok(
         media_conn.execute(
             "UPDATE VoiceInfo SET voice_data = ?1 WHERE server_id = 700003",
@@ -180,6 +198,7 @@ fn inject_extra_media_fixtures(
         ),
         "更新合成语音为有效 SILK v3",
     );
+    commit_fast_test_db(media_conn);
 }
 
 fn inject_extra_export_test_records(
@@ -199,7 +218,7 @@ fn inject_extra_export_test_records(
         emoji_md5,
     );
 
-    let msg_conn = must_ok(Connection::open(db_dir.join("message_0.db")), "打开 message_0.db");
+    let msg_conn = open_fast_test_db(&db_dir.join("message_0.db"), "打开 message_0.db");
     let table_name = find_msg_table_for_direct(&msg_conn);
 
     let xss_payload = "防注入验证 </script><img onerror=alert(1)> <!-- comment --> \u{2028}行\u{2029}段";
@@ -260,6 +279,7 @@ fn inject_extra_export_test_records(
         ),
         "插入跨月消息",
     );
+    commit_fast_test_db(msg_conn);
 }
 
 fn find_msg_table_for_direct(conn: &Connection) -> String {

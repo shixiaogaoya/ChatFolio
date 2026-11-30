@@ -43,7 +43,7 @@ npx tauri signer generate -w "$HOME\chatfolio-release-signing.key"
 
 > [!NOTE]
 > 双段发版架构约定如下：
-> - **打包阶段（`ci.yml`）**：仅在推送 `main` 或手动触发 `ci.yml` 时运行并行作业 `bundle-windows`（PR 阶段不打包，节省算力且隔离发布私钥）。只有在推送 `main` 时才会注入可选签名密钥；若未配置上述 Secrets，会构建无签名产物并在 `bundle-metadata.json` 中显式标记 `signature_status = "unsigned"`，上传保留 30 天的 `chatfolio-windows-<sha>` artifact。
+> - **打包阶段（`ci.yml`）**：仅在推送 `main` 且涉及代码/依赖/打包清单/构建配置变更，或手动触发 `ci.yml`（`Actions → CI → Run workflow`）时运行并行作业 `bundle-windows`（PR 阶段不打包，纯文档/README/截图/OpenSpec 变更推送到 `main` 会经 `changes` 作业自动跳过 `rust-windows` 与 `bundle-windows`，节省算力且隔离发布私钥）。正式打 tag 应始终指向已产出已签名 `chatfolio-windows-<sha>` 产物的代码/版本提交。只有在推送 `main` 时才会注入可选签名密钥；若未配置上述 Secrets，会构建无签名产物并在 `bundle-metadata.json` 中显式标记 `signature_status = "unsigned"`，上传保留 30 天的 `chatfolio-windows-<sha>` artifact。
 > - **发布阶段（`release.yml`）**：运行在轻量 Linux Runner 上，不再重复编译。先以仓库四方一致版本（`Cargo.toml` / `src-tauri/tauri.conf.json` 为准）校对发布 tag，等待同一提交 `<sha>` 上 `ci.yml` 的 `rust-windows` 与 `bundle-windows` 均成功，随后跨工作流下载该 artifact 并复验 SHA-256、隐私与版本号。
 > - **签名强门禁**：正式发布（非预发布、非 `dry_run`）发现产物为 `unsigned`、或只配置了一半 Secrets 时，流水线会直接失败阻断；预发布 tag（如 `v0.1.0-rc.1`）与 `workflow_dispatch` + `dry_run: true` 允许无签名产物演练或挂出 **Pre-release**（不生成或剔除 `latest.json`，不占用 `/releases/latest`）。
 

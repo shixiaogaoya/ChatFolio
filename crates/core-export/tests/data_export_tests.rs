@@ -24,6 +24,23 @@ fn must_ok<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
     }
 }
 
+fn open_fast_test_db(path: &Path, ctx: &str) -> Connection {
+    let conn = must_ok(Connection::open(path), ctx);
+    must_ok(
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             BEGIN;",
+        ),
+        "开启测试库事务写盘模式",
+    );
+    conn
+}
+
+fn commit_fast_test_db(conn: Connection) {
+    must_ok(conn.execute_batch("COMMIT;"), "提交测试库事务");
+}
+
 fn synthetic_jpeg_bytes(payload_len: usize) -> Vec<u8> {
     let mut img = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
     for idx in img.len()..payload_len {
@@ -182,7 +199,7 @@ fn inject_test_media_fixtures(
         "写入本地明文表情 PNG",
     );
 
-    let hardlink_conn = must_ok(Connection::open(db_dir.join("hardlink.db")), "打开 hardlink.db");
+    let hardlink_conn = open_fast_test_db(&db_dir.join("hardlink.db"), "打开 hardlink.db");
     must_ok(
         hardlink_conn.execute(
             "INSERT INTO image_hardlink_info_v4 VALUES (?1, 'v1_shared.dat', 420, NULL, 1)",
@@ -204,8 +221,9 @@ fn inject_test_media_fixtures(
         ),
         "插入 WxAM 缩略图 hardlink",
     );
+    commit_fast_test_db(hardlink_conn);
 
-    let media_conn = must_ok(Connection::open(db_dir.join("media_0.db")), "打开 media_0.db");
+    let media_conn = open_fast_test_db(&db_dir.join("media_0.db"), "打开 media_0.db");
     must_ok(
         media_conn.execute(
             "UPDATE VoiceInfo SET voice_data = ?1 WHERE server_id = 700003",
@@ -213,10 +231,11 @@ fn inject_test_media_fixtures(
         ),
         "更新合成语音为有效 SILK v3",
     );
+    commit_fast_test_db(media_conn);
 }
 
 fn inject_test_messages(db_dir: &Path, valid_v1_md5: &str, wxam_md5: &str, emoji_md5: &str) {
-    let msg_conn = must_ok(Connection::open(db_dir.join("message_0.db")), "打开 message_0.db");
+    let msg_conn = open_fast_test_db(&db_dir.join("message_0.db"), "打开 message_0.db");
     let table_name = find_direct_msg_table(&msg_conn);
 
     let md_injection = "# 伪标题\n| 列1 | 列2 |\n[恶意链接](javascript:alert(1)) <img onerror=alert(1)> *斜体* `代码`";
@@ -278,6 +297,7 @@ fn inject_test_messages(db_dir: &Path, valid_v1_md5: &str, wxam_md5: &str, emoji
         ),
         "插入不安全协议链接消息",
     );
+    commit_fast_test_db(msg_conn);
 }
 
 #[test]
@@ -388,7 +408,7 @@ fn markdown_export_covers_16_kinds_escaping_relative_dedup_assets_and_text_only(
 }
 
 fn append_same_second_and_newer_delta(db_dir: &Path, group_table: &str) {
-    let conn1 = must_ok(Connection::open(db_dir.join("message_1.db")), "打开 message_1.db");
+    let conn1 = open_fast_test_db(&db_dir.join("message_1.db"), "打开 message_1.db");
     must_ok(
         conn1.execute(
             &format!("INSERT INTO \"{group_table}\" VALUES (200, 800201, 1, 2, 1764320000, 0, ?1, NULL)"),
@@ -403,9 +423,9 @@ fn append_same_second_and_newer_delta(db_dir: &Path, group_table: &str) {
         ),
         "插入后续新秒消息",
     );
-    drop(conn1);
+    commit_fast_test_db(conn1);
 
-    let conn0 = must_ok(Connection::open(db_dir.join("message_0.db")), "再次打开 message_0.db");
+    let conn0 = open_fast_test_db(&db_dir.join("message_0.db"), "再次打开 message_0.db");
     must_ok(
         conn0.execute(
             &format!("INSERT INTO \"{group_table}\" VALUES (201, 800202, 1, 1, 1764320000, 0, ?1, NULL)"),
@@ -413,6 +433,7 @@ fn append_same_second_and_newer_delta(db_dir: &Path, group_table: &str) {
         ),
         "插入同秒更高 local_id 消息",
     );
+    commit_fast_test_db(conn0);
 }
 
 fn assert_json_dir_sanitized(out_dir: &Path, expected_files: usize) {
@@ -468,7 +489,7 @@ fn json_export_two_round_same_second_cross_shard_cursor_and_zero_delta_idempoten
         open_synthetic_source_with_override(&base, None, None);
     inject_markdown_and_media_records(&db_dir, &src_dir);
 
-    let conn0 = must_ok(Connection::open(db_dir.join("message_0.db")), "打开 message_0.db");
+    let conn0 = open_fast_test_db(&db_dir.join("message_0.db"), "打开 message_0.db");
     let group_table = find_table_for_session(&conn0, &group_id);
     must_ok(
         conn0.execute(
@@ -477,7 +498,7 @@ fn json_export_two_round_same_second_cross_shard_cursor_and_zero_delta_idempoten
         ),
         "插入第一轮同秒基准消息",
     );
-    drop(conn0);
+    commit_fast_test_db(conn0);
 
     let out_r1 = tmp.path().join("json_r1");
     let r1 = run_json_round(&src_r1, out_r1.clone(), MediaExportOptions::all(), None, None);
@@ -820,8 +841,8 @@ fn invalid_avatar_bytes_skip_broken_png_and_emit_warning() {
     let tmp = must_ok(TempDir::new(), "创建临时目录");
     let synth = must_ok(generate_synthetic_account(tmp.path()), "生成合成账号");
 
-    let head_conn = must_ok(
-        Connection::open(synth.decrypted_db_dir.join("head_image.db")),
+    let head_conn = open_fast_test_db(
+        &synth.decrypted_db_dir.join("head_image.db"),
         "打开头像库",
     );
     must_ok(
@@ -831,7 +852,7 @@ fn invalid_avatar_bytes_skip_broken_png_and_emit_warning() {
         ),
         "写入无效头像字节",
     );
-    drop(head_conn);
+    commit_fast_test_db(head_conn);
 
     let db = must_ok(
         AccountDb::open_db_dir(

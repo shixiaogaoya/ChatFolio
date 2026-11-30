@@ -121,8 +121,18 @@ pub fn generate_synthetic_account(base_dir: &Path) -> Result<SyntheticWorkspace,
     })
 }
 
-fn create_contact_db(path: &Path, self_wxid: &str, group_id: &str) -> Result<(), DbError> {
+fn open_synthetic_db(path: &Path) -> Result<Connection, DbError> {
     let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA synchronous = OFF;
+         PRAGMA journal_mode = MEMORY;
+         BEGIN;",
+    )?;
+    Ok(conn)
+}
+
+fn create_contact_db(path: &Path, self_wxid: &str, group_id: &str) -> Result<(), DbError> {
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE contact (
             username TEXT PRIMARY KEY,
@@ -159,11 +169,12 @@ fn create_contact_db(path: &Path, self_wxid: &str, group_id: &str) -> Result<(),
         "INSERT INTO stranger VALUES ('wxid_synthetic_charlie', 'charlie_id', 'Charlie', '', '')",
         [],
     )?;
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }
 
 fn create_session_db(path: &Path, direct_id: &str, group_id: &str) -> Result<(), DbError> {
-    let conn = Connection::open(path)?;
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE SessionTable (
             username TEXT PRIMARY KEY,
@@ -182,6 +193,7 @@ fn create_session_db(path: &Path, direct_id: &str, group_id: &str) -> Result<(),
         "INSERT INTO SessionTable VALUES (?1, 2, 3, '群聊最新消息', 1764317500, 'Bob')",
         [group_id],
     )?;
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }
 
@@ -196,7 +208,7 @@ fn create_message_shard_0(
     voice_server_id: i64,
     voice_local_id: i64,
 ) -> Result<(), DbError> {
-    let conn = Connection::open(path)?;
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE Name2Id (
             id INTEGER PRIMARY KEY,
@@ -301,6 +313,7 @@ fn create_message_shard_0(
         ["群聊第2条自己发送的消息（分片0）"],
     )?;
 
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }
 
@@ -310,7 +323,7 @@ fn create_message_shard_1(
     group_id: &str,
     missing_video_md5: &str,
 ) -> Result<(), DbError> {
-    let conn = Connection::open(path)?;
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE Name2Id (
             id INTEGER PRIMARY KEY,
@@ -380,6 +393,7 @@ fn create_message_shard_1(
         [zstd_group_text],
     )?;
 
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }
 
@@ -389,7 +403,7 @@ fn create_media_db(
     voice_local_id: i64,
     voice_server_id: i64,
 ) -> Result<(), DbError> {
-    let conn = Connection::open(path)?;
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE Name2Id (
             id INTEGER PRIMARY KEY,
@@ -410,11 +424,12 @@ fn create_media_db(
         "INSERT INTO VoiceInfo VALUES (1, ?1, ?2, 1764316900, ?3)",
         rusqlite::params![voice_local_id, voice_server_id, silk_bytes],
     )?;
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }
 
 fn create_head_image_db(path: &Path, self_wxid: &str) -> Result<(), DbError> {
-    let conn = Connection::open(path)?;
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE head_image (
             username TEXT PRIMARY KEY,
@@ -432,6 +447,7 @@ fn create_head_image_db(path: &Path, self_wxid: &str) -> Result<(), DbError> {
         "INSERT INTO head_image VALUES (?1, 'aaaa1111aaaa1111aaaa1111aaaa1111', ?2, 1764316800)",
         rusqlite::params![self_wxid, synthetic_png.as_slice()],
     )?;
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }
 
@@ -441,7 +457,7 @@ fn create_hardlink_db(
     missing_video_md5: &str,
     existing_file_md5: &str,
 ) -> Result<(), DbError> {
-    let conn = Connection::open(path)?;
+    let conn = open_synthetic_db(path)?;
     conn.execute_batch(
         "CREATE TABLE dir2id (
             id INTEGER PRIMARY KEY,
@@ -496,5 +512,6 @@ fn create_hardlink_db(
         [existing_file_md5],
     )?;
 
+    conn.execute_batch("COMMIT;")?;
     Ok(())
 }

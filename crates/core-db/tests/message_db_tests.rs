@@ -1441,20 +1441,24 @@ fn list_sessions_filters_placeholders_and_marks_folded_groups()
 
     let contact_conn = rusqlite::Connection::open(db_dir.join("contact.db"))?;
     contact_conn.execute_batch(
-        "CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT, flag INTEGER);
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT, flag INTEGER);
          INSERT INTO contact VALUES ('wxid_synthetic_direct', NULL, '普通好友', NULL, NULL, 2);
          INSERT INTO contact VALUES ('synthetic_folded@chatroom', NULL, '已折叠群', NULL, NULL, 268435458);
-         INSERT INTO contact VALUES ('synthetic_normal@chatroom', NULL, '普通群', NULL, NULL, 2);",
+         INSERT INTO contact VALUES ('synthetic_normal@chatroom', NULL, '普通群', NULL, NULL, 2);
+         COMMIT;",
     )?;
     drop(contact_conn);
 
     let session_conn = rusqlite::Connection::open(db_dir.join("session.db"))?;
     session_conn.execute_batch(
-        "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT, last_sender_display_name TEXT);
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT, last_sender_display_name TEXT);
          INSERT INTO SessionTable VALUES ('@placeholder_foldgroup', 1764320900, '已折叠群: 最新消息', '');
          INSERT INTO SessionTable VALUES ('wxid_synthetic_direct', 1764320800, '在吗', '普通好友');
          INSERT INTO SessionTable VALUES ('synthetic_folded@chatroom', 1764320700, '最新消息', '成员A');
-         INSERT INTO SessionTable VALUES ('synthetic_normal@chatroom', 1764320600, '群消息', '成员B');",
+         INSERT INTO SessionTable VALUES ('synthetic_normal@chatroom', 1764320600, '群消息', '成员B');
+         COMMIT;",
     )?;
     drop(session_conn);
 
@@ -1489,16 +1493,20 @@ fn list_sessions_filters_placeholders_and_marks_folded_groups()
     std::fs::create_dir_all(&legacy_dir)?;
     let legacy_contact = rusqlite::Connection::open(legacy_dir.join("contact.db"))?;
     legacy_contact.execute_batch(
-        "CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT);
-         INSERT INTO contact VALUES ('legacy_group@chatroom', '旧版群');",
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT);
+         INSERT INTO contact VALUES ('legacy_group@chatroom', '旧版群');
+         COMMIT;",
     )?;
     drop(legacy_contact);
 
     let legacy_session = rusqlite::Connection::open(legacy_dir.join("session.db"))?;
     legacy_session.execute_batch(
-        "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT);
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT);
          INSERT INTO SessionTable VALUES ('@placeholder_foldgroup', 1764320500, '占位');
-         INSERT INTO SessionTable VALUES ('legacy_group@chatroom', 1764320400, '消息');",
+         INSERT INTO SessionTable VALUES ('legacy_group@chatroom', 1764320400, '消息');
+         COMMIT;",
     )?;
     drop(legacy_session);
 
@@ -1536,17 +1544,20 @@ fn biz_message_shards_biz_info_classification_and_self_identity_work()
 
     let contact_conn = rusqlite::Connection::open(contact_dir.join("contact.db"))?;
     contact_conn.execute_batch(
-        "CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT, flag INTEGER);
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT, flag INTEGER);
          CREATE TABLE biz_info(username TEXT PRIMARY KEY, type INTEGER);
          INSERT INTO contact VALUES ('wxid_synthetic_me', 'alias_me', '我的昵称', NULL, 'aabbccddeeff00112233445566778899', 1);
          INSERT INTO contact VALUES ('gh_service_01', NULL, '某银行服务号', NULL, NULL, 3);
          INSERT INTO contact VALUES ('gh_sub_01', NULL, '某科技订阅号', NULL, '11223344556677889900aabbccddeeff', 3);
          INSERT INTO biz_info VALUES ('gh_service_01', 1);
-         INSERT INTO biz_info VALUES ('gh_sub_01', 0);",
+         INSERT INTO biz_info VALUES ('gh_sub_01', 0);
+         COMMIT;",
     )?;
     drop(contact_conn);
 
     let head_conn = rusqlite::Connection::open(head_dir.join("head_image.db"))?;
+    head_conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;")?;
     let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
     head_conn.execute(
         "CREATE TABLE head_image(username TEXT PRIMARY KEY, md5 TEXT, image_buffer BLOB, update_time INTEGER);",
@@ -1560,16 +1571,19 @@ fn biz_message_shards_biz_info_classification_and_self_identity_work()
         "INSERT INTO head_image VALUES ('alias_fallback_sub', '11223344556677889900aabbccddeeff', ?1, 1764320000);",
         [&png_bytes],
     )?;
+    head_conn.execute_batch("COMMIT;")?;
     drop(head_conn);
 
     let session_conn = rusqlite::Connection::open(session_dir.join("session.db"))?;
     session_conn.execute_batch(
-        "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT, last_sender_display_name TEXT);
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT, last_sender_display_name TEXT);
          INSERT INTO SessionTable VALUES ('brandservicesessionholder', 1764320900, '通知', '某银行服务号');
          INSERT INTO SessionTable VALUES ('brandsessionholder', 1764320850, '文章', '');
          INSERT INTO SessionTable VALUES ('gh_service_01', 1764320800, '服务通知摘要', '');
          INSERT INTO SessionTable VALUES ('gh_sub_01', 1764320700, '推送摘要', '');
-         INSERT INTO SessionTable VALUES ('notifymessage', 1764320600, '支付通知', '不应该成为标题');",
+         INSERT INTO SessionTable VALUES ('notifymessage', 1764320600, '支付通知', '不应该成为标题');
+         COMMIT;",
     )?;
     drop(session_conn);
 
@@ -1577,8 +1591,10 @@ fn biz_message_shards_biz_info_classification_and_self_identity_work()
     let biz_msg_conn = rusqlite::Connection::open(msg_dir.join("biz_message_0.db"))?;
     let service_table = "Msg_78c43abc58025b9c150733571c39a052";
     biz_msg_conn.execute_batch(&format!(
-        "CREATE TABLE {service_table}(local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER);
-         INSERT INTO {service_table} VALUES (1, 1001, 1, 1764320800, 1, '来自服务号的消息', 0);"
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE {service_table}(local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER);
+         INSERT INTO {service_table} VALUES (1, 1001, 1, 1764320800, 1, '来自服务号的消息', 0);
+         COMMIT;"
     ))?;
     drop(biz_msg_conn);
 

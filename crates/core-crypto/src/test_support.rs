@@ -37,7 +37,8 @@ pub fn build_plaintext_sqlite_with_reserve(
         let conn = Connection::open(&db_path)
             .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = DELETE;
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = DELETE;
              PRAGMA page_size = 4096;
              PRAGMA user_version = 1;",
         )
@@ -61,10 +62,18 @@ pub fn build_plaintext_sqlite_with_reserve(
     {
         let conn = Connection::open(&db_path)
             .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = MEMORY;
+             BEGIN;",
+        )
+        .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
         for stmt in statements {
             conn.execute_batch(stmt)
                 .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
         }
+        conn.execute_batch("COMMIT;")
+            .map_err(|err| CryptoError::Sqlite(err.to_string()))?;
     }
 
     fs::read(&db_path)

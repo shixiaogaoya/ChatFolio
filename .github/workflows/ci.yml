@@ -20,6 +20,7 @@ jobs:
     outputs:
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_frontend: ${{ steps.filter.outputs.run_frontend }}
+      run_bundle: ${{ steps.filter.outputs.run_bundle }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -40,10 +41,16 @@ jobs:
           set -euo pipefail
           run_rust=false
           run_frontend=false
+          run_bundle=false
+          is_main_push=false
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME_FULL" == "refs/heads/main" ]]; then
+            is_main_push=true
+          fi
 
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] || [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME_FULL" == "refs/heads/main" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             run_rust=true
             run_frontend=true
+            run_bundle=true
           else
             files=""
             resolved=false
@@ -62,20 +69,32 @@ jobs:
             if [[ "$resolved" != "true" ]]; then
               run_rust=true
               run_frontend=true
+              if [[ "$is_main_push" == "true" ]]; then
+                run_bundle=true
+              fi
             else
-              rust_re='^(Cargo\.(toml|lock)|crates/|src-tauri/tauri\.[^/]+\.conf\.json|src-tauri/|src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml|scripts/ci/)'
-              frontend_re='^(src/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml)'
+              rust_re='^(Cargo\.(toml|lock)|crates/|src-tauri/|\.github/workflows/ci\.yml|scripts/ci/)'
+              frontend_re='^(src/|public/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml)'
+              bundle_extra_re='^(LICENSE|THIRD_PARTY_NOTICES\.md)$'
               if printf '%s\n' "$files" | grep -Eq "$rust_re"; then
                 run_rust=true
               fi
               if printf '%s\n' "$files" | grep -Eq "$frontend_re"; then
                 run_frontend=true
               fi
+              if [[ "$is_main_push" == "true" ]]; then
+                if printf '%s\n' "$files" | grep -Eq "$rust_re" || printf '%s\n' "$files" | grep -Eq "$frontend_re" || printf '%s\n' "$files" | grep -Eq "$bundle_extra_re"; then
+                  run_bundle=true
+                  run_rust=true
+                fi
+              fi
             fi
           fi
 
+          echo "Filter result: event=${EVENT_NAME} ref=${GITHUB_REF_NAME_FULL} run_rust=${run_rust} run_frontend=${run_frontend} run_bundle=${run_bundle}"
           echo "run_rust=${run_rust}" >> "$GITHUB_OUTPUT"
           echo "run_frontend=${run_frontend}" >> "$GITHUB_OUTPUT"
+          echo "run_bundle=${run_bundle}" >> "$GITHUB_OUTPUT"
 
   openspec-and-policy:
     needs: changes
@@ -119,7 +138,7 @@ jobs:
 
   rust-windows:
     needs: changes
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.run_rust == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.run_rust == 'true'
     runs-on: windows-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
@@ -173,6 +192,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
           shared-key: windows-test
           workspaces: ". -> ../dev-drive/target"
 
@@ -225,11 +245,13 @@ jobs:
         run: cargo run -p chatfolio-cli -- doctor
 
   bundle-windows:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.run_bundle == 'true')
     runs-on: windows-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C linker=lld-link"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -276,6 +298,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
           shared-key: windows-release
           workspaces: ". -> ../dev-drive/target"
 
