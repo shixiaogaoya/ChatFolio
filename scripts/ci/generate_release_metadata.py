@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 from typing import Any, Sequence
@@ -26,6 +27,8 @@ import audit_redlines as redlines  # noqa: E402
 
 SHA256SUMS_NAME = "SHA256SUMS.txt"
 LATEST_JSON_NAME = "latest.json"
+BUNDLE_METADATA_NAME = "bundle-metadata.json"
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 STREAM_CHUNK_BYTES = 64 * 1024
 
 
@@ -165,6 +168,87 @@ def generate_sha256sums(dist_dir: Path) -> Path:
     return target
 
 
+def generate_bundle_metadata(
+    *,
+    output_path: Path,
+    dist_dir: Path,
+    commit_sha: str,
+    version: str,
+    signed: bool,
+    source_event: str = "",
+    source_ref: str = "",
+    workflow_run_id: str = "",
+    built_at: str | None = None,
+) -> Path:
+    """生成位于发布目录之外的构建产物元数据 JSON（供 release.yml 复验签名与来源）。"""
+    if not dist_dir.is_dir():
+        raise ReleaseMetadataError(f"发布目录不存在：{dist_dir}")
+    if output_path.is_symlink():
+        raise ReleaseMetadataError(f"拒绝覆盖符号链接元数据路径：{output_path}")
+    if output_path.exists() and output_path.is_dir():
+        raise ReleaseMetadataError(f"元数据输出路径为目录，拒绝写入：{output_path}")
+
+    resolved_dist = dist_dir.resolve()
+    resolved_output = output_path.resolve()
+    try:
+        resolved_output.relative_to(resolved_dist)
+    except ValueError:
+        pass
+    else:
+        raise ReleaseMetadataError(
+            f"`--bundle-metadata` 必须位于 `--dist-dir` 目录之外：{output_path}"
+        )
+
+    clean_version = version.strip().lstrip("v")
+    if not clean_version:
+        raise ReleaseMetadataError("生成产物元数据必须提供非空版本号（`--bundle-version` 或 `--version`）")
+
+    clean_sha = commit_sha.strip().lower()
+    if not COMMIT_SHA_RE.match(clean_sha):
+        raise ReleaseMetadataError(f"`--commit-sha` 必须为 40 位十六进制提交哈希：{commit_sha!r}")
+
+    sums_path = dist_dir / SHA256SUMS_NAME
+    if not sums_path.is_file() or sums_path.is_symlink():
+        raise ReleaseMetadataError(f"发布目录缺少有效的 {SHA256SUMS_NAME}：{sums_path}")
+    sums_sha256 = _compute_sha256(sums_path).lower()
+
+    if signed:
+        latest_path = dist_dir / LATEST_JSON_NAME
+        if not latest_path.is_file() or latest_path.is_symlink():
+            raise ReleaseMetadataError("标记 `--signed` 时发布目录必须包含 `latest.json`")
+        sig_files = [
+            item
+            for item in dist_dir.iterdir()
+            if item.is_file() and not item.is_symlink() and item.name.endswith(".exe.sig")
+        ]
+        if not sig_files:
+            raise ReleaseMetadataError("标记 `--signed` 时发布目录必须包含至少一个 `*.exe.sig` 签名文件")
+
+    clean_built_at = (
+        built_at.strip()
+        if built_at and built_at.strip()
+        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "commit_sha": clean_sha,
+        "version": clean_version,
+        "signed": bool(signed),
+        "signature_status": "signed" if signed else "unsigned",
+        "source_event": source_event.strip(),
+        "source_ref": source_ref.strip(),
+        "workflow_run_id": workflow_run_id.strip(),
+        "built_at": clean_built_at,
+        "dist_sha256sums_sha256": sums_sha256,
+    }
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    _scan_text_clean(content, resolved_output.name)
+
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    _write_text_atomic(resolved_output, content)
+    return resolved_output
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="生成发布产物 SHA256SUMS.txt 与 latest.json")
     parser.add_argument("--dist-dir", type=Path, required=True, help="发布产物目录")
@@ -183,6 +267,42 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--require-updater",
         action="store_true",
         help="强制要求同时生成 latest.json（缺参数直接失败）",
+    )
+    parser.add_argument(
+        "--bundle-metadata",
+        type=Path,
+        default=None,
+        help="可选：输出构建产物元数据 JSON 路径（须位于 --dist-dir 之外）",
+    )
+    parser.add_argument(
+        "--commit-sha",
+        default="",
+        help="可选：构建来源 40 位 Git commit SHA（生成 --bundle-metadata 时必填）",
+    )
+    parser.add_argument(
+        "--signed",
+        action="store_true",
+        help="标记产物为已签名（signed）；未传时标记为 unsigned",
+    )
+    parser.add_argument(
+        "--source-event",
+        default="",
+        help="可选：触发构建的 GitHub event 名称",
+    )
+    parser.add_argument(
+        "--source-ref",
+        default="",
+        help="可选：触发构建的 Git ref",
+    )
+    parser.add_argument(
+        "--workflow-run-id",
+        default="",
+        help="可选：构建所属 GitHub Actions run ID",
+    )
+    parser.add_argument(
+        "--bundle-version",
+        default="",
+        help="可选：写入产物元数据的包版本号（默认回落 --version）",
     )
     return parser.parse_args(argv)
 
@@ -224,9 +344,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             generated_latest = True
 
         sums_path = generate_sha256sums(args.dist_dir)
+        meta_path: Path | None = None
+        if args.bundle_metadata is not None:
+            bundle_ver = args.bundle_version.strip() or args.version.strip()
+            meta_path = generate_bundle_metadata(
+                output_path=args.bundle_metadata,
+                dist_dir=args.dist_dir,
+                commit_sha=args.commit_sha,
+                version=bundle_ver,
+                signed=args.signed,
+                source_event=args.source_event,
+                source_ref=args.source_ref,
+                workflow_run_id=args.workflow_run_id,
+            )
         print(
             f"Release metadata generated: {sums_path} "
-            f"(latest.json={'yes' if generated_latest else 'no'})"
+            f"(latest.json={'yes' if generated_latest else 'no'}"
+            f"{f', bundle_metadata={meta_path}' if meta_path is not None else ''})"
         )
         return 0
     except ReleaseMetadataError as exc:

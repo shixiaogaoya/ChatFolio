@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "仅演练构建与脱敏核验，不创建 GitHub Release"
+        description: "仅演练跨工作流下载与脱敏核验，不创建 GitHub Release"
         type: boolean
         default: true
       release_tag:
@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,293 +29,204 @@ concurrency:
 
 jobs:
   release-windows:
-    runs-on: windows-latest
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: npm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Resolve release metadata
+      - name: Resolve and validate release metadata
         id: meta
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
-          $pkg = Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json
-          $version = $pkg.version
-          $isTag = ("${{ github.event_name }}" -eq "push") -and ("${{ github.ref }}".StartsWith("refs/tags/v"))
-          $dryRun = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.dry_run }}".ToLower() } else { "false" }
-          if ($isTag) {
-            $tagName = "${{ github.ref_name }}"
-          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $customTag = "${{ inputs.release_tag }}".Trim()
-            if ($customTag) {
-              if (-not $customTag.StartsWith("v")) {
-                throw "手动指定的 release_tag 必须以 v 开头（例如 v0.1.0 或 v0.1.0-rc.1）：$customTag"
-              }
-              $tagName = $customTag
-            } else {
-              $tagName = "v$version"
-            }
-          } else {
-            $tagName = "v$version"
-          }
-          $tagHasPrerelease = $tagName -match '^v\d+\.\d+\.\d+-[0-9A-Za-z.-]+$'
-          $dispatchPrerelease = ("${{ github.event_name }}" -eq "workflow_dispatch") -and ("${{ inputs.prerelease }}".ToLower() -eq "true")
-          $isPrerelease = $tagHasPrerelease -or $dispatchPrerelease
-          $shouldPublishRelease = ($dryRun -ne "true")
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "is_tag=$($isTag.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "dry_run=$dryRun" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "is_prerelease=$($isPrerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "should_publish_release=$($shouldPublishRelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          set -euo pipefail
+          version=$(python3 -B scripts/ci/verify_release_bundle.py --repo-only --print-version)
+          event_name="${{ github.event_name }}"
+          ref_full="${{ github.ref }}"
+          is_tag="false"
+          if [[ "$event_name" == "push" && "$ref_full" == refs/tags/v* ]]; then
+            is_tag="true"
+          fi
 
-      - name: Audit redlines (full)
-        run: python -B scripts/ci/audit_redlines.py
+          if [[ "$event_name" == "workflow_dispatch" ]]; then
+            dry_run="${{ inputs.dry_run }}"
+            dry_run="${dry_run,,}"
+          else
+            dry_run="false"
+          fi
 
-      - name: Validate OpenSpec
-        run: npx --yes @fission-ai/openspec validate --all --strict --no-interactive
+          if [[ "$is_tag" == "true" ]]; then
+            tag_name="${{ github.ref_name }}"
+          elif [[ "$event_name" == "workflow_dispatch" ]]; then
+            custom_tag="${{ inputs.release_tag }}"
+            custom_tag="${custom_tag#"${custom_tag%%[![:space:]]*}"}"
+            custom_tag="${custom_tag%"${custom_tag##*[![:space:]]}"}"
+            if [[ -n "$custom_tag" ]]; then
+              if [[ "$custom_tag" != v* ]]; then
+                echo "ERROR: 手动指定的 release_tag 必须以 v 开头（例如 v0.1.0 或 v0.1.0-rc.1）：${custom_tag}" >&2
+                exit 1
+              fi
+              tag_name="$custom_tag"
+            else
+              tag_name="v${version}"
+            fi
+          else
+            tag_name="v${version}"
+          fi
 
-      - name: Run CI script unit tests
-        run: python -B -m unittest discover -s scripts/ci -p "test_*.py" -v
+          tag_has_prerelease="false"
+          if [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]]; then
+            tag_has_prerelease="true"
+          fi
+          dispatch_prerelease="false"
+          if [[ "$event_name" == "workflow_dispatch" ]]; then
+            raw_pre="${{ inputs.prerelease }}"
+            if [[ "${raw_pre,,}" == "true" ]]; then
+              dispatch_prerelease="true"
+            fi
+          fi
 
-      - name: Verify release repository hygiene
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $argsList = @("-B", "scripts/ci/verify_release_bundle.py", "--repo-only")
-          if ("${{ steps.meta.outputs.is_tag }}" -eq "true" -or "${{ steps.meta.outputs.should_publish_release }}" -eq "true") {
-            $argsList += @("--tag", "${{ steps.meta.outputs.tag_name }}")
-          }
-          if ("${{ steps.meta.outputs.is_prerelease }}" -eq "true") {
-            $argsList += "--allow-prerelease-tag"
-          }
-          & python @argsList
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          is_prerelease="false"
+          if [[ "$tag_has_prerelease" == "true" || "$dispatch_prerelease" == "true" ]]; then
+            is_prerelease="true"
+          fi
+          should_publish="false"
+          if [[ "$dry_run" != "true" ]]; then
+            should_publish="true"
+          fi
 
-      - name: Install frontend dependencies
-        run: npm ci
+          verify_args=(-B scripts/ci/verify_release_bundle.py --repo-only --tag "$tag_name")
+          if [[ "$is_prerelease" == "true" ]]; then
+            verify_args+=(--allow-prerelease-tag)
+          fi
+          python3 "${verify_args[@]}"
 
-      - name: Typecheck and build frontend
-        run: npm run build
+          {
+            echo "version=${version}"
+            echo "tag_name=${tag_name}"
+            echo "is_tag=${is_tag}"
+            echo "dry_run=${dry_run}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "should_publish_release=${should_publish}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Run Rust Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run Rust workspace tests
-        run: cargo test --workspace
-
-      - name: Run memotrace-cli doctor
-        run: cargo run -p memotrace-cli -- doctor
-
-      - name: Fetch and verify LGPL FFmpeg sidecar
-        run: python -B scripts/ci/fetch_ffmpeg.py --verify-lgpl
-
-      - name: Prepare release Tauri overlay config
-        id: overlay
-        shell: pwsh
-        env:
-          MEMOTRACE_UPDATER_PUBKEY: ${{ secrets.MEMOTRACE_UPDATER_PUBKEY }}
-          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $overlayPath = Join-Path $env:RUNNER_TEMP "release-overlay.json"
-          $argsList = @("-B", "scripts/ci/prepare_release_config.py", "--output", $overlayPath)
-          $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:MEMOTRACE_UPDATER_PUBKEY)
-          $hasSigningKey = ($env:HAS_SIGNING_KEY -eq "true")
-          if ($hasPubkey -ne $hasSigningKey) {
-            throw "更新签名 Secrets 配置不完整：MEMOTRACE_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY 必须成对配置（详见 docs/release.md）"
-          }
-          $isPrerelease = ("${{ steps.meta.outputs.is_prerelease }}" -eq "true")
-          $shouldPublish = ("${{ steps.meta.outputs.should_publish_release }}" -eq "true")
-          if ($shouldPublish -and -not $isPrerelease -and -not ($hasPubkey -and $hasSigningKey)) {
-            throw "正式发布必须配置 MEMOTRACE_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY，禁止生成无签名正式 Release（预发布 v*.*.*-rc.* 或 dry_run 演练允许无签名构建）"
-          }
-          $updaterEnabled = "false"
-          if (-not $isPrerelease -and $hasPubkey -and $hasSigningKey) {
-            $endpoint = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
-            $argsList += @("--updater-pubkey", $env:MEMOTRACE_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
-            $updaterEnabled = "true"
-          }
-          & python @argsList
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "overlay_path=$overlayPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "updater_enabled=$updaterEnabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Build Tauri NSIS bundle
-        shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          MEMOTRACE_UPDATER_PUBKEY: ${{ secrets.MEMOTRACE_UPDATER_PUBKEY }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.overlay_path }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Assemble release artifacts and Portable ZIP
-        id: bundle
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = "${{ steps.meta.outputs.version }}"
-          $tagName = "${{ steps.meta.outputs.tag_name }}"
-          $distDir = Join-Path $env:RUNNER_TEMP "release-dist"
-          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
-          New-Item -ItemType Directory -Path $distDir | Out-Null
-
-          $releaseDirs = @(
-            (Join-Path $PWD "target\release"),
-            (Join-Path $PWD "src-tauri\target\release")
-          )
-          $appExe = $null
-          foreach ($dir in $releaseDirs) {
-            foreach ($name in @("memotrace-app.exe", "MemoTrace.exe")) {
-              $candidate = Join-Path $dir $name
-              if (Test-Path $candidate) {
-                $appExe = $candidate
-                break
-              }
-            }
-            if ($appExe) { break }
-          }
-          if (-not $appExe) {
-            throw "未找到编译产物主程序可执行文件 (memotrace-app.exe / MemoTrace.exe)"
-          }
-
-          $nsisExe = $null
-          foreach ($dir in $releaseDirs) {
-            $nsisDir = Join-Path $dir "bundle\nsis"
-            if (Test-Path $nsisDir) {
-              $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-              if ($found) {
-                $nsisExe = $found
-                break
-              }
-            }
-          }
-          if (-not $nsisExe) {
-            throw "未找到 Tauri NSIS 安装包产物 (*-setup.exe)"
-          }
-
-          $destNsis = Join-Path $distDir $nsisExe.Name
-          Copy-Item -LiteralPath $nsisExe.FullName -Destination $destNsis -Force
-
-          $sigSource = "$($nsisExe.FullName).sig"
-          $destSig = ""
-          if (Test-Path $sigSource) {
-            $destSig = "$destNsis.sig"
-            Copy-Item -LiteralPath $sigSource -Destination $destSig -Force
-          }
-
-          $portableZip = Join-Path $distDir "MemoTrace-$version-windows-x64-portable.zip"
-          & python -B scripts/ci/build_portable_zip.py `
-            --app-exe $appExe `
-            --ffmpeg-exe "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" `
-            --output $portableZip `
-            --version $version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $metaArgs = @("-B", "scripts/ci/generate_release_metadata.py", "--dist-dir", $distDir)
-          if ("${{ steps.overlay.outputs.updater_enabled }}" -eq "true") {
-            if (-not $destSig) {
-              throw "已启用签名更新器，但未找到 NSIS 安装包签名文件 (*.exe.sig)"
-            }
-            $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName"
-            $metaArgs += @(
-              "--nsis-exe", $destNsis,
-              "--sig-file", $destSig,
-              "--version", $version,
-              "--download-base-url", $baseUrl,
-              "--require-updater"
-            )
-          }
-          & python @metaArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          "dist_dir=$distDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Verify release bundle integrity and privacy
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $verifyArgs = @(
-            "-B", "scripts/ci/verify_release_bundle.py",
-            "--dist-dir", "${{ steps.bundle.outputs.dist_dir }}"
-          )
-          if ("${{ steps.meta.outputs.is_tag }}" -eq "true" -or "${{ steps.meta.outputs.should_publish_release }}" -eq "true") {
-            $verifyArgs += @("--tag", "${{ steps.meta.outputs.tag_name }}")
-          }
-          if ("${{ steps.meta.outputs.is_prerelease }}" -eq "true") {
-            $verifyArgs += "--allow-prerelease-tag"
-          }
-          if ("${{ steps.overlay.outputs.updater_enabled }}" -eq "true") {
-            $verifyArgs += "--require-updater"
-          }
-          & python @verifyArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: memotrace-windows-${{ steps.meta.outputs.tag_name }}
-          path: ${{ steps.bundle.outputs.dist_dir }}/*
-          if-no-files-found: error
-
-      - name: Publish GitHub Release
-        if: steps.meta.outputs.should_publish_release == 'true'
-        shell: pwsh
+      - name: Wait for CI Windows checks and bundle
+        id: wait_ci
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.meta.outputs.tag_name }}"
-          $isTag = ("${{ steps.meta.outputs.is_tag }}" -eq "true")
-          $isPrerelease = ("${{ steps.meta.outputs.is_prerelease }}" -eq "true")
-          $files = Get-ChildItem -Path "${{ steps.bundle.outputs.dist_dir }}" -File | ForEach-Object { $_.FullName }
-          $title = if ($isPrerelease) { "MemoTrace $tag (Pre-release)" } else { "MemoTrace $tag" }
+          set -euo pipefail
+          python3 -B scripts/ci/wait_ci_bundle.py \
+            --repo "${{ github.repository }}" \
+            --sha "${{ github.sha }}" \
+            --workflow ci.yml \
+            --artifact-name "memotrace-windows-${{ github.sha }}" \
+            --timeout-seconds 1800 \
+            --poll-interval 20 \
+            --github-output "$GITHUB_OUTPUT"
 
-          $prevPref = $ErrorActionPreference
-          $ErrorActionPreference = "Continue"
-          & gh release view $tag --json id *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevPref
+      - name: Download CI Windows bundle artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: memotrace-windows-${{ github.sha }}
+          run-id: ${{ steps.wait_ci.outputs.ci_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/ci-bundle
 
-          if ($releaseExists) {
-            & gh release upload $tag @files --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $editArgs = @("release", "edit", $tag, "--title", $title)
-            if ($isPrerelease) {
-              $editArgs += "--prerelease"
-            }
-            & gh @editArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $createArgs = @("release", "create", $tag) + $files + @("--title", $title, "--generate-notes")
-            if (-not $isTag) {
-              $createArgs += @("--target", "${{ github.sha }}")
-            }
-            if ($isPrerelease) {
-              $createArgs += @("--prerelease", "--notes", "预发布预览构建（未启用自动更新签名，仅供实机体验与验收；不占用 /releases/latest 正式更新端点）。")
-            } else {
-              $createArgs += "--draft"
-            }
-            & gh @createArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+      - name: Verify downloaded artifact integrity, privacy, version and signature
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist_dir="${{ runner.temp }}/ci-bundle/dist"
+          meta_path="${{ runner.temp }}/ci-bundle/bundle-metadata.json"
+          tag_name="${{ steps.meta.outputs.tag_name }}"
+          is_prerelease="${{ steps.meta.outputs.is_prerelease }}"
+          should_publish="${{ steps.meta.outputs.should_publish_release }}"
+
+          sig_info=$(python3 -B -c 'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print("true" if d.get("signed") else "false"); print(d.get("signature_status", "unsigned"))' "$meta_path")
+          meta_signed=$(printf '%s\n' "$sig_info" | sed -n '1p')
+          sig_status=$(printf '%s\n' "$sig_info" | sed -n '2p')
+
+          verify_args=(
+            -B scripts/ci/verify_release_bundle.py
+            --dist-dir "$dist_dir"
+            --bundle-metadata "$meta_path"
+            --expected-sha "${{ github.sha }}"
+            --tag "$tag_name"
+          )
+          if [[ "$is_prerelease" == "true" ]]; then
+            verify_args+=(--allow-prerelease-tag)
+          fi
+
+          if [[ "$should_publish" == "true" && "$is_prerelease" != "true" ]]; then
+            verify_args+=(--require-signed --require-updater)
+          elif [[ "$meta_signed" == "true" ]]; then
+            verify_args+=(--require-signed --require-updater)
+          fi
+
+          python3 "${verify_args[@]}"
+
+          publish_dir="$dist_dir"
+          if [[ "$is_prerelease" == "true" && -f "$dist_dir/latest.json" ]]; then
+            publish_dir="${{ runner.temp }}/publish-dist"
+            rm -rf "$publish_dir"
+            mkdir -p "$publish_dir"
+            cp -a "$dist_dir"/. "$publish_dir"/
+            rm -f "$publish_dir/latest.json"
+            python3 -B scripts/ci/generate_release_metadata.py --dist-dir "$publish_dir"
+            python3 -B scripts/ci/verify_release_bundle.py \
+              --dist-dir "$publish_dir" \
+              --tag "$tag_name" \
+              --allow-prerelease-tag
+          fi
+
+          {
+            echo "publish_dir=${publish_dir}"
+            echo "signature_status=${sig_status}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag_name }}"
+          is_tag="${{ steps.meta.outputs.is_tag }}"
+          is_prerelease="${{ steps.meta.outputs.is_prerelease }}"
+          sig_status="${{ steps.verify.outputs.signature_status }}"
+          publish_dir="${{ steps.verify.outputs.publish_dir }}"
+          mapfile -t files < <(find "$publish_dir" -maxdepth 1 -type f | sort)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "ERROR: 发布目录为空，没有可上传的 Release 资产：${publish_dir}" >&2
+            exit 1
+          fi
+
+          if [[ "$is_prerelease" == "true" ]]; then
+            title="MemoTrace ${tag} (Pre-release)"
+          else
+            title="MemoTrace ${tag}"
+          fi
+
+          if gh release view "$tag" --json id >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+            edit_args=(release edit "$tag" --title "$title")
+            if [[ "$is_prerelease" == "true" ]]; then
+              edit_args+=(--prerelease)
+            fi
+            gh "${edit_args[@]}"
+          else
+            create_args=(release create "$tag" "${files[@]}" --title "$title" --generate-notes)
+            if [[ "$is_tag" != "true" ]]; then
+              create_args+=(--target "${{ github.sha }}")
+            fi
+            if [[ "$is_prerelease" == "true" ]]; then
+              pre_notes="预发布预览构建（签名状态：${sig_status}，仅供实机体验与验收；不占用 /releases/latest 正式更新端点）。"
+              create_args+=(--prerelease --notes "$pre_notes")
+            else
+              create_args+=(--draft)
+            fi
+            gh "${create_args[@]}"
+          fi

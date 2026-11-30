@@ -89,6 +89,7 @@ TEXT_SCAN_EXACT_NAMES = frozenset({
 })
 
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 STREAM_CHUNK_BYTES = 64 * 1024
@@ -238,9 +239,14 @@ def verify_repo(
                 and expected.startswith(f"{resolved_version}-")
             )
             if not (exact_match or prerelease_match):
-                violations.append(
-                    f"tag-mismatch: [version] 发布 tag `{tag}` 与仓库版本 `{resolved_version}` 不一致"
-                )
+                if allow_prerelease_tag:
+                    violations.append(
+                        f"tag-mismatch: [version] 预发布 tag `{tag}` 的主版本号与仓库包版本 `{resolved_version}`（Cargo.toml / src-tauri/tauri.conf.json）不一致"
+                    )
+                else:
+                    violations.append(
+                        f"tag-mismatch: [version] 发布 tag `{tag}` 与仓库包版本 `{resolved_version}`（Cargo.toml / src-tauri/tauri.conf.json）不一致"
+                    )
 
     # 2. 必需公开合规与发版文档存在且无敏感泄露
     required_docs = (
@@ -450,6 +456,96 @@ def _verify_latest_json(
         )
 
 
+def _verify_bundle_metadata(
+    metadata_path: Path,
+    dist_dir: Path,
+    *,
+    expected_version: str | None,
+    expected_sha: str | None,
+    require_signed: bool,
+    violations: list[str],
+) -> None:
+    label = metadata_path.name
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        violations.append(f"{label}: [missing-metadata] 构建产物元数据不存在或为符号链接：{metadata_path}")
+        return
+
+    try:
+        raw_text = metadata_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        violations.append(f"{label}: [read] 读取构建产物元数据失败：{exc}")
+        return
+
+    _scan_text_violations(raw_text, label, violations)
+
+    try:
+        meta: Any = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        violations.append(f"{label}: [parse] 构建产物元数据 JSON 解析失败：{exc}")
+        return
+
+    if not isinstance(meta, dict):
+        violations.append(f"{label}: [schema] 根节点必须为 JSON 对象")
+        return
+
+    schema_ver = meta.get("schema_version")
+    if isinstance(schema_ver, bool) or schema_ver != 1:
+        violations.append(f"{label}: [schema] `schema_version` 必须为 1，实际为 {schema_ver!r}")
+
+    commit_sha = meta.get("commit_sha")
+    if not isinstance(commit_sha, str) or not COMMIT_SHA_RE.match(commit_sha.strip()):
+        violations.append(f"{label}: [schema] `commit_sha` 必须为 40 位十六进制哈希")
+    elif expected_sha and commit_sha.strip().lower() != expected_sha.strip().lower():
+        violations.append(
+            f"{label}: [sha-mismatch] 产物构建提交 `{commit_sha}` 与当前发布提交 `{expected_sha}` 不一致"
+        )
+
+    meta_version = meta.get("version")
+    if not isinstance(meta_version, str) or not meta_version.strip():
+        violations.append(f"{label}: [schema] 缺少非空 `version`")
+    elif expected_version and meta_version.strip().lstrip("v") != expected_version:
+        violations.append(
+            f"{label}: [metadata-version-mismatch] 产物构建版本 `{meta_version}` 与仓库包版本 `{expected_version}` 不一致"
+        )
+
+    signed = meta.get("signed")
+    sig_status = meta.get("signature_status")
+    if not isinstance(signed, bool):
+        violations.append(f"{label}: [schema] `signed` 必须为布尔值")
+    elif sig_status not in ("signed", "unsigned"):
+        violations.append(f"{label}: [schema] `signature_status` 必须为 signed 或 unsigned")
+    elif sig_status != ("signed" if signed else "unsigned"):
+        violations.append(
+            f"{label}: [schema] `signed={signed}` 与 `signature_status={sig_status!r}` 自相矛盾"
+        )
+
+    recorded_sums_sha = meta.get("dist_sha256sums_sha256")
+    sums_path = dist_dir / "SHA256SUMS.txt"
+    if not isinstance(recorded_sums_sha, str) or not re.match(r"^[0-9a-fA-F]{64}$", recorded_sums_sha):
+        violations.append(f"{label}: [schema] `dist_sha256sums_sha256` 必须为 64 位十六进制 SHA-256")
+    elif sums_path.is_file() and not sums_path.is_symlink():
+        actual_sums_sha = _compute_sha256(sums_path).lower()
+        if actual_sums_sha != recorded_sums_sha.lower():
+            violations.append(
+                f"{label}: [metadata-hash-mismatch] SHA256SUMS.txt 摘要不一致（元数据记录 {recorded_sums_sha}，实际 {actual_sums_sha}）"
+            )
+
+    if signed is True:
+        if not (dist_dir / "latest.json").is_file():
+            violations.append(f"{label}: [unsigned-artifact] 元数据声明已签名，但发布目录缺少 `latest.json`")
+        sig_files = [
+            p for p in dist_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.name.endswith(".exe.sig")
+        ]
+        if not sig_files:
+            violations.append(f"{label}: [unsigned-artifact] 元数据声明已签名，但发布目录缺少 `*.exe.sig`")
+
+    if require_signed and signed is not True:
+        violations.append(
+            f"{label}: [unsigned-forbidden] 正式发布要求已签名产物，当前产物元数据标记为 unsigned，拒绝发布无签名正式 Release"
+        )
+
+
 def verify_dist_dir(
     repo_root: Path,
     dist_dir: Path,
@@ -457,6 +553,9 @@ def verify_dist_dir(
     tag: str | None = None,
     require_updater: bool = False,
     allow_prerelease_tag: bool = False,
+    bundle_metadata: Path | None = None,
+    expected_sha: str | None = None,
+    require_signed: bool = False,
 ) -> list[str]:
     violations, resolved_version = verify_repo(
         repo_root,
@@ -499,6 +598,17 @@ def verify_dist_dir(
             _verify_portable_zip(zpath, violations)
 
     _verify_sha256sums(dist_dir, violations)
+    if resolved_version:
+        expected_nsis = f"MemoTrace_{resolved_version}_x64-setup.exe"
+        expected_zip = f"MemoTrace-{resolved_version}-windows-x64-portable.zip"
+        if not (dist_dir / expected_nsis).is_file():
+            violations.append(
+                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的 NSIS 安装包 `{expected_nsis}`"
+            )
+        if not (dist_dir / expected_zip).is_file():
+            violations.append(
+                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的便携包 `{expected_zip}`"
+            )
     if allow_prerelease_tag and resolved_version:
         expected_version = resolved_version
     else:
@@ -509,6 +619,19 @@ def verify_dist_dir(
         require_updater=require_updater,
         violations=violations,
     )
+    if bundle_metadata is not None:
+        _verify_bundle_metadata(
+            bundle_metadata,
+            dist_dir,
+            expected_version=resolved_version,
+            expected_sha=expected_sha,
+            require_signed=require_signed,
+            violations=violations,
+        )
+    elif require_signed:
+        violations.append(
+            "bundle-metadata: [missing-metadata] 强制要求签名核验（`--require-signed`）时必须提供 `--bundle-metadata`"
+        )
     return violations
 
 
@@ -542,6 +665,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="在 --dist-dir 模式下强制要求存在合法 latest.json",
     )
+    parser.add_argument(
+        "--bundle-metadata",
+        type=Path,
+        default=None,
+        help="可选：构建产物元数据 JSON 路径（核验 SHA、版本、签名状态与 SHA256SUMS 摘要）",
+    )
+    parser.add_argument(
+        "--expected-sha",
+        default=None,
+        help="可选：要求 bundle-metadata.json 中的 commit_sha 与该 40 位提交哈希一致",
+    )
+    parser.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="强制要求产物已签名（拒绝 unsigned 产物用于正式 Release）",
+    )
+    parser.add_argument(
+        "--print-version",
+        action="store_true",
+        help="在 --repo-only 模式下校验四方版本一致后仅打印版本号",
+    )
     return parser.parse_args(argv)
 
 
@@ -560,10 +704,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             tag=args.tag,
             require_updater=args.require_updater,
             allow_prerelease_tag=args.allow_prerelease_tag,
+            bundle_metadata=args.bundle_metadata.resolve() if args.bundle_metadata is not None else None,
+            expected_sha=args.expected_sha,
+            require_signed=args.require_signed,
         )
         mode = f"dist-dir ({args.dist_dir})"
+        resolved_ver: str | None = None
     else:
-        violations, _ver = verify_repo(
+        violations, resolved_ver = verify_repo(
             repo_root,
             tag=args.tag,
             allow_prerelease_tag=args.allow_prerelease_tag,
@@ -575,6 +723,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         for item in violations:
             print(f"  - {item}", file=sys.stderr)
         return 1
+
+    if args.print_version:
+        if not resolved_ver:
+            print("ERROR: 未能解析出一致的四方包版本号", file=sys.stderr)
+            return 1
+        print(resolved_ver)
+        return 0
 
     print(f"Release bundle verification PASSED ({mode}) at {repo_root}")
     return 0
