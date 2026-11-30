@@ -15,6 +15,35 @@ export default defineConfig({
     },
   },
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (
+            normalized.includes("/node_modules/react/") ||
+            normalized.includes("/node_modules/react-dom/") ||
+            normalized.includes("/node_modules/scheduler/")
+          ) {
+            return "vendor-react";
+          }
+          if (normalized.includes("/node_modules/lucide-react/")) {
+            return "vendor-icons";
+          }
+          if (
+            normalized.includes("/node_modules/@tanstack/") ||
+            normalized.includes("/node_modules/@tauri-apps/")
+          ) {
+            return "vendor-ui";
+          }
+          if (normalized.includes("/src/lib/synthetic")) {
+            return "demo-fixtures";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,
