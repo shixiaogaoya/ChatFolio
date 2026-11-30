@@ -176,9 +176,13 @@ pub(crate) fn scan_shard_paths(db_dir: &Path) -> Result<ShardPaths, DbError> {
             contact_db = Some(path);
         } else if lower == "session.db" {
             session_db = Some(path);
-        } else if is_numbered_shard_filename(&lower, "message") {
+        } else if is_numbered_shard_filename(&lower, "message")
+            || is_numbered_shard_filename(&lower, "biz_message")
+        {
             message_shards.push((file_name.to_owned(), path));
-        } else if is_numbered_shard_filename(&lower, "media") {
+        } else if is_numbered_shard_filename(&lower, "media")
+            || is_numbered_shard_filename(&lower, "biz_media")
+        {
             media_shards.push((file_name.to_owned(), path));
         } else if lower == "head_image.db" {
             head_image_db = Some(path);
@@ -187,8 +191,8 @@ pub(crate) fn scan_shard_paths(db_dir: &Path) -> Result<ShardPaths, DbError> {
         }
     }
 
-    message_shards.sort_by(|a, b| natural_shard_cmp(&a.0, &b.0));
-    media_shards.sort_by(|a, b| natural_shard_cmp(&a.0, &b.0));
+    message_shards.sort_by(|a, b| shard_entry_cmp(&a.0, &b.0, "message"));
+    media_shards.sort_by(|a, b| shard_entry_cmp(&a.0, &b.0, "media"));
 
     Ok(ShardPaths {
         contact_db,
@@ -308,6 +312,14 @@ pub(crate) fn is_numbered_shard_filename(file_name: &str, prefix: &str) -> bool 
         return false;
     };
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn shard_entry_cmp(a: &str, b: &str, primary_prefix: &str) -> std::cmp::Ordering {
+    let a_primary = is_numbered_shard_filename(a, primary_prefix);
+    let b_primary = is_numbered_shard_filename(b, primary_prefix);
+    b_primary
+        .cmp(&a_primary)
+        .then_with(|| natural_shard_cmp(a, b))
 }
 
 fn natural_shard_cmp(a: &str, b: &str) -> std::cmp::Ordering {

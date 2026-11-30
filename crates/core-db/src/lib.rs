@@ -25,16 +25,16 @@ pub use fts::{
     validate_account_id,
 };
 pub use model::{
-    AccountProfile, AttachmentCategory, CONTACT_FLAG_FOLDED, CardCategory, ChatSession,
-    ContactInfo, CursorBatch, ForwardedItem, HardlinkAttachment, HeadImageEntry, InfoCard,
-    MessageCursor, MessageKind, MessageRecord, ParsedContent, RichMessageRecord,
-    SessionMessagePage, SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
+    AccountProfile, AccountSelfIdentity, AttachmentCategory, CONTACT_FLAG_FOLDED, CardCategory,
+    ChatSession, ContactInfo, CursorBatch, ForwardedItem, HardlinkAttachment, HeadImageEntry,
+    InfoCard, MessageCursor, MessageKind, MessageRecord, ParsedContent, RichMessageRecord,
+    SessionKind, SessionMessagePage, SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
 };
 pub use parser::{
     DecodedMessagePayload, MAX_DECOMPRESSED_BYTES, MAX_FORWARD_DEPTH, PackedInfoHints, ZSTD_MAGIC,
     decompress_zstd, extract_packed_info_hints, maybe_decompress_payload, parse_message_payload,
 };
-pub use reader::AccountDb;
+pub use reader::{AccountDb, read_account_self_avatar, read_account_self_identity};
 pub use schema::{
     AccountDbInventory, TableSchema, inspect_table_schemas, open_readonly_sqlite,
     scan_account_db_dir,

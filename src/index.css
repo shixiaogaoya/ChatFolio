@@ -2,7 +2,141 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-:root {
+/* 对接本机已安装的 Anthropic 字体家族（含 Windows DirectWrite 家族名/Web 别名，未安装时回退至本地打包变量字体） */
+@font-face {
+  font-family: "Anthropic Serif";
+  src:
+    local("AnthropicSerifWebWeb-TextRegular"),
+    local("AnthropicSerifWebWeb-TextLight"),
+    local("Anthropic Serif Web Text Light Display Light"),
+    local("Anthropic Serif Web Display Light"),
+    local("Anthropic Serif Web Text Light"),
+    local("Anthropic Serif Web"),
+    local("Anthropic Serif"),
+    local("Anthropic Serif Text"),
+    local("Anthropic Serif Text Regular"),
+    local("AnthropicSerifText-Regular");
+  font-weight: 300 599;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Anthropic Serif";
+  src:
+    local("AnthropicSerifWebWeb-TextSemibold"),
+    local("AnthropicSerifWebWeb-TextBold"),
+    local("Anthropic Serif Web Bold"),
+    local("Anthropic Serif Bold"),
+    local("Anthropic Serif Text Bold"),
+    local("AnthropicSerifText-Bold"),
+    local("Anthropic Serif Web Text Light Display Light"),
+    local("Anthropic Serif Web Display Light");
+  font-weight: 600 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Anthropic Sans";
+  src:
+    local("AnthropicSansWebWeb-TextRegular"),
+    local("AnthropicSansWebWeb-TextLight"),
+    local("Anthropic Sans Web Display Light"),
+    local("Anthropic Sans Web"),
+    local("Anthropic Sans"),
+    local("Anthropic Sans Text"),
+    local("Anthropic Sans Text Regular");
+  font-weight: 300 599;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Anthropic Sans";
+  src:
+    local("AnthropicSansWebWeb-TextSemibold"),
+    local("AnthropicSansWebWeb-TextBold"),
+    local("Anthropic Sans Web Bold"),
+    local("Anthropic Sans Bold"),
+    local("Anthropic Sans Text Bold"),
+    local("Anthropic Sans Web Display Light"),
+    local("Anthropic Sans Web");
+  font-weight: 600 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Anthropic Mono";
+  src:
+    local("AnthropicMonoWebWeb-Regular"),
+    local("Anthropic Mono Web Regular"),
+    local("Anthropic Mono Web"),
+    local("Anthropic Mono");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* 默认 Anthropic（Claude 暖羊皮纸风格） */
+:root,
+[data-theme-preset="anthropic"] {
+  --background: #FAF9F5;
+  --foreground: #1F1E1C;
+  --card: #FFFFFF;
+  --card-foreground: #1F1E1C;
+  --popover: #FFFFFF;
+  --popover-foreground: #1F1E1C;
+  --primary: #C96442;
+  --primary-foreground: #FFFFFF;
+  --secondary: #F0EEE6;
+  --secondary-foreground: #2D2B27;
+  --muted: #F2F0E8;
+  --muted-foreground: #6E6A61;
+  --accent: #ECE9DF;
+  --accent-foreground: #1F1E1C;
+  --destructive: #C83E3B;
+  --destructive-foreground: #FFFFFF;
+  --border: #E5E1D8;
+  --input: #DED9CE;
+  --ring: #D97757;
+  --sidebar: #F4F2EC;
+  --bubble-self: #F4E6DD;
+  --bubble-self-foreground: #2A1D17;
+  --bubble-self-border: #E7CEBF;
+  --radius: 0.625rem;
+}
+
+.dark,
+.dark[data-theme-preset="anthropic"] {
+  --background: #1B1A18;
+  --foreground: #F1EFEA;
+  --card: #24221F;
+  --card-foreground: #F1EFEA;
+  --popover: #262420;
+  --popover-foreground: #F1EFEA;
+  --primary: #DF7F5E;
+  --primary-foreground: #1B1A18;
+  --secondary: #2D2B27;
+  --secondary-foreground: #F1EFEA;
+  --muted: #292723;
+  --muted-foreground: #A6A096;
+  --accent: #322F2A;
+  --accent-foreground: #F1EFEA;
+  --destructive: #E05A55;
+  --destructive-foreground: #1B1A18;
+  --border: #3A3731;
+  --input: #3E3B35;
+  --ring: #DF7F5E;
+  --sidebar: #1F1E1B;
+  --bubble-self: #3D2921;
+  --bubble-self-foreground: #F6ECE6;
+  --bubble-self-border: #5A3C30;
+}
+
+/* 经典中性 */
+[data-theme-preset="neutral"] {
   --background: oklch(0.985 0.002 247.8);
   --foreground: oklch(0.185 0.012 255);
   --card: oklch(1 0 0);
@@ -22,10 +156,14 @@
   --border: oklch(0.895 0.006 250);
   --input: oklch(0.88 0.006 250);
   --ring: oklch(0.45 0.04 250);
+  --sidebar: oklch(0.968 0.003 247.8);
+  --bubble-self: #E6EDF7;
+  --bubble-self-foreground: #182334;
+  --bubble-self-border: #C9D7EC;
   --radius: 0.5rem;
 }
 
-.dark {
+.dark[data-theme-preset="neutral"] {
   --background: oklch(0.155 0.01 255);
   --foreground: oklch(0.945 0.005 247.8);
   --card: oklch(0.19 0.01 255);
@@ -45,6 +183,179 @@
   --border: oklch(0.285 0.01 255);
   --input: oklch(0.305 0.012 255);
   --ring: oklch(0.66 0.03 250);
+  --sidebar: oklch(0.175 0.01 255);
+  --bubble-self: #283447;
+  --bubble-self-foreground: #ECF1F8;
+  --bubble-self-border: #3B4C66;
+}
+
+/* 林间松绿 */
+[data-theme-preset="sage"] {
+  --background: #F6F8F5;
+  --foreground: #1C231E;
+  --card: #FFFFFF;
+  --card-foreground: #1C231E;
+  --popover: #FFFFFF;
+  --popover-foreground: #1C231E;
+  --primary: #2F6B53;
+  --primary-foreground: #FFFFFF;
+  --secondary: #EBF0EA;
+  --secondary-foreground: #233028;
+  --muted: #EDF2EC;
+  --muted-foreground: #5C6B61;
+  --accent: #E3EBE2;
+  --accent-foreground: #1C231E;
+  --destructive: #C83E3B;
+  --destructive-foreground: #FFFFFF;
+  --border: #DCE4DC;
+  --input: #D2DDD2;
+  --ring: #3B7D62;
+  --sidebar: #EFF3EE;
+  --bubble-self: #E2F0E8;
+  --bubble-self-foreground: #173024;
+  --bubble-self-border: #C4DFD0;
+  --radius: 0.5rem;
+}
+
+.dark[data-theme-preset="sage"] {
+  --background: #161B18;
+  --foreground: #ECF2ED;
+  --card: #1E2420;
+  --card-foreground: #ECF2ED;
+  --popover: #202723;
+  --popover-foreground: #ECF2ED;
+  --primary: #5AA887;
+  --primary-foreground: #121714;
+  --secondary: #262E29;
+  --secondary-foreground: #ECF2ED;
+  --muted: #222925;
+  --muted-foreground: #96A69B;
+  --accent: #2B342E;
+  --accent-foreground: #ECF2ED;
+  --destructive: #E05A55;
+  --destructive-foreground: #161B18;
+  --border: #323C36;
+  --input: #38433C;
+  --ring: #5AA887;
+  --sidebar: #1A201C;
+  --bubble-self: #1F392D;
+  --bubble-self-foreground: #E5F3EC;
+  --bubble-self-border: #325947;
+}
+
+/* 静谧晴蓝 */
+[data-theme-preset="slate"] {
+  --background: #F6F8FC;
+  --foreground: #1A202C;
+  --card: #FFFFFF;
+  --card-foreground: #1A202C;
+  --popover: #FFFFFF;
+  --popover-foreground: #1A202C;
+  --primary: #3366CC;
+  --primary-foreground: #FFFFFF;
+  --secondary: #EBF0F9;
+  --secondary-foreground: #22304A;
+  --muted: #EEF2F9;
+  --muted-foreground: #5E6B80;
+  --accent: #E4ECF7;
+  --accent-foreground: #1A202C;
+  --destructive: #C83E3B;
+  --destructive-foreground: #FFFFFF;
+  --border: #DCE4F0;
+  --input: #D1DCEB;
+  --ring: #4477DD;
+  --sidebar: #EFF3FA;
+  --bubble-self: #E4EEFC;
+  --bubble-self-foreground: #162642;
+  --bubble-self-border: #C4D8F5;
+  --radius: 0.5rem;
+}
+
+.dark[data-theme-preset="slate"] {
+  --background: #141821;
+  --foreground: #EDF1F8;
+  --card: #1B212C;
+  --card-foreground: #EDF1F8;
+  --popover: #1E2430;
+  --popover-foreground: #EDF1F8;
+  --primary: #6694F2;
+  --primary-foreground: #11151E;
+  --secondary: #242B38;
+  --secondary-foreground: #EDF1F8;
+  --muted: #202733;
+  --muted-foreground: #95A1B5;
+  --accent: #293242;
+  --accent-foreground: #EDF1F8;
+  --destructive: #E05A55;
+  --destructive-foreground: #141821;
+  --border: #2F394A;
+  --input: #364154;
+  --ring: #6694F2;
+  --sidebar: #171C26;
+  --bubble-self: #20314D;
+  --bubble-self-foreground: #E8F0FC;
+  --bubble-self-border: #334C75;
+}
+
+/* 字体排版映射 */
+:root {
+  --font-sans-stack: "Anthropic Sans", "Inter Variable", "Inter", "Sarasa UI SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", system-ui, -apple-system, sans-serif;
+  --font-serif-stack: "Anthropic Serif", "Newsreader Variable", "Newsreader", "Noto Serif SC", "Source Han Serif SC", "STZhongsong", "Songti SC", Georgia, serif;
+  --font-mono-stack: "Anthropic Mono", "Anthropic Mono Web", "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-body: var(--font-sans-stack);
+  --font-heading: var(--font-sans-stack);
+  --font-reading: var(--font-sans-stack);
+}
+
+[data-theme-preset="anthropic"][data-font="auto"],
+[data-font="serif"] {
+  --font-heading: var(--font-serif-stack);
+  --font-reading: var(--font-serif-stack);
+}
+
+[data-font="serif"] {
+  --font-body: var(--font-serif-stack);
+}
+
+[data-font="sans"] {
+  --font-body: var(--font-sans-stack);
+  --font-heading: var(--font-sans-stack);
+  --font-reading: var(--font-sans-stack);
+}
+
+.font-editorial {
+  font-family: var(--font-reading);
+}
+
+/* 圆角覆盖 */
+[data-radius="none"] {
+  --radius: 0px;
+}
+
+[data-radius="sm"] {
+  --radius: 0.3rem;
+}
+
+[data-radius="md"] {
+  --radius: 0.5rem;
+}
+
+[data-radius="lg"] {
+  --radius: 0.75rem;
+}
+
+/* 界面密度（以 16px 浏览器标准字号为基准） */
+html[data-density="compact"] {
+  font-size: 15px;
+}
+
+html[data-density="default"],
+html:not([data-density]) {
+  font-size: 16px;
+}
+
+html[data-density="comfortable"] {
+  font-size: 17px;
 }
 
 @theme inline {
@@ -67,12 +378,13 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
   --radius-sm: calc(var(--radius) - 2px);
   --radius-md: var(--radius);
   --radius-lg: calc(var(--radius) + 2px);
   --radius-xl: calc(var(--radius) + 6px);
-  --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: var(--font-body);
+  --font-mono: var(--font-mono-stack);
 }
 
 @layer base {
@@ -89,5 +401,13 @@
   body {
     @apply bg-background text-foreground font-sans antialiased;
     margin: 0;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-heading);
+    font-optical-sizing: auto;
+    letter-spacing: -0.015em;
   }
 }

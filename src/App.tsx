@@ -2,23 +2,29 @@ import {
   AlertCircle,
   Archive,
   CheckCircle2,
+  ChevronRight,
   FolderCog,
   FolderOpen,
   KeyRound,
   MessageSquare,
-  Monitor,
   Moon,
+  Palette,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Settings2,
-  ShieldCheck,
   Sun,
+  UserRound,
 } from "lucide-react";
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
+import {
+  type AppearanceSettings,
+  THEME_PRESET_OPTIONS,
+  ThemeSettingsDrawer,
+} from "@/components/ThemeSettingsDrawer";
 import { ExportWorkspace } from "@/components/export/ExportWorkspace";
 import { FtsSearchWorkspace } from "@/components/search/FtsSearchWorkspace";
 import { UpdaterSection } from "@/components/settings/UpdaterSection";
@@ -32,7 +38,6 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardFooter,
   CardHeader,
   CardTitle,
@@ -42,18 +47,23 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
   type AppShellStatus,
+  BlobUrlPool,
   checkForUpdates,
+  discoverSetupAccounts,
   formatIpcError,
   type GlobalConfig,
+  getAccountSelfAvatar,
   getAppShellStatus,
   getDefaultWorkspaceDir,
   isDesktopHost,
   isTauriRuntime,
   loadGlobalConfig,
+  normalizeGlobalConfigAppearance,
   pickDirectory,
   resolveRuntimeMode,
   resolveShellFfmpegSource,
   saveGlobalConfig,
+  type SetupAccountItem,
   type ThemePreference,
   type UpdateCheckResultDto,
   validateFfmpegPathInput,
@@ -103,20 +113,38 @@ const PRIMARY_NAV: NavItem[] = [
   },
 ];
 
-const THEME_OPTIONS: {
-  value: ThemePreference;
-  label: string;
-  icon: ComponentType<{ className?: string }>;
-}[] = [
-  { value: "system", label: "跟随系统", icon: Monitor },
-  { value: "light", label: "浅色", icon: Sun },
-  { value: "dark", label: "深色", icon: Moon },
-];
+const SIDEBAR_NAV: NavItem[] = PRIMARY_NAV.filter(
+  (item) => item.id !== "wizard" && item.id !== "overview",
+);
 
-function applyThemeClass(theme: ThemePreference, prefersDark: boolean): void {
+const DEFAULT_APPEARANCE: AppearanceSettings = {
+  theme: "system",
+  theme_preset: "anthropic",
+  font_family: "auto",
+  ui_radius: "auto",
+  ui_density: "default",
+};
+
+const THEME_MODE_LABELS: Record<ThemePreference, string> = {
+  system: "跟随系统",
+  light: "浅色",
+  dark: "深色",
+};
+
+function applyAppearanceToDom(
+  appearance: AppearanceSettings,
+  prefersDark: boolean,
+): boolean {
   const shouldUseDark =
-    theme === "dark" || (theme === "system" && prefersDark);
-  document.documentElement.classList.toggle("dark", shouldUseDark);
+    appearance.theme === "dark" ||
+    (appearance.theme === "system" && prefersDark);
+  const root = document.documentElement;
+  root.classList.toggle("dark", shouldUseDark);
+  root.dataset.themePreset = appearance.theme_preset;
+  root.dataset.font = appearance.font_family;
+  root.dataset.radius = appearance.ui_radius;
+  root.dataset.density = appearance.ui_density;
+  return shouldUseDark;
 }
 
 function normalizeOptionalInput(value: string | null | undefined): string {
@@ -130,6 +158,8 @@ function configsEqual(
   if (!a || !b) {
     return false;
   }
+  const appA = normalizeGlobalConfigAppearance(a);
+  const appB = normalizeGlobalConfigAppearance(b);
   return (
     a.schema_version === b.schema_version &&
     a.workspace_dir.trim() === b.workspace_dir.trim() &&
@@ -137,7 +167,11 @@ function configsEqual(
     a.update_check_enabled === b.update_check_enabled &&
     (a.proxy_url ?? "") === (b.proxy_url ?? "") &&
     (a.ffmpeg_path ?? "") === (b.ffmpeg_path ?? "") &&
-    a.theme === b.theme
+    appA.theme === appB.theme &&
+    appA.theme_preset === appB.theme_preset &&
+    appA.font_family === appB.font_family &&
+    appA.ui_radius === appB.ui_radius &&
+    appA.ui_density === appB.ui_density
   );
 }
 
@@ -168,6 +202,49 @@ export default function App() {
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState<number>(0);
   const [updateCheckResult, setUpdateCheckResult] =
     useState<UpdateCheckResultDto | null>(null);
+  const [themeDrawerOpen, setThemeDrawerOpen] = useState<boolean>(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState<boolean>(false);
+  const [resolvedDark, setResolvedDark] = useState<boolean>(false);
+  const [activeAccountProfile, setActiveAccountProfile] =
+    useState<SetupAccountItem | null>(null);
+  const [activeAccountAvatarUrl, setActiveAccountAvatarUrl] = useState<
+    string | null
+  >(null);
+  const accountAvatarPoolRef = useRef<BlobUrlPool | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    accountAvatarPoolRef.current = new BlobUrlPool(8);
+    return () => {
+      accountAvatarPoolRef.current?.clear();
+      accountAvatarPoolRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!accountMenuOpen) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        accountMenuRef.current &&
+        !accountMenuRef.current.contains(event.target as Node)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setAccountMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [accountMenuOpen]);
 
   const loadInitialState = useCallback(async () => {
     setIsLoading(true);
@@ -215,25 +292,85 @@ export default function App() {
     void loadInitialState();
   }, [loadInitialState]);
 
-  const activeTheme: ThemePreference =
-    draftConfig?.theme ?? savedConfig?.theme ?? "system";
+  const activeAccountId =
+    savedConfig?.active_account_id ?? draftConfig?.active_account_id ?? null;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeAccountId) {
+      setActiveAccountProfile(null);
+      setActiveAccountAvatarUrl(null);
+      return;
+    }
+
+    const pool = accountAvatarPoolRef.current;
+    void (async () => {
+      try {
+        const accounts = await discoverSetupAccounts();
+        if (cancelled) {
+          return;
+        }
+        const matched =
+          accounts.find((item) => item.account_id === activeAccountId) ?? null;
+        setActiveAccountProfile(matched);
+        if (matched?.has_avatar && pool) {
+          const cached = pool.get(activeAccountId);
+          if (cached) {
+            setActiveAccountAvatarUrl(cached);
+            return;
+          }
+          const avatar = await getAccountSelfAvatar(activeAccountId);
+          if (cancelled) {
+            return;
+          }
+          if (avatar.bytes.byteLength > 0) {
+            const url = pool.setBytes(
+              activeAccountId,
+              avatar.bytes,
+              avatar.mimeType,
+            );
+            setActiveAccountAvatarUrl(url);
+            return;
+          }
+        }
+        if (!cancelled) {
+          setActiveAccountAvatarUrl(null);
+        }
+      } catch {
+        if (!cancelled) {
+          setActiveAccountAvatarUrl(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAccountId, workspaceRefreshNonce]);
+
+  const appearance: AppearanceSettings = useMemo(() => {
+    const src = draftConfig ?? savedConfig;
+    return src ? normalizeGlobalConfigAppearance(src) : DEFAULT_APPEARANCE;
+  }, [draftConfig, savedConfig]);
+
+  const activeTheme: ThemePreference = appearance.theme;
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    applyThemeClass(activeTheme, mediaQuery.matches);
+    setResolvedDark(applyAppearanceToDom(appearance, mediaQuery.matches));
 
-    if (activeTheme !== "system") {
+    if (appearance.theme !== "system") {
       return;
     }
 
     const handleChange = (event: MediaQueryListEvent) => {
-      applyThemeClass("system", event.matches);
+      setResolvedDark(applyAppearanceToDom(appearance, event.matches));
     };
     mediaQuery.addEventListener("change", handleChange);
     return () => {
       mediaQuery.removeEventListener("change", handleChange);
     };
-  }, [activeTheme]);
+  }, [appearance]);
 
   const refreshShellStatus = async () => {
     setIsRefreshingStatus(true);
@@ -248,17 +385,13 @@ export default function App() {
     }
   };
 
-  const handleSelectTheme = useCallback(
-    async (nextTheme: ThemePreference) => {
+  const handleUpdateAppearance = useCallback(
+    async (patch: Partial<AppearanceSettings>) => {
       setSaveFeedback(null);
-      setDraftConfig((prev) =>
-        prev ? { ...prev, theme: nextTheme } : prev,
-      );
+      setDraftConfig((prev) => (prev ? { ...prev, ...patch } : prev));
 
       if (!desktopHost) {
-        setSavedConfig((prev) =>
-          prev ? { ...prev, theme: nextTheme } : prev,
-        );
+        setSavedConfig((prev) => (prev ? { ...prev, ...patch } : prev));
         return;
       }
 
@@ -267,7 +400,7 @@ export default function App() {
         const latestOnDisk = await loadGlobalConfig();
         const persisted = await saveGlobalConfig({
           ...latestOnDisk,
-          theme: nextTheme,
+          ...patch,
         });
         if (seq !== themeSaveSeqRef.current) {
           return;
@@ -278,6 +411,10 @@ export default function App() {
             ? {
                 ...prev,
                 theme: persisted.theme,
+                theme_preset: persisted.theme_preset,
+                font_family: persisted.font_family,
+                ui_radius: persisted.ui_radius,
+                ui_density: persisted.ui_density,
                 active_account_id: persisted.active_account_id,
                 ffmpeg_path: persisted.ffmpeg_path ?? null,
               }
@@ -285,12 +422,16 @@ export default function App() {
         );
       } catch (err) {
         if (seq === themeSaveSeqRef.current) {
-          setLoadError(`保存界面主题失败：${formatIpcError(err)}`);
+          setLoadError(`保存外观设置失败：${formatIpcError(err)}`);
         }
       }
     },
     [desktopHost],
   );
+
+  const handleResetAppearance = useCallback(() => {
+    void handleUpdateAppearance(DEFAULT_APPEARANCE);
+  }, [handleUpdateAppearance]);
 
   const handleAccountActivated = useCallback(
     async (updatedConfig?: GlobalConfig) => {
@@ -488,54 +629,60 @@ export default function App() {
     }
   };
 
+  const activePresetMeta =
+    THEME_PRESET_OPTIONS.find((item) => item.id === appearance.theme_preset) ??
+    THEME_PRESET_OPTIONS[0];
+  const activeAccountTitle =
+    activeAccountProfile?.nick_name?.trim() ||
+    activeAccountProfile?.display_name?.trim() ||
+    activeAccountId ||
+    "未激活账号";
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
-      {/* 左侧导航栏 */}
-      <aside className="flex w-64 shrink-0 flex-col border-r bg-card/70">
-        <div className="flex h-14 items-center justify-between px-4">
+      {/* 左侧导航栏（窄窗自动收拢为紧凑图标栏，配置入口沉底至账号菜单） */}
+      <aside className="flex w-16 shrink-0 flex-col border-r bg-sidebar md:w-60 lg:w-64">
+        <div className="flex h-15 items-center justify-center px-2 md:justify-between md:px-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-semibold">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-semibold shadow-xs">
               MT
             </div>
-            <div className="leading-tight">
-              <div className="text-sm font-semibold tracking-tight">
-                MemoTrace
-              </div>
-              <div className="text-[11px] text-muted-foreground">
-                微信聊天记录本地备份
-              </div>
-            </div>
+            <span className="hidden text-base font-semibold tracking-tight md:inline">
+              MemoTrace
+            </span>
           </div>
-          <Badge variant="outline" className="font-mono text-[10px]">
+          <Badge variant="outline" className="hidden font-mono text-[11px] md:inline-flex">
             v{shellStatus?.app_version ?? "0.1.0"}
           </Badge>
         </div>
 
         <Separator />
 
-        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+        <nav className="flex-1 space-y-5 overflow-y-auto px-2 py-4 md:px-3">
           <div className="space-y-1">
-            {PRIMARY_NAV.map((item) => {
+            {SIDEBAR_NAV.map((item) => {
               const Icon = item.icon;
               const isActive = activeNav === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
+                  title={item.label}
+                  aria-label={item.label}
                   onClick={() => {
                     userPickedNavRef.current = true;
                     setActiveNav(item.id);
                   }}
                   className={cn(
-                    "flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition-colors",
+                    "flex w-full cursor-pointer items-center justify-center rounded-lg px-2 py-2.5 text-left text-[15px] transition-colors md:justify-start md:px-3 md:py-2.5",
                     isActive
                       ? "bg-accent font-medium text-accent-foreground"
                       : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
                   )}
                 >
-                  <span className="flex items-center gap-2.5 truncate">
-                    <Icon className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                  <span className="flex items-center gap-3 truncate">
+                    <Icon className="h-[18px] w-[18px] shrink-0" />
+                    <span className="hidden truncate md:inline">{item.label}</span>
                   </span>
                 </button>
               );
@@ -545,25 +692,155 @@ export default function App() {
 
         <Separator />
 
-        <div className="p-3 text-xs text-muted-foreground">
-          <div className="flex items-center gap-1.5 font-medium text-foreground">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span>核心层零联网 · 源目录只读</span>
-          </div>
+        {/* 沉底账号与设置上弹菜单（仿 ChatGPT 底部账号菜单排布） */}
+        <div ref={accountMenuRef} className="relative p-2 md:p-3">
+          {accountMenuOpen && (
+            <div
+              role="menu"
+              aria-label="账号与设置菜单"
+              className="absolute bottom-full left-2 z-40 mb-2 w-60 rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-xl md:left-3 md:right-3 md:w-auto"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  userPickedNavRef.current = true;
+                  setActiveNav("wizard");
+                  setAccountMenuOpen(false);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent"
+              >
+                {activeAccountAvatarUrl ? (
+                  <img
+                    src={activeAccountAvatarUrl}
+                    alt={activeAccountTitle}
+                    className="h-8 w-8 shrink-0 rounded-md border object-cover"
+                  />
+                ) : (
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
+                    <UserRound className="h-4 w-4" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium text-foreground">
+                    {activeAccountTitle}
+                  </div>
+                  <div className="truncate font-mono text-xs text-muted-foreground">
+                    {activeAccountProfile?.alias?.trim() ||
+                      activeAccountId ||
+                      "选择账号"}
+                  </div>
+                </div>
+                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+              </button>
+
+              <Separator className="my-1.5" />
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  userPickedNavRef.current = true;
+                  setActiveNav("wizard");
+                  setAccountMenuOpen(false);
+                }}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent",
+                  activeNav === "wizard" && "bg-accent/70 font-medium",
+                )}
+              >
+                <KeyRound className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <span>引导与账号</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!draftConfig}
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setThemeDrawerOpen(true);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent disabled:opacity-50"
+              >
+                <Palette className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <span>外观设置</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  userPickedNavRef.current = true;
+                  setActiveNav("overview");
+                  setAccountMenuOpen(false);
+                }}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent",
+                  activeNav === "overview" && "bg-accent/70 font-medium",
+                )}
+              >
+                <Settings2 className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <span>设置</span>
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={accountMenuOpen}
+            aria-label="账号与设置菜单"
+            onClick={() => setAccountMenuOpen((prev) => !prev)}
+            className={cn(
+              "flex w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl border bg-card/85 p-1.5 text-left transition-colors hover:bg-accent/60 md:justify-start md:px-3 md:py-2.5",
+              (accountMenuOpen || activeNav === "wizard" || activeNav === "overview") &&
+                "border-primary/40 bg-accent/55",
+            )}
+            title={`${activeAccountTitle} · 账号与设置`}
+          >
+            {activeAccountAvatarUrl ? (
+              <img
+                src={activeAccountAvatarUrl}
+                alt={activeAccountTitle}
+                className="h-8 w-8 shrink-0 rounded-md border object-cover"
+              />
+            ) : (
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
+                <UserRound className="h-4 w-4" />
+              </div>
+            )}
+            <div className="hidden min-w-0 flex-1 md:block">
+              <div className="truncate text-sm font-medium text-foreground">
+                {activeAccountTitle}
+              </div>
+              <div className="truncate font-mono text-xs text-muted-foreground">
+                {activeAccountProfile?.alias?.trim() ||
+                  activeAccountId ||
+                  "点击管理账号与设置"}
+              </div>
+            </div>
+            <ChevronRight
+              className={cn(
+                "hidden h-4 w-4 shrink-0 text-muted-foreground transition-transform md:block",
+                accountMenuOpen && "-rotate-90",
+              )}
+            />
+          </button>
         </div>
       </aside>
 
       {/* 右侧主区 */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* 顶部状态栏 */}
-        <header className="flex h-14 shrink-0 items-center justify-between border-b bg-card/40 px-6">
+        <header className="flex h-15 shrink-0 items-center justify-between border-b bg-card/50 px-6">
           <div className="flex items-center gap-3">
-            <h1 className="text-sm font-semibold">
+            <h1 className="text-lg font-semibold">
               {PRIMARY_NAV.find((i) => i.id === activeNav)?.label ??
                 "MemoTrace"}
             </h1>
             {!desktopHost && (
-              <Badge variant="warning">浏览器演示模式</Badge>
+              <Badge variant="warning">演示模式</Badge>
             )}
             {updateCheckResult?.status === "available" &&
               updateCheckResult.available_version && (
@@ -583,32 +860,39 @@ export default function App() {
               )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">界面主题</span>
-            <div className="inline-flex rounded-md border bg-background p-0.5">
-              {THEME_OPTIONS.map((option) => {
-                const Icon = option.icon;
-                const selected = activeTheme === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    disabled={!draftConfig}
-                    onClick={() => void handleSelectTheme(option.value)}
-                    className={cn(
-                      "inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                      selected
-                        ? "bg-accent font-medium text-accent-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    title={`切换为${option.label}主题`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{option.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 text-muted-foreground hover:text-foreground"
+              disabled={!draftConfig}
+              onClick={() =>
+                void handleUpdateAppearance({
+                  theme: resolvedDark ? "light" : "dark",
+                })
+              }
+              title={resolvedDark ? "切换为浅色" : "切换为深色"}
+              aria-label={resolvedDark ? "切换为浅色" : "切换为深色"}
+            >
+              {resolvedDark ? (
+                <Sun className="h-[18px] w-[18px]" />
+              ) : (
+                <Moon className="h-[18px] w-[18px]" />
+              )}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 text-muted-foreground hover:text-foreground"
+              disabled={!draftConfig}
+              onClick={() => setThemeDrawerOpen(true)}
+              title={`外观设置（${activePresetMeta.label}）`}
+              aria-label="打开外观设置"
+            >
+              <Palette className="h-[18px] w-[18px]" />
+            </Button>
           </div>
         </header>
 
@@ -628,17 +912,8 @@ export default function App() {
             />
           </main>
         ) : (
-          <main className="flex-1 overflow-y-auto p-6">
-            <div className="mx-auto max-w-5xl space-y-5">
-            {!desktopHost && (
-              <div className="flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>
-                  当前处于浏览器演示模式，仅展示本地演示数据；实际解密与设置保存需在桌面端运行。
-                </span>
-              </div>
-            )}
-
+          <main className="flex-1 overflow-y-auto p-6 lg:p-8">
+            <div className="mx-auto max-w-6xl space-y-6">
             {loadError && (
               <div className="flex items-start justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive">
                 <div className="flex items-start gap-2.5">
@@ -660,22 +935,17 @@ export default function App() {
 
             {activeNav === "overview" && (
               <div className="space-y-5">
-                {/* 工作区概览 */}
+                {/* 工作区与当前账号 */}
                 <Card>
                   <CardHeader className="pb-3">
                     <div className="flex items-center justify-between gap-4">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <CardTitle>工作区概览</CardTitle>
-                          {runtimeMode === "portable" ? (
-                            <Badge variant="warning">便携版</Badge>
-                          ) : (
-                            <Badge variant="outline">安装版</Badge>
-                          )}
-                        </div>
-                        <CardDescription>
-                          所有解密数据、缓存与检索索引统一保存在独立工作目录，不修改微信原数据。
-                        </CardDescription>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CardTitle>工作区与账号</CardTitle>
+                        {runtimeMode === "portable" ? (
+                          <Badge variant="warning">便携版</Badge>
+                        ) : (
+                          <Badge variant="outline">安装版</Badge>
+                        )}
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
                         <Button
@@ -683,7 +953,7 @@ export default function App() {
                           onClick={() => setActiveNav("wizard")}
                         >
                           <KeyRound className="h-3.5 w-3.5" />
-                          <span>引导与账号</span>
+                          <span>切换账号</span>
                         </Button>
                         <Button
                           variant="outline"
@@ -703,13 +973,25 @@ export default function App() {
                     </div>
                   </CardHeader>
                   <CardContent>
-                    <div className="rounded-md border bg-background/60 p-3">
-                      <div className="text-xs text-muted-foreground">
-                        当前激活账号
-                      </div>
-                      <div className="mt-1 font-mono text-xs font-medium">
-                        {draftConfig?.active_account_id ??
-                          "未选择（请前往引导与账号初始化）"}
+                    <div className="flex items-center gap-3 rounded-md border bg-background/60 p-3">
+                      {activeAccountAvatarUrl ? (
+                        <img
+                          src={activeAccountAvatarUrl}
+                          alt={activeAccountTitle}
+                          className="h-9 w-9 shrink-0 rounded-md border object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
+                          <UserRound className="h-4 w-4" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-medium">
+                          {activeAccountId ? activeAccountTitle : "未激活账号"}
+                        </div>
+                        <div className="truncate font-mono text-xs text-muted-foreground">
+                          {activeAccountId ?? "请前往引导与账号初始化"}
+                        </div>
                       </div>
                     </div>
                   </CardContent>
@@ -782,44 +1064,32 @@ export default function App() {
                             <span>选择目录</span>
                           </Button>
                         </div>
-                        {workspaceValidationError ? (
+                        {workspaceValidationError && (
                           <p className="text-xs text-destructive">
                             {workspaceValidationError}
-                          </p>
-                        ) : (
-                          <p className="text-xs text-muted-foreground">
-                            请使用独立目录，不可设为微信原始数据目录（xwechat_files）。
                           </p>
                         )}
                       </div>
 
                       <Separator />
 
-                      <div className="space-y-2">
-                        <div className="text-sm font-medium">外观主题</div>
-                        <div className="grid grid-cols-3 gap-2">
-                          {THEME_OPTIONS.map((option) => {
-                            const Icon = option.icon;
-                            const selected = activeTheme === option.value;
-                            return (
-                              <button
-                                key={option.value}
-                                type="button"
-                                disabled={isLoading || !draftConfig}
-                                onClick={() => void handleSelectTheme(option.value)}
-                                className={cn(
-                                  "flex cursor-pointer items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                                  selected
-                                    ? "border-primary bg-accent font-medium text-accent-foreground"
-                                    : "bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                                )}
-                              >
-                                <Icon className="h-3.5 w-3.5" />
-                                <span>{option.label}</span>
-                              </button>
-                            );
-                          })}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="text-sm font-medium">外观与排版</div>
+                          <div className="text-xs text-muted-foreground">
+                            {activePresetMeta.label} · {THEME_MODE_LABELS[appearance.theme]} · 字体 {appearance.font_family}
+                          </div>
                         </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={isLoading || !draftConfig}
+                          onClick={() => setThemeDrawerOpen(true)}
+                        >
+                          <Palette className="h-3.5 w-3.5" />
+                          <span>自定义外观</span>
+                        </Button>
                       </div>
 
                       <Separator />
@@ -882,13 +1152,9 @@ export default function App() {
                             setFfmpegInput(e.target.value);
                           }}
                         />
-                        {ffmpegValidationError ? (
+                        {ffmpegValidationError && (
                           <p className="text-xs text-destructive">
                             {ffmpegValidationError}
-                          </p>
-                        ) : (
-                          <p className="text-xs text-muted-foreground">
-                            用于解码微信高压缩动图，默认使用随包内置版本，通常无需填写。
                           </p>
                         )}
                       </div>
@@ -897,13 +1163,8 @@ export default function App() {
 
                       <div className="space-y-3">
                         <div className="flex items-center justify-between gap-4">
-                          <div className="space-y-0.5">
-                            <div className="text-sm font-medium">
-                              自动检查更新
-                            </div>
-                            <div className="text-xs text-muted-foreground">
-                              默认关闭；开启后在启动时静默检查新版本，需要确认后才安装。
-                            </div>
+                          <div className="text-sm font-medium">
+                            自动检查更新
                           </div>
                           <Switch
                             aria-label="自动检查更新"
@@ -1044,6 +1305,15 @@ export default function App() {
           </main>
         )}
       </div>
+
+      <ThemeSettingsDrawer
+        open={themeDrawerOpen}
+        value={appearance}
+        disabled={isLoading || !draftConfig}
+        onChange={(patch) => void handleUpdateAppearance(patch)}
+        onReset={handleResetAppearance}
+        onClose={() => setThemeDrawerOpen(false)}
+      />
     </div>
   );
 }

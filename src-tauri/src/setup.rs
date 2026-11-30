@@ -10,7 +10,9 @@ use memotrace_core_crypto::{
     DbDecryptOutcome, DecryptAccountOptions, KeyHex, KeyMode, KeySet, OfflineV2MediaKey,
     decrypt_account,
 };
-use memotrace_core_db::{DiscoverConfig, SourceKind, discover_accounts};
+use memotrace_core_db::{
+    DiscoverConfig, SourceKind, discover_accounts, read_account_self_identity,
+};
 use memotrace_core_key::{
     AccountSourceKind, ExternalKeyProvider, KeyError, KeyProvider, KeyRequest,
     ReadOnlyMemoryScanner, ScanControl, ScanProgress, VaultMetadata, VerifiedKeySetReport,
@@ -32,6 +34,9 @@ pub struct SetupAccountItem {
     pub account_id: String,
     pub wxid: String,
     pub display_name: String,
+    pub nick_name: Option<String>,
+    pub alias: Option<String>,
+    pub has_avatar: bool,
     pub source_kind: String,
     pub source_account_dir: Option<String>,
     pub db_storage_dir: Option<String>,
@@ -213,6 +218,21 @@ struct ProviderOptionalMeta {
 pub fn discover_setup_accounts(
     offline_dir: Option<&str>,
 ) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
+    discover_setup_accounts_inner(offline_dir, None)
+}
+
+/// 在 `ViewerState` 只读守卫保护下聚合探测账号，并为已解密账号回填微信昵称、微信号与头像存在状态。
+pub fn discover_setup_accounts_with_viewer(
+    offline_dir: Option<&str>,
+    viewer: &ViewerState,
+) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
+    discover_setup_accounts_inner(offline_dir, Some(viewer))
+}
+
+fn discover_setup_accounts_inner(
+    offline_dir: Option<&str>,
+    viewer: Option<&ViewerState>,
+) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
     let paths = config::resolve_config_paths().map_err(|msg| {
         SetupErrorDto::new(
             "CONFIG_ERROR",
@@ -228,12 +248,13 @@ pub fn discover_setup_accounts(
         )
     })?;
     let config_path = PathBuf::from(&cfg.workspace_dir).join("config.json");
-    discover_setup_accounts_in_workspace(
+    discover_setup_accounts_in_workspace_inner(
         Path::new(&cfg.workspace_dir),
         cfg.active_account_id.as_deref(),
         Some(&config_path),
         offline_dir,
         true,
+        viewer,
     )
 }
 
@@ -244,6 +265,131 @@ pub fn discover_setup_accounts_in_workspace(
     config_path: Option<&Path>,
     offline_dir: Option<&str>,
     include_system_probes: bool,
+) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
+    discover_setup_accounts_in_workspace_inner(
+        workspace_dir,
+        active_account_id,
+        config_path,
+        offline_dir,
+        include_system_probes,
+        None,
+    )
+}
+
+fn resolve_account_identity_if_ready(
+    account_id: &str,
+    wxid: &str,
+    db_dir: &Path,
+    has_decrypted_db: bool,
+    viewer: Option<&ViewerState>,
+) -> memotrace_core_db::AccountSelfIdentity {
+    if !has_decrypted_db || !db_dir.is_dir() {
+        return memotrace_core_db::AccountSelfIdentity::default();
+    }
+    let _read_guard = match viewer {
+        Some(v) => match v.acquire_read_guard(account_id) {
+            Ok(guard) => Some(guard),
+            Err(_) => return memotrace_core_db::AccountSelfIdentity::default(),
+        },
+        None => None,
+    };
+    read_account_self_identity(db_dir, wxid).unwrap_or_default()
+}
+
+fn build_discovered_setup_item(
+    acct: memotrace_core_db::DiscoveredAccount,
+    workspace_dir: &Path,
+    active_account_id: Option<&str>,
+    viewer: Option<&ViewerState>,
+) -> SetupAccountItem {
+    let account_ws_dir = workspace_dir.join("accounts").join(&acct.account_id);
+    let db_dir = account_ws_dir.join("db");
+    let has_vault = account_ws_dir.join("vault.dpapi").is_file();
+    let decrypted_db_count = count_sqlite_main_dbs(&db_dir);
+    let has_decrypted_db = decrypted_db_count > 0;
+    let db_storage_path = acct
+        .has_source_db_storage
+        .then(|| acct.source_account_dir.join("db_storage"));
+    let latest_activity_unix =
+        compute_latest_activity_unix(db_storage_path.as_deref(), &account_ws_dir);
+    let is_active = active_account_id == Some(acct.account_id.as_str());
+    let identity = resolve_account_identity_if_ready(
+        &acct.account_id,
+        &acct.profile.wxid,
+        &db_dir,
+        has_decrypted_db,
+        viewer,
+    );
+    let display_name = identity
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(acct.profile.display_name);
+
+    SetupAccountItem {
+        account_id: acct.account_id,
+        wxid: acct.profile.wxid,
+        display_name,
+        nick_name: identity.nick_name,
+        alias: identity.alias,
+        has_avatar: identity.has_avatar,
+        source_kind: db_source_kind_str(acct.source_kind).to_owned(),
+        source_account_dir: Some(acct.source_account_dir.to_string_lossy().into_owned()),
+        db_storage_dir: db_storage_path.map(|p| p.to_string_lossy().into_owned()),
+        has_source_db_storage: acct.has_source_db_storage,
+        has_vault,
+        has_decrypted_db,
+        is_active,
+        latest_activity_unix,
+        decrypted_db_count,
+    }
+}
+
+fn build_vault_only_setup_item(
+    account_id: String,
+    workspace_dir: &Path,
+    active_account_id: Option<&str>,
+    viewer: Option<&ViewerState>,
+) -> SetupAccountItem {
+    let account_ws_dir = workspace_dir.join("accounts").join(&account_id);
+    let db_dir = account_ws_dir.join("db");
+    let decrypted_db_count = count_sqlite_main_dbs(&db_dir);
+    let has_decrypted_db = decrypted_db_count > 0;
+    let wxid = extract_wxid_from_account_id(&account_id);
+    let latest_activity_unix = compute_latest_activity_unix(None, &account_ws_dir);
+    let is_active = active_account_id == Some(account_id.as_str());
+    let identity =
+        resolve_account_identity_if_ready(&account_id, &wxid, &db_dir, has_decrypted_db, viewer);
+    let display_name = identity
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| wxid.clone());
+
+    SetupAccountItem {
+        account_id,
+        wxid,
+        display_name,
+        nick_name: identity.nick_name,
+        alias: identity.alias,
+        has_avatar: identity.has_avatar,
+        source_kind: "vault_only".to_owned(),
+        source_account_dir: None,
+        db_storage_dir: None,
+        has_source_db_storage: false,
+        has_vault: true,
+        has_decrypted_db,
+        is_active,
+        latest_activity_unix,
+        decrypted_db_count,
+    }
+}
+
+fn discover_setup_accounts_in_workspace_inner(
+    workspace_dir: &Path,
+    active_account_id: Option<&str>,
+    config_path: Option<&Path>,
+    offline_dir: Option<&str>,
+    include_system_probes: bool,
+    viewer: Option<&ViewerState>,
 ) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
     let workspace_accounts_dir = workspace_dir.join("accounts");
     let mut discover_cfg = DiscoverConfig {
@@ -283,61 +429,25 @@ pub fn discover_setup_accounts_in_workspace(
     let mut items = Vec::with_capacity(discovered.len() + vault_accounts.len());
 
     for acct in discovered {
-        if !seen_account_ids.insert(acct.account_id.clone()) {
-            continue;
+        if seen_account_ids.insert(acct.account_id.clone()) {
+            items.push(build_discovered_setup_item(
+                acct,
+                workspace_dir,
+                active_account_id,
+                viewer,
+            ));
         }
-        let account_ws_dir = workspace_dir.join("accounts").join(&acct.account_id);
-        let has_vault = account_ws_dir.join("vault.dpapi").is_file();
-        let decrypted_db_count = count_sqlite_main_dbs(&account_ws_dir.join("db"));
-        let has_decrypted_db = decrypted_db_count > 0;
-        let db_storage_path = acct
-            .has_source_db_storage
-            .then(|| acct.source_account_dir.join("db_storage"));
-        let latest_activity_unix =
-            compute_latest_activity_unix(db_storage_path.as_deref(), &account_ws_dir);
-        let is_active = active_account_id == Some(acct.account_id.as_str());
-
-        items.push(SetupAccountItem {
-            account_id: acct.account_id,
-            wxid: acct.profile.wxid,
-            display_name: acct.profile.display_name,
-            source_kind: db_source_kind_str(acct.source_kind).to_owned(),
-            source_account_dir: Some(acct.source_account_dir.to_string_lossy().into_owned()),
-            db_storage_dir: db_storage_path.map(|p| p.to_string_lossy().into_owned()),
-            has_source_db_storage: acct.has_source_db_storage,
-            has_vault,
-            has_decrypted_db,
-            is_active,
-            latest_activity_unix,
-            decrypted_db_count,
-        });
     }
 
     for account_id in vault_accounts {
-        if !seen_account_ids.insert(account_id.clone()) {
-            continue;
+        if seen_account_ids.insert(account_id.clone()) {
+            items.push(build_vault_only_setup_item(
+                account_id,
+                workspace_dir,
+                active_account_id,
+                viewer,
+            ));
         }
-        let account_ws_dir = workspace_dir.join("accounts").join(&account_id);
-        let decrypted_db_count = count_sqlite_main_dbs(&account_ws_dir.join("db"));
-        let has_decrypted_db = decrypted_db_count > 0;
-        let wxid = extract_wxid_from_account_id(&account_id);
-        let latest_activity_unix = compute_latest_activity_unix(None, &account_ws_dir);
-        let is_active = active_account_id == Some(account_id.as_str());
-
-        items.push(SetupAccountItem {
-            account_id,
-            wxid: wxid.clone(),
-            display_name: wxid,
-            source_kind: "vault_only".to_owned(),
-            source_account_dir: None,
-            db_storage_dir: None,
-            has_source_db_storage: false,
-            has_vault: true,
-            has_decrypted_db,
-            is_active,
-            latest_activity_unix,
-            decrypted_db_count,
-        });
     }
 
     items.sort_by(|a, b| {
@@ -1802,5 +1912,50 @@ mod tests {
             "parent overlap must be rejected",
         );
         assert_eq!(parent_overlap_err.code, "WORKSPACE_OVERLAP");
+    }
+
+    #[test]
+    fn discover_setup_accounts_enriches_self_identity_and_avatar_for_decrypted_accounts() {
+        let temp = must_ok(TempDir::new(), "tempdir");
+        let paths = test_paths(&temp);
+        let synth = must_ok(
+            memotrace_core_db::synthetic::generate_synthetic_account(temp.path()),
+            "generate synthetic account",
+        );
+
+        let cfg = GlobalConfig {
+            workspace_dir: temp.path().join("workspace").to_string_lossy().into_owned(),
+            active_account_id: Some(synth.account_id.clone()),
+            ..GlobalConfig::default()
+        };
+        must_ok(config::save_global_config_with_paths(&paths, cfg), "save config");
+
+        let viewer = ViewerState::default();
+        let items = must_ok(
+            discover_setup_accounts_in_workspace_inner(
+                Path::new(&temp.path().join("workspace")),
+                Some(&synth.account_id),
+                None,
+                Some(synth.xwechat_root.to_string_lossy().as_ref()),
+                false,
+                Some(&viewer),
+            ),
+            "discover accounts",
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].display_name, "我(合成账号)");
+        assert_eq!(items[0].nick_name.as_deref(), Some("我(合成账号)"));
+        assert_eq!(items[0].alias.as_deref(), Some("me_alias"));
+        assert!(items[0].has_avatar);
+
+        let avatar_bytes = must_ok(
+            crate::viewer::get_account_self_avatar_bytes_with_paths(
+                &paths,
+                &viewer,
+                &synth.account_id,
+            ),
+            "read account self avatar",
+        );
+        assert!(avatar_bytes.starts_with(b"\x89PNG"));
     }
 }

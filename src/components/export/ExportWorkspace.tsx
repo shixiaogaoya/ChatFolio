@@ -20,7 +20,6 @@ import {
   Moon,
   RefreshCw,
   Search,
-  ShieldCheck,
   Smile,
   Square,
   Sun,
@@ -847,20 +846,9 @@ export function ExportWorkspace({
       {/* 顶部格式切换 Tab 栏 */}
       <Card>
         <CardHeader className="pb-3">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Archive className="h-4 w-4 text-primary" />
-                <CardTitle>离线导出</CardTitle>
-              </div>
-              <CardDescription>
-                导出为可离线双击打开的 HTML 网页、Markdown 笔记或结构化 JSON，支持按账号与时间范围筛选。
-              </CardDescription>
-            </div>
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-              <span>零外部请求 · 剥离敏感密钥</span>
-            </div>
+          <div className="flex items-center gap-2">
+            <Archive className="h-4.5 w-4.5 text-primary" />
+            <CardTitle>离线导出</CardTitle>
           </div>
         </CardHeader>
         <CardContent className="pt-0">
@@ -976,15 +964,9 @@ export function ExportWorkspace({
           <Card>
             <CardHeader className="pb-3">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="space-y-1">
-                  <CardTitle className="text-sm">
-                    1. 选择导出账号与会话范围
-                  </CardTitle>
-                  <CardDescription>
-                    支持单选、多选或全选已解密账号；当仅选中 1
-                    个账号时可进一步勾选特定会话（留空表示导出全部会话）。
-                  </CardDescription>
-                </div>
+                <CardTitle>
+                  1. 选择导出账号与会话范围
+                </CardTitle>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
@@ -1060,7 +1042,7 @@ export function ExportWorkspace({
                       <label
                         key={acc.account_id}
                         className={cn(
-                          "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
+                          "flex cursor-pointer items-start gap-3.5 rounded-xl border p-4 transition-colors",
                           checked
                             ? "border-primary bg-accent/40"
                             : "bg-background/60 hover:bg-accent/30",
@@ -1293,31 +1275,27 @@ export function ExportWorkspace({
 
           {/* 2. 时间区间与媒体携带开关 */}
           <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm">
+            <CardHeader className="pb-4">
+              <CardTitle>
                 {formatTab === "html"
-                  ? "2. 时间区间筛选、媒体选项与默认外观"
-                  : "2. 时间区间筛选与媒体选项"}
+                  ? "2. 时间范围、媒体与外观"
+                  : "2. 时间范围与媒体选项"}
               </CardTitle>
-              <CardDescription>
-                可按起止日期限定导出消息范围；关闭不需要的媒体类别或开启纯文本模式可显著缩小输出归档体积。
-              </CardDescription>
             </CardHeader>
 
-            <CardContent className="space-y-4">
+            <CardContent className="space-y-5">
               {/* 时间区间 */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 text-xs font-medium">
-                    <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span>时间区间（可选，留空表示不限时间）</span>
+                  <span className="flex items-center gap-2 text-sm font-medium">
+                    <Calendar className="h-4 w-4 text-muted-foreground" />
+                    <span>时间范围</span>
                   </span>
                   {(startDate || endDate) && (
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-6 px-2 text-[11px]"
                       disabled={isExporting}
                       onClick={() => {
                         setStartDate("");
@@ -1328,13 +1306,13 @@ export function ExportWorkspace({
                     </Button>
                   )}
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
                     <label
                       htmlFor="export-start-date"
-                      className="text-[11px] text-muted-foreground"
+                      className="block text-xs font-medium text-muted-foreground"
                     >
-                      起始日期（含当天 00:00:00）
+                      起始日期
                     </label>
                     <Input
                       id="export-start-date"
@@ -1342,15 +1320,15 @@ export function ExportWorkspace({
                       value={startDate}
                       disabled={isExporting}
                       onChange={(e) => setStartDate(e.target.value)}
-                      className="font-mono text-xs"
+                      className="font-mono text-sm"
                     />
                   </div>
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <label
                       htmlFor="export-end-date"
-                      className="text-[11px] text-muted-foreground"
+                      className="block text-xs font-medium text-muted-foreground"
                     >
-                      结束日期（含当天 23:59:59）
+                      结束日期
                     </label>
                     <Input
                       id="export-end-date"
@@ -1358,7 +1336,7 @@ export function ExportWorkspace({
                       value={endDate}
                       disabled={isExporting}
                       onChange={(e) => setEndDate(e.target.value)}
-                      className="font-mono text-xs"
+                      className="font-mono text-sm"
                     />
                   </div>
                 </div>
@@ -1370,23 +1348,18 @@ export function ExportWorkspace({
               <Separator />
 
               {/* 一键纯文本轻量导出 + 4 项媒体开关 */}
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/60 p-3">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2 text-xs font-medium">
-                      <span>纯文本轻量导出</span>
-                      {isTextOnlyMode && (
-                        <Badge
-                          variant="secondary"
-                          className="px-1.5 py-0 text-[10px]"
-                        >
-                          已启用
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      一键关闭全部图片、头像、表情与语音资产解码，仅生成轻量级文本与卡片结构。
-                    </div>
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-background/60 px-4 py-3.5">
+                  <div className="flex items-center gap-2.5 text-sm font-medium">
+                    <span>纯文本轻量导出</span>
+                    {isTextOnlyMode && (
+                      <Badge
+                        variant="secondary"
+                        className="px-2 py-0 text-xs"
+                      >
+                        已启用
+                      </Badge>
+                    )}
                   </div>
                   <Switch
                     aria-label="纯文本轻量导出"
@@ -1396,16 +1369,11 @@ export function ExportWorkspace({
                   />
                 </div>
 
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 text-xs font-medium">
-                        <ImageIcon className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span>聊天图片</span>
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        V1/V2/WxAM 与缩略图
-                      </div>
+                <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/50 px-4 py-3.5">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <ImageIcon className="h-4 w-4 text-muted-foreground" />
+                      <span>聊天图片</span>
                     </div>
                     <Switch
                       aria-label="包含聊天图片"
@@ -1417,15 +1385,10 @@ export function ExportWorkspace({
                     />
                   </div>
 
-                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 text-xs font-medium">
-                        <UserCircle2 className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span>联系人头像</span>
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        head_image.db 去重提取
-                      </div>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/50 px-4 py-3.5">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <UserCircle2 className="h-4 w-4 text-muted-foreground" />
+                      <span>联系人头像</span>
                     </div>
                     <Switch
                       aria-label="包含联系人头像"
@@ -1437,15 +1400,10 @@ export function ExportWorkspace({
                     />
                   </div>
 
-                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 text-xs font-medium">
-                        <Smile className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span>本地表情</span>
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        4.x 加密表情与缓存
-                      </div>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/50 px-4 py-3.5">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <Smile className="h-4 w-4 text-muted-foreground" />
+                      <span>本地表情</span>
                     </div>
                     <Switch
                       aria-label="包含本地表情"
@@ -1457,15 +1415,10 @@ export function ExportWorkspace({
                     />
                   </div>
 
-                  <div className="flex items-start justify-between gap-2.5 rounded-md border bg-background/50 p-2.5">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 text-xs font-medium">
-                        <Volume2 className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span>语音 WAV</span>
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        SILK v3 转 24kHz WAV
-                      </div>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/50 px-4 py-3.5">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <Volume2 className="h-4 w-4 text-muted-foreground" />
+                      <span>语音 WAV</span>
                     </div>
                     <Switch
                       aria-label="包含语音 WAV"
@@ -1483,41 +1436,59 @@ export function ExportWorkspace({
               {formatTab === "html" && (
                 <>
                   <Separator />
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-medium">
-                        导出 HTML 默认外观主题
+                  {(() => {
+                    const activeThemeIdx = Math.max(
+                      0,
+                      EXPORT_THEME_OPTIONS.findIndex(
+                        (opt) => opt.value === exportTheme,
+                      ),
+                    );
+                    return (
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="text-sm font-medium">
+                          导出 HTML 默认外观主题
+                        </div>
+                        <div
+                          role="radiogroup"
+                          aria-label="导出 HTML 默认外观主题"
+                          className="relative inline-grid grid-cols-3 rounded-full border bg-muted/70 p-1"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-full bg-card shadow-xs transition-transform duration-200 ease-out"
+                            style={{
+                              transform: `translateX(${activeThemeIdx * 100}%)`,
+                            }}
+                          />
+                          {EXPORT_THEME_OPTIONS.map((option) => {
+                            const Icon = option.icon;
+                            const selected = exportTheme === option.value;
+                            return (
+                              <button
+                                key={option.value}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                disabled={isExporting}
+                                onClick={() => setExportTheme(option.value)}
+                                className={cn(
+                                  "relative z-10 inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                                  selected
+                                    ? "font-medium text-foreground"
+                                    : "text-muted-foreground hover:text-foreground",
+                                )}
+                              >
+                                <Icon className="h-3.5 w-3.5 shrink-0" />
+                                <span className="whitespace-nowrap">
+                                  {option.label}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        生成的{" "}
-                        <code className="font-mono">index.html</code>{" "}
-                        内建深浅色 CSS 变量，打开后仍可随时手动切换。
-                      </div>
-                    </div>
-                    <div className="inline-flex rounded-md border bg-background p-0.5">
-                      {EXPORT_THEME_OPTIONS.map((option) => {
-                        const Icon = option.icon;
-                        const selected = exportTheme === option.value;
-                        return (
-                          <button
-                            key={option.value}
-                            type="button"
-                            disabled={isExporting}
-                            onClick={() => setExportTheme(option.value)}
-                            className={cn(
-                              "inline-flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                              selected
-                                ? "bg-accent font-medium text-accent-foreground"
-                                : "text-muted-foreground hover:text-foreground",
-                            )}
-                          >
-                            <Icon className="h-3.5 w-3.5" />
-                            <span>{option.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                    );
+                  })()}
                 </>
               )}
             </CardContent>
@@ -1526,38 +1497,29 @@ export function ExportWorkspace({
           {/* 增量游标配置卡片（仅 JSON Tab 显示） */}
           {formatTab === "json" && (
             <Card>
-              <CardHeader className="pb-3">
+              <CardHeader className="pb-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="space-y-1">
-                    <CardTitle className="flex items-center gap-2 text-sm">
-                      <History className="h-4 w-4 text-primary" />
-                      <span>3. 增量游标配置（cursor.json / since）</span>
-                    </CardTitle>
-                    <CardDescription>
-                      按{" "}
-                      <code className="font-mono">
-                        (timestamp, local_id, shard)
-                      </code>{" "}
-                      三元组全序过滤已导消息，保障同秒多条消息两轮续导不重不漏；全部留空则执行首轮全量导出并生成新游标。
-                    </CardDescription>
-                  </div>
+                  <CardTitle className="flex items-center gap-2">
+                    <History className="h-4 w-4 text-primary" />
+                    <span>3. 增量游标配置</span>
+                  </CardTitle>
                   {lastJsonCursorOutPath && (
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      本会话已记录上轮游标
+                    <Badge variant="outline" className="font-mono text-xs">
+                      已记录上轮游标
                     </Badge>
                   )}
                 </div>
               </CardHeader>
 
-              <CardContent className="space-y-4">
+              <CardContent className="space-y-5">
                 {/* 上次导出的 cursor.json 路径 */}
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
                       htmlFor="export-json-cursor-path"
-                      className="text-xs font-medium"
+                      className="text-sm font-medium"
                     >
-                      上次导出的游标文件（cursor_path，可选）
+                      上次游标文件
                     </label>
                     <div className="flex flex-wrap items-center gap-1.5">
                       {lastJsonCursorOutPath && (
@@ -1565,15 +1527,14 @@ export function ExportWorkspace({
                           type="button"
                           variant="secondary"
                           size="sm"
-                          className="h-6 px-2 text-[11px]"
                           disabled={isExporting}
                           onClick={() => {
                             setDemoCursorNotice(null);
                             setCursorPath(lastJsonCursorOutPath);
                           }}
                         >
-                          <History className="h-3 w-3" />
-                          <span>沿用上次生成的游标文件</span>
+                          <History className="h-3.5 w-3.5" />
+                          <span>沿用上次游标</span>
                         </Button>
                       )}
                       {cursorPath.trim() && (
@@ -1581,7 +1542,6 @@ export function ExportWorkspace({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-6 px-2 text-[11px]"
                           disabled={isExporting}
                           onClick={() => {
                             setDemoCursorNotice(null);
@@ -1597,11 +1557,11 @@ export function ExportWorkspace({
                     <Input
                       id="export-json-cursor-path"
                       className={cn(
-                        "font-mono text-xs",
+                        "font-mono text-sm",
                         cursorPathError &&
                           "border-destructive focus-visible:ring-destructive",
                       )}
-                      placeholder="留空从头导出；或填上次生成的 cursor.json 绝对路径"
+                      placeholder="留空全量导出，或填入上次 cursor.json 路径"
                       value={cursorPath}
                       disabled={isExporting}
                       onChange={(e) => {
@@ -1612,23 +1572,16 @@ export function ExportWorkspace({
                     <Button
                       type="button"
                       variant="outline"
-                      size="sm"
                       className="shrink-0"
                       disabled={isExporting}
                       onClick={() => void handlePickCursorFileFromDir("input")}
                     >
-                      <FolderOpen className="h-3.5 w-3.5" />
+                      <FolderOpen className="h-4 w-4" />
                       <span>从目录填充</span>
                     </Button>
                   </div>
-                  {cursorPathError ? (
-                    <p className="text-xs text-destructive">
-                      {cursorPathError}
-                    </p>
-                  ) : (
-                    <p className="text-[11px] text-muted-foreground">
-                      显式指定不存在的游标路径时将被后端明确拦截，避免误填路径引发静默全量重导。
-                    </p>
+                  {cursorPathError && (
+                    <p className="text-xs text-destructive">{cursorPathError}</p>
                   )}
                 </div>
 
@@ -1636,20 +1589,19 @@ export function ExportWorkspace({
 
                 {/* 游标输出路径 + since 时间戳 */}
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <label
                         htmlFor="export-json-cursor-out-path"
-                        className="text-xs font-medium"
+                        className="text-sm font-medium"
                       >
-                        新游标输出路径（cursor_out_path，可选）
+                        新游标输出路径
                       </label>
                       {cursorOutPath.trim() && (
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-6 px-2 text-[11px]"
                           disabled={isExporting}
                           onClick={() => setCursorOutPath("")}
                         >
@@ -1661,7 +1613,7 @@ export function ExportWorkspace({
                       <Input
                         id="export-json-cursor-out-path"
                         className={cn(
-                          "font-mono text-xs",
+                          "font-mono text-sm",
                           cursorOutPathError &&
                             "border-destructive focus-visible:ring-destructive",
                         )}
@@ -1676,38 +1628,33 @@ export function ExportWorkspace({
                       <Button
                         type="button"
                         variant="outline"
-                        size="sm"
-                        className="shrink-0"
+                        size="icon"
+                        className="h-10 w-10 shrink-0"
                         disabled={isExporting}
                         onClick={() =>
                           void handlePickCursorFileFromDir("output")
                         }
                         title="选择目录并填充 cursor.json"
+                        aria-label="选择目录并填充 cursor.json"
                       >
-                        <FolderOpen className="h-3.5 w-3.5" />
+                        <FolderOpen className="h-4 w-4" />
                       </Button>
                     </div>
-                    {cursorOutPathError ? (
+                    {cursorOutPathError && (
                       <p className="text-xs text-destructive">
                         {cursorOutPathError}
-                      </p>
-                    ) : (
-                      <p className="text-[11px] text-muted-foreground">
-                        留空时自动原子写入{" "}
-                        <code className="font-mono">&lt;output_dir&gt;/cursor.json</code>
-                        ；导出中止时不覆写该文件。
                       </p>
                     )}
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <label
                         htmlFor="export-json-since"
-                        className="flex items-center gap-1.5 text-xs font-medium"
+                        className="flex items-center gap-1.5 text-sm font-medium"
                       >
-                        <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span>起始时间戳 since（可选）</span>
+                        <Clock className="h-4 w-4 text-muted-foreground" />
+                        <span>起始时间戳 since</span>
                       </label>
                       <div className="flex items-center gap-1.5">
                         {lastJsonNextSince !== null && (
@@ -1715,7 +1662,6 @@ export function ExportWorkspace({
                             type="button"
                             variant="secondary"
                             size="sm"
-                            className="h-6 px-2 text-[11px]"
                             disabled={isExporting}
                             onClick={() =>
                               setSinceInput(String(lastJsonNextSince))
@@ -1729,7 +1675,6 @@ export function ExportWorkspace({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            className="h-6 px-2 text-[11px]"
                             disabled={isExporting}
                             onClick={() => setSinceInput("")}
                           >
@@ -1741,7 +1686,7 @@ export function ExportWorkspace({
                     <Input
                       id="export-json-since"
                       className={cn(
-                        "font-mono text-xs",
+                        "font-mono text-sm",
                         sinceParseResult.error &&
                           "border-destructive focus-visible:ring-destructive",
                       )}
@@ -1754,20 +1699,16 @@ export function ExportWorkspace({
                       <p className="text-xs text-destructive">
                         {sinceParseResult.error}
                       </p>
-                    ) : sinceParseResult.value !== null ? (
-                      <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
-                        将传入{" "}
-                        <code className="font-mono">
-                          since_timestamp = {sinceParseResult.value}
-                        </code>{" "}
-                        （{formatMessageTime(sinceParseResult.value)}）
-                      </p>
                     ) : (
-                      <p className="text-[11px] text-muted-foreground">
-                        支持 Unix 秒级时间戳或本地日期时间；当{" "}
-                        <code className="font-mono">cursor_path</code>{" "}
-                        已存在会话水位时优先按水位三元组精确续导。
-                      </p>
+                      sinceParseResult.value !== null && (
+                        <p className="text-xs text-emerald-700 dark:text-emerald-300">
+                          将传入{" "}
+                          <code className="font-mono">
+                            since_timestamp = {sinceParseResult.value}
+                          </code>{" "}
+                          （{formatMessageTime(sinceParseResult.value)}）
+                        </p>
+                      )
                     )}
                   </div>
                 </div>
@@ -1783,25 +1724,19 @@ export function ExportWorkspace({
 
           {/* 输出目录选择与执行控制 */}
           <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm">
+            <CardHeader className="pb-4">
+              <CardTitle>
                 {formatTab === "json"
-                  ? "4. 输出目录校验与导出执行"
-                  : "3. 输出目录校验与导出执行"}
+                  ? "4. 导出目录与执行"
+                  : "3. 导出目录与执行"}
               </CardTitle>
-              <CardDescription>
-                输出目录必须为绝对路径，且严禁指向或落入微信源数据目录（
-                <code className="font-mono">xwechat_files</code> /{" "}
-                <code className="font-mono">db_storage</code>
-                ）或工作区解密库内。
-              </CardDescription>
             </CardHeader>
 
             <CardContent className="space-y-4">
               <div className="space-y-2">
                 <label
                   htmlFor="export-output-dir"
-                  className="text-xs font-medium"
+                  className="text-sm font-medium"
                 >
                   导出目录
                 </label>
@@ -1809,7 +1744,7 @@ export function ExportWorkspace({
                   <Input
                     id="export-output-dir"
                     className={cn(
-                      "font-mono text-xs",
+                      "font-mono text-sm",
                       outputDirError &&
                         "border-destructive focus-visible:ring-destructive",
                     )}
@@ -1834,43 +1769,19 @@ export function ExportWorkspace({
                     disabled={isExporting}
                     onClick={() => void handlePickOutputDir()}
                   >
-                    <FolderOpen className="h-3.5 w-3.5" />
+                    <FolderOpen className="h-4 w-4" />
                     <span>选择目录</span>
                   </Button>
                 </div>
 
                 {outputDirError ? (
                   <p className="text-xs text-destructive">{outputDirError}</p>
-                ) : demoDirNotice ? (
-                  <p className="text-xs text-amber-700 dark:text-amber-300">
-                    {demoDirNotice}
-                  </p>
-                ) : formatTab === "html" ? (
-                  <p className="text-xs text-muted-foreground">
-                    将生成 <code className="font-mono">index.html</code>、
-                    <code className="font-mono">data/manifest.js</code>、
-                    <code className="font-mono">data/accounts/...</code> 与{" "}
-                    <code className="font-mono">assets/</code>。
-                  </p>
-                ) : formatTab === "markdown" ? (
-                  <p className="text-xs text-muted-foreground">
-                    将生成 <code className="font-mono">README.md</code>、
-                    <code className="font-mono">
-                      accounts/&lt;acc&gt;/&lt;session&gt;.md
-                    </code>{" "}
-                    与去重相对引用{" "}
-                    <code className="font-mono">assets/</code>。
-                  </p>
                 ) : (
-                  <p className="text-xs text-muted-foreground">
-                    将生成 <code className="font-mono">manifest.json</code>、
-                    <code className="font-mono">
-                      accounts/&lt;acc&gt;/&lt;session&gt;.json
-                    </code>
-                    、游标文件（默认{" "}
-                    <code className="font-mono">cursor.json</code>）与{" "}
-                    <code className="font-mono">assets/</code>。
-                  </p>
+                  demoDirNotice && (
+                    <p className="text-xs text-amber-700 dark:text-amber-300">
+                      {demoDirNotice}
+                    </p>
+                  )
                 )}
               </div>
 

@@ -381,11 +381,12 @@ fn scan_db_dir_ignores_fts_and_resource_auxiliary_dbs() -> Result<(), Box<dyn st
     let synth = generate_synthetic_account(tmp.path())?;
     let db_dir = &synth.decrypted_db_dir;
 
-    // 模拟真实微信 4.2 db_storage 同目录存在的 *_fts.db 与 message_resource.db
+    // 模拟真实微信 4.2 db_storage 同目录存在的 *_fts.db、message_resource.db、chatbot_message.db 与 biz_message_0.db
     for extra in [
         "contact_fts.db",
         "message_fts.db",
         "message_resource.db",
+        "chatbot_message.db",
         "biz_message_0.db",
     ] {
         fs::copy(db_dir.join("message_0.db"), db_dir.join(extra))?;
@@ -393,7 +394,10 @@ fn scan_db_dir_ignores_fts_and_resource_auxiliary_dbs() -> Result<(), Box<dyn st
 
     let inv = memotrace_core_db::scan_account_db_dir(db_dir)?;
     let msg_names: Vec<&str> = inv.message_shards.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(msg_names, vec!["message_0.db", "message_1.db"]);
+    assert_eq!(
+        msg_names,
+        vec!["message_0.db", "message_1.db", "biz_message_0.db"]
+    );
     assert_eq!(
         inv.contact_db.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
         Some("contact.db")
@@ -1508,6 +1512,126 @@ fn list_sessions_filters_placeholders_and_marks_folded_groups()
             .map(|c| c.flag),
         Some(0)
     );
+
+    Ok(())
+}
+
+#[test]
+fn biz_message_shards_biz_info_classification_and_self_identity_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    use memotrace_core_db::{
+        SessionKind, read_account_self_avatar, read_account_self_identity,
+    };
+
+    let tmp = tempdir()?;
+    let db_dir = tmp.path().join("biz_and_self");
+    let msg_dir = db_dir.join("message");
+    let contact_dir = db_dir.join("contact");
+    let session_dir = db_dir.join("session");
+    let head_dir = db_dir.join("head_image");
+    std::fs::create_dir_all(&msg_dir)?;
+    std::fs::create_dir_all(&contact_dir)?;
+    std::fs::create_dir_all(&session_dir)?;
+    std::fs::create_dir_all(&head_dir)?;
+
+    let contact_conn = rusqlite::Connection::open(contact_dir.join("contact.db"))?;
+    contact_conn.execute_batch(
+        "CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT, flag INTEGER);
+         CREATE TABLE biz_info(username TEXT PRIMARY KEY, type INTEGER);
+         INSERT INTO contact VALUES ('wxid_synthetic_me', 'alias_me', '我的昵称', NULL, 'aabbccddeeff00112233445566778899', 1);
+         INSERT INTO contact VALUES ('gh_service_01', NULL, '某银行服务号', NULL, NULL, 3);
+         INSERT INTO contact VALUES ('gh_sub_01', NULL, '某科技订阅号', NULL, '11223344556677889900aabbccddeeff', 3);
+         INSERT INTO biz_info VALUES ('gh_service_01', 1);
+         INSERT INTO biz_info VALUES ('gh_sub_01', 0);",
+    )?;
+    drop(contact_conn);
+
+    let head_conn = rusqlite::Connection::open(head_dir.join("head_image.db"))?;
+    let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    head_conn.execute(
+        "CREATE TABLE head_image(username TEXT PRIMARY KEY, md5 TEXT, image_buffer BLOB, update_time INTEGER);",
+        [],
+    )?;
+    head_conn.execute(
+        "INSERT INTO head_image VALUES ('wxid_synthetic_me', 'aabbccddeeff00112233445566778899', ?1, 1764320000);",
+        [&png_bytes],
+    )?;
+    head_conn.execute(
+        "INSERT INTO head_image VALUES ('alias_fallback_sub', '11223344556677889900aabbccddeeff', ?1, 1764320000);",
+        [&png_bytes],
+    )?;
+    drop(head_conn);
+
+    let session_conn = rusqlite::Connection::open(session_dir.join("session.db"))?;
+    session_conn.execute_batch(
+        "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT, last_sender_display_name TEXT);
+         INSERT INTO SessionTable VALUES ('brandservicesessionholder', 1764320900, '通知', '某银行服务号');
+         INSERT INTO SessionTable VALUES ('brandsessionholder', 1764320850, '文章', '');
+         INSERT INTO SessionTable VALUES ('gh_service_01', 1764320800, '服务通知摘要', '');
+         INSERT INTO SessionTable VALUES ('gh_sub_01', 1764320700, '推送摘要', '');
+         INSERT INTO SessionTable VALUES ('notifymessage', 1764320600, '支付通知', '不应该成为标题');",
+    )?;
+    drop(session_conn);
+
+    // 在 biz_message_0.db 中写入 gh_service_01 的消息表（Msg_<md5("gh_service_01")>）
+    let biz_msg_conn = rusqlite::Connection::open(msg_dir.join("biz_message_0.db"))?;
+    let service_table = "Msg_78c43abc58025b9c150733571c39a052";
+    biz_msg_conn.execute_batch(&format!(
+        "CREATE TABLE {service_table}(local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER);
+         INSERT INTO {service_table} VALUES (1, 1001, 1, 1764320800, 1, '来自服务号的消息', 0);"
+    ))?;
+    drop(biz_msg_conn);
+
+    let db = AccountDb::open_db_dir(&db_dir, "wxid_synthetic_me", None)?;
+    assert_eq!(db.inventory().message_shards.len(), 1);
+
+    let sessions = db.list_sessions()?;
+    assert_eq!(sessions.len(), 3);
+    assert!(
+        !sessions
+            .iter()
+            .any(|s| s.session_id == "brandservicesessionholder"
+                || s.session_id == "brandsessionholder"),
+        "存在订阅号子项时应过滤品牌折叠占位行"
+    );
+
+    let srv = sessions
+        .iter()
+        .find(|s| s.session_id == "gh_service_01")
+        .ok_or("missing service session")?;
+    assert_eq!(srv.session_kind, SessionKind::ServiceAccount);
+
+    let sub = sessions
+        .iter()
+        .find(|s| s.session_id == "gh_sub_01")
+        .ok_or("missing subscription session")?;
+    assert_eq!(sub.session_kind, SessionKind::SubscriptionAccount);
+    // gh_sub_01 在 head_image 中无 username 直接匹配，应按 contact.head_img_md5 兜底命中
+    assert!(db.read_head_image("gh_sub_01")?.is_some());
+
+    let notify = sessions
+        .iter()
+        .find(|s| s.session_id == "notifymessage")
+        .ok_or("missing notifymessage")?;
+    assert_eq!(notify.session_kind, SessionKind::System);
+    assert_eq!(notify.title, "notifymessage");
+
+    let page = db.read_session_messages_desc("gh_service_01", None, 10)?;
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].record.text, "来自服务号的消息");
+
+    let cursor_batch = db.read_messages_after_cursor(None, 10)?;
+    assert_eq!(cursor_batch.messages.len(), 1);
+
+    let identity = read_account_self_identity(&db_dir, "wxid_synthetic_me")?;
+    assert_eq!(identity.nick_name.as_deref(), Some("我的昵称"));
+    assert_eq!(identity.alias.as_deref(), Some("alias_me"));
+    assert_eq!(identity.display_name.as_deref(), Some("我的昵称"));
+    assert!(identity.has_avatar);
+
+    let avatar = read_account_self_avatar(&db_dir, "wxid_synthetic_me")?
+        .ok_or("missing self avatar")?;
+    assert_eq!(avatar.bytes, png_bytes);
 
     Ok(())
 }

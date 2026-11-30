@@ -1,7 +1,7 @@
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowUpRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -12,12 +12,10 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
-  MessageSquare,
   RefreshCw,
   RotateCw,
   Search,
   ShieldAlert,
-  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -85,14 +83,6 @@ const DIFF_REASON_META: Record<
   db_and_wal_modified: { label: "主库与 WAL 变更", variant: "warning" },
 };
 
-const SOURCE_KIND_LABELS: Readonly<Record<string, string>> = {
-  auto_default: "默认目录",
-  auto_registry: "注册表探测",
-  auto_config: "配置探测",
-  manual_offline: "离线目录",
-  vault_only: "仅保险库",
-};
-
 const CLEAN_SCOPE_OPTIONS: {
   scope: MediaCacheCleanScope;
   label: string;
@@ -125,15 +115,11 @@ const CLEAN_SCOPE_OPTIONS: {
 ];
 
 const OLDER_THAN_OPTIONS: { value: number | null; label: string }[] = [
-  { value: null, label: "全部时间" },
-  { value: 7, label: "仅 7 天前" },
-  { value: 30, label: "仅 30 天前" },
-  { value: 90, label: "仅 90 天前" },
+  { value: null, label: "全部" },
+  { value: 7, label: "7天前" },
+  { value: 30, label: "30天前" },
+  { value: 90, label: "90天前" },
 ];
-
-function formatSourceKind(sourceKind: string): string {
-  return SOURCE_KIND_LABELS[sourceKind] ?? sourceKind;
-}
 
 function getStageOrder(stage: SyncProgressStage): number {
   return SYNC_STAGES.findIndex((item) => item.stage === stage);
@@ -142,11 +128,12 @@ function getStageOrder(stage: SyncProgressStage): number {
 export function SyncManagerWorkspace({
   activeAccountId,
   onNavigateToWizard,
-  onNavigateToSearch,
-  onNavigateToChat,
+  onNavigateToSearch: _onNavigateToSearch,
+  onNavigateToChat: _onNavigateToChat,
   onSyncCompleted,
 }: SyncManagerWorkspaceProps) {
   const accountSeqRef = useRef(0);
+  const cleanMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [overview, setOverview] = useState<SyncOverviewDto | null>(null);
   const [loading, setLoading] = useState(false);
@@ -154,6 +141,7 @@ export function SyncManagerWorkspace({
 
   const [updateFts, setUpdateFts] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAllDiffDbs, setShowAllDiffDbs] = useState(false);
   const [forceFullDecrypt, setForceFullDecrypt] = useState(false);
   const [rebuildFts, setRebuildFts] = useState(false);
 
@@ -168,6 +156,9 @@ export function SyncManagerWorkspace({
     useState<FtsSyncSummaryDto | null>(null);
 
   const [olderThanDays, setOlderThanDays] = useState<number | null>(null);
+  const [selectedCleanScope, setSelectedCleanScope] =
+    useState<MediaCacheCleanScope>("all");
+  const [showCleanMenu, setShowCleanMenu] = useState(false);
   const [pendingCleanScope, setPendingCleanScope] =
     useState<MediaCacheCleanScope | null>(null);
   const [dryRunReport, setDryRunReport] =
@@ -177,6 +168,31 @@ export function SyncManagerWorkspace({
   const [cleanReport, setCleanReport] =
     useState<MediaCacheCleanReportDto | null>(null);
   const [cleanError, setCleanError] = useState<AppError | null>(null);
+
+  useEffect(() => {
+    if (!showCleanMenu) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        cleanMenuRef.current &&
+        !cleanMenuRef.current.contains(event.target as Node)
+      ) {
+        setShowCleanMenu(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowCleanMenu(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showCleanMenu]);
 
   const loadOverview = useCallback(async () => {
     const capturedSeq = accountSeqRef.current;
@@ -515,22 +531,12 @@ export function SyncManagerWorkspace({
     : -1;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* 源目录不可用离线提示 */}
       {overview && !overview.source_available && (
-        <div className="flex items-start gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="space-y-1">
-            <div className="font-medium">
-              源 <code className="font-mono">db_storage</code>{" "}
-              目录当前不可用（如离线盘未接入或目录已移动）
-            </div>
-            <div className="opacity-90">
-              已禁用依赖源目录的「一键增量刷新」与全量重解；您仍可只读刷新概览、单独触发本地{" "}
-              <code className="font-mono">fts.db</code>{" "}
-              增量更新或安全清理媒体缓存。
-            </div>
-          </div>
+        <div className="flex items-center gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>源目录不可用，仅支持本地索引与缓存管理。</span>
         </div>
       )}
 
@@ -550,31 +556,19 @@ export function SyncManagerWorkspace({
 
       {/* 顶部账号概览与一键增量刷新区 */}
       <Card>
-        <CardHeader className="pb-3">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Database className="h-4 w-4 text-primary" />
-                <CardTitle>增量同步与缓存管理</CardTitle>
-                {overview && (
-                  <Badge variant="outline" className="font-mono text-[11px]">
-                    {overview.account_id}
-                  </Badge>
-                )}
-                {overview && (
-                  <Badge variant="secondary">
-                    {formatSourceKind(overview.source_kind)}
-                  </Badge>
-                )}
-                {overview && (
-                  <Badge variant={sourceAvailable ? "success" : "warning"}>
-                    {sourceAvailable ? "源目录在线" : "源目录不可用"}
-                  </Badge>
-                )}
-              </div>
-              <CardDescription className="truncate font-mono text-xs">
-                源库路径：{overview?.db_storage_dir || "加载中..."}
-              </CardDescription>
+        <CardHeader className="pb-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div
+              className="flex flex-wrap items-center gap-2.5"
+              title={overview?.db_storage_dir || undefined}
+            >
+              <Database className="h-4.5 w-4.5 text-primary" />
+              <CardTitle>增量同步</CardTitle>
+              {overview && (
+                <Badge variant={sourceAvailable ? "success" : "warning"}>
+                  {sourceAvailable ? "源目录在线" : "源目录不可用"}
+                </Badge>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -595,7 +589,7 @@ export function SyncManagerWorkspace({
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
-                <span>{isSyncing ? "同步执行中..." : "一键增量刷新"}</span>
+                <span>{isSyncing ? "同步中..." : "增量同步"}</span>
               </Button>
 
               <Button
@@ -606,26 +600,27 @@ export function SyncManagerWorkspace({
                   loading || isSyncing || isFtsSyncing || !overview?.has_decrypted_db
                 }
                 onClick={() => void handleStandaloneFtsSync(false)}
-                title="仅基于本地已有明文库增量更新 fts.db"
               >
                 {isFtsSyncing ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Search className="h-3.5 w-3.5" />
                 )}
-                <span>仅更新全文索引</span>
+                <span>更新索引</span>
               </Button>
 
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
+                size="icon"
+                className="h-8 w-8"
                 disabled={loading || isSyncing}
                 onClick={() => void loadOverview()}
-                title="只读刷新变更预览与状态"
+                title="刷新状态"
+                aria-label="刷新状态"
               >
                 <RefreshCw
-                  className={cn("h-3.5 w-3.5", loading && "animate-spin")}
+                  className={cn("h-4 w-4", loading && "animate-spin")}
                 />
               </Button>
             </div>
@@ -634,41 +629,37 @@ export function SyncManagerWorkspace({
 
         <CardContent className="space-y-4">
           {/* 4 格状态摘要 */}
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">最近同步时间</div>
-              <div className="mt-0.5 truncate font-mono text-xs font-medium">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="text-xs text-muted-foreground">最近同步</div>
+              <div className="mt-1.5 truncate font-mono text-base font-semibold">
                 {overview?.last_synced_unix
                   ? formatMessageTime(overview.last_synced_unix)
-                  : "暂无同步记录"}
+                  : "暂无记录"}
               </div>
             </div>
 
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">待变更数据库</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold">
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="text-xs text-muted-foreground">待更新库</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold">
                 {diffPreview
-                  ? `${changedDbs.length} / ${diffPreview.total_source_dbs} 库`
-                  : "源目录不可用"}
+                  ? `${changedDbs.length} / ${diffPreview.total_source_dbs}`
+                  : "不可用"}
               </div>
             </div>
 
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">
-                待合并 -wal 日志
-              </div>
-              <div className="mt-0.5 font-mono text-sm font-semibold">
-                {diffPreview ? `${pendingWalDbs} 个库` : "—"}
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="text-xs text-muted-foreground">待合并 WAL</div>
+              <div className="mt-1.5 font-mono text-lg font-semibold">
+                {diffPreview ? `${pendingWalDbs} 库` : "—"}
               </div>
             </div>
 
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">
-                全文检索库（fts.db）
-              </div>
-              <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium">
-                <span className="font-mono font-semibold">
-                  {(ftsStatus?.indexed_messages ?? 0).toLocaleString()} 条
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="text-xs text-muted-foreground">全文索引</div>
+              <div className="mt-1.5 flex items-center gap-2 text-sm font-medium">
+                <span className="font-mono text-lg font-semibold">
+                  {(ftsStatus?.indexed_messages ?? 0).toLocaleString()}
                 </span>
                 {ftsStatus?.exists ? (
                   <Badge
@@ -690,24 +681,16 @@ export function SyncManagerWorkspace({
           </div>
 
           {/* 联动选项与可折叠高级选项 */}
-          <div className="rounded-md border bg-background/40 p-3 space-y-3">
+          <div className="rounded-lg border bg-background/40 px-4 py-3 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <Switch
-                  aria-label="刷新后联动更新全文检索"
+                  aria-label="同步后更新全文索引"
                   checked={updateFts || rebuildFts}
                   disabled={isSyncing || rebuildFts}
                   onCheckedChange={(checked) => setUpdateFts(checked)}
                 />
-                <div className="space-y-0.5">
-                  <div className="text-xs font-medium">
-                    刷新后联动更新全文检索
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">
-                    解密并合并 -wal 帧后自动按游标增量追加至独立{" "}
-                    <code className="font-mono">fts.db</code>。
-                  </div>
-                </div>
+                <span className="text-sm font-medium">同步后更新全文索引</span>
               </div>
 
               <Button
@@ -913,35 +896,6 @@ export function SyncManagerWorkspace({
               )}
             </div>
           )}
-
-          {/* 快捷跳转区 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-            <span className="text-xs text-muted-foreground">
-              同步或清理完成后，聊天浏览与全文检索视图将自动感知最新数据。
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={onNavigateToSearch}
-              >
-                <Search className="h-3.5 w-3.5" />
-                <span>前往全文检索</span>
-                <ArrowUpRight className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={onNavigateToChat}
-              >
-                <MessageSquare className="h-3.5 w-3.5" />
-                <span>前往聊天浏览</span>
-                <ArrowUpRight className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
         </CardContent>
       </Card>
 
@@ -949,17 +903,9 @@ export function SyncManagerWorkspace({
       <Card>
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between gap-2">
-            <div>
-              <CardTitle className="text-base">
-                源数据库变更预览（只读预检）
-              </CardTitle>
-              <CardDescription>
-                仅比对源 <code className="font-mono text-xs">.db</code> /{" "}
-                <code className="font-mono text-xs">-wal</code> 元数据与{" "}
-                <code className="font-mono text-xs">manifest.json</code>
-                ，不解封密钥也不锁源目录。
-              </CardDescription>
-            </div>
+            <CardTitle className="text-base">
+              源数据库变更预览
+            </CardTitle>
             {diffPreview && (
               <Badge variant={changedDbs.length > 0 ? "warning" : "success"}>
                 {changedDbs.length > 0
@@ -977,43 +923,58 @@ export function SyncManagerWorkspace({
             </div>
           ) : changedDbs.length === 0 ? (
             <div className="rounded-md border border-dashed bg-background/50 px-4 py-6 text-center text-xs text-muted-foreground">
-              当前所有 {diffPreview.total_source_dbs}{" "}
-              个源数据库与本地明文副本一致，暂无待更新或待合并 WAL 的变更。
+              当前 {diffPreview.total_source_dbs}{" "}
+              个源数据库与本地明文副本一致。
             </div>
           ) : (
             <div className="space-y-2">
-              {changedDbs.map((item) => {
-                const reasonMeta = DIFF_REASON_META[item.reason] ?? {
-                  label: item.reason,
-                  variant: "secondary" as const,
-                };
-                return (
-                  <div
-                    key={item.relative_path}
-                    className="flex flex-col justify-between gap-2 rounded-md border bg-background/60 px-3.5 py-2.5 sm:flex-row sm:items-center"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <span className="truncate font-mono text-xs font-medium">
-                        {item.relative_path}
-                      </span>
-                      <Badge variant={reasonMeta.variant} className="text-[10px]">
-                        {reasonMeta.label}
-                      </Badge>
-                      {item.source_wal_bytes > 0 && (
-                        <Badge variant="outline" className="text-[10px]">
-                          含 -wal 帧
+              {(showAllDiffDbs ? changedDbs : changedDbs.slice(0, 5)).map(
+                (item) => {
+                  const reasonMeta = DIFF_REASON_META[item.reason] ?? {
+                    label: item.reason,
+                    variant: "secondary" as const,
+                  };
+                  return (
+                    <div
+                      key={item.relative_path}
+                      className="flex flex-col justify-between gap-2 rounded-md border bg-background/60 px-3.5 py-2.5 sm:flex-row sm:items-center"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="truncate font-mono text-xs font-medium">
+                          {item.relative_path}
+                        </span>
+                        <Badge variant={reasonMeta.variant} className="text-[10px]">
+                          {reasonMeta.label}
                         </Badge>
-                      )}
+                        {item.source_wal_bytes > 0 && (
+                          <Badge variant="outline" className="text-[10px]">
+                            含 -wal 帧
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                        主库 {formatByteSize(item.source_db_bytes)}
+                        {item.source_wal_bytes > 0
+                          ? ` · -wal ${formatByteSize(item.source_wal_bytes)}`
+                          : ""}
+                      </div>
                     </div>
-                    <div className="shrink-0 font-mono text-[11px] text-muted-foreground">
-                      主库 {formatByteSize(item.source_db_bytes)}
-                      {item.source_wal_bytes > 0
-                        ? ` · -wal ${formatByteSize(item.source_wal_bytes)}`
-                        : ""}
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                },
+              )}
+              {changedDbs.length > 5 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs text-muted-foreground"
+                  onClick={() => setShowAllDiffDbs((prev) => !prev)}
+                >
+                  {showAllDiffDbs
+                    ? "收起变更列表"
+                    : `展开全部 ${changedDbs.length} 项变更`}
+                </Button>
+              )}
             </div>
           )}
         </CardContent>
@@ -1021,191 +982,224 @@ export function SyncManagerWorkspace({
 
       {/* 媒体缓存分类统计与安全清理区 */}
       <Card>
-        <CardHeader className="pb-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <HardDrive className="h-4 w-4 text-primary" />
-                <CardTitle className="text-base">
-                  账号媒体缓存管理（media-cache）
-                </CardTitle>
-              </div>
-              <CardDescription>
-                统计并按作用域清理{" "}
-                <code className="font-mono text-xs">
-                  accounts/{overview?.account_id ?? "<account_id>"}/media-cache/
-                </code>{" "}
-                下已解码的临时媒体副本。
-              </CardDescription>
+        <CardHeader className="pb-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4.5 w-4.5 text-primary" />
+              <CardTitle className="text-base">媒体缓存清理</CardTitle>
             </div>
             <Button
               type="button"
               variant="ghost"
-              size="sm"
+              size="icon"
+              className="h-8 w-8"
               disabled={loading || isCleaning}
               onClick={() => void refreshMediaStatsOnly()}
-              title="刷新媒体缓存统计"
+              title="刷新统计"
+              aria-label="刷新媒体缓存统计"
             >
               <RefreshCw
-                className={cn("h-3.5 w-3.5", loading && "animate-spin")}
+                className={cn("h-4 w-4", loading && "animate-spin")}
               />
-              <span>刷新统计</span>
             </Button>
           </div>
         </CardHeader>
 
         <CardContent className="space-y-4">
           {/* 4 格媒体分类占用 */}
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-md border bg-background/60 px-3 py-2.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                <HardDrive className="h-3.5 w-3.5" />
-                <span>总缓存占用</span>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <HardDrive className="h-4 w-4" />
+                <span>总缓存</span>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold">
                 {formatByteSize(mediaCache?.total_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-[11px] text-muted-foreground">
-                共 {(mediaCache?.total_files ?? 0).toLocaleString()} 个文件
+              <div className="mt-0.5 text-xs text-muted-foreground">
+                {(mediaCache?.total_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
 
-            <div className="rounded-md border bg-background/60 px-3 py-2.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                <FileImage className="h-3.5 w-3.5" />
-                <span>图片缓存</span>
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <FileImage className="h-4 w-4" />
+                <span>图片</span>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold">
                 {formatByteSize(mediaCache?.image_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-[11px] text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground">
                 {(mediaCache?.image_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
 
-            <div className="rounded-md border bg-background/60 px-3 py-2.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                <FileAudio className="h-3.5 w-3.5" />
-                <span>语音缓存（WAV）</span>
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <FileAudio className="h-4 w-4" />
+                <span>语音</span>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold">
                 {formatByteSize(mediaCache?.audio_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-[11px] text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground">
                 {(mediaCache?.audio_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
 
-            <div className="rounded-md border bg-background/60 px-3 py-2.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                <FileWarning className="h-3.5 w-3.5" />
-                <span>临时及其他文件</span>
+            <div className="rounded-xl border bg-background/60 p-4">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <FileWarning className="h-4 w-4" />
+                <span>临时文件</span>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold">
                 {formatByteSize(mediaCache?.other_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-[11px] text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground">
                 {(mediaCache?.other_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
           </div>
 
-          {(mediaCache?.oldest_modified_unix ||
-            mediaCache?.newest_modified_unix) && (
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground font-mono">
-              {mediaCache.oldest_modified_unix && (
-                <span>
-                  最早缓存：{formatMessageTime(mediaCache.oldest_modified_unix)}
-                </span>
-              )}
-              {mediaCache.newest_modified_unix && (
-                <span>
-                  最近缓存：{formatMessageTime(mediaCache.newest_modified_unix)}
-                </span>
-              )}
-            </div>
-          )}
+          {/* 滑动时间胶囊 + 组合清理按钮 */}
+          {(() => {
+            const activeOlderIdx = Math.max(
+              0,
+              OLDER_THAN_OPTIONS.findIndex((o) => o.value === olderThanDays),
+            );
+            const currentCleanOption =
+              CLEAN_SCOPE_OPTIONS.find((o) => o.scope === selectedCleanScope) ??
+              CLEAN_SCOPE_OPTIONS[0];
+            const cleanDisabled =
+              isCleaning ||
+              isSyncing ||
+              (mediaCache?.total_files ?? 0) === 0;
+            const confirmOpen = pendingCleanScope === selectedCleanScope;
 
-          {/* 按作用域与时间筛选清理栏 */}
-          <div className="space-y-3 rounded-md border bg-background/40 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-medium">按作用域清理缓存</div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">
-                  时间范围：
-                </span>
-                {OLDER_THAN_OPTIONS.map((opt) => (
-                  <button
-                    key={String(opt.value)}
-                    type="button"
-                    disabled={isCleaning || isDryRunning}
-                    onClick={() => {
-                      setOlderThanDays(opt.value);
-                      setDryRunReport(null);
-                    }}
-                    className={cn(
-                      "cursor-pointer rounded border px-2 py-0.5 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                      olderThanDays === opt.value
-                        ? "border-primary bg-accent font-medium text-accent-foreground"
-                        : "bg-background text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              {CLEAN_SCOPE_OPTIONS.map((opt) => (
-                <Button
-                  key={opt.scope}
-                  type="button"
-                  variant={
-                    pendingCleanScope === opt.scope
-                      ? "destructive"
-                      : opt.scope === "all"
-                        ? "outline"
-                        : "secondary"
-                  }
-                  size="sm"
-                  disabled={
-                    isCleaning ||
-                    isSyncing ||
-                    (mediaCache?.total_files ?? 0) === 0
-                  }
-                  onClick={() => handleRequestCleanScope(opt.scope)}
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-background/40 px-4 py-3.5">
+                {/* 滑动时间胶囊 */}
+                <div
+                  role="radiogroup"
+                  aria-label="缓存保留时间范围"
+                  className="relative inline-grid grid-cols-4 rounded-full border bg-muted/70 p-1"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>{opt.label}</span>
-                </Button>
-              ))}
-            </div>
-          </div>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/4)] rounded-full bg-card shadow-xs transition-transform duration-200 ease-out"
+                    style={{
+                      transform: `translateX(${activeOlderIdx * 100}%)`,
+                    }}
+                  />
+                  {OLDER_THAN_OPTIONS.map((opt) => {
+                    const active = olderThanDays === opt.value;
+                    return (
+                      <button
+                        key={String(opt.value)}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={isCleaning || isDryRunning}
+                        onClick={() => {
+                          setOlderThanDays(opt.value);
+                          setDryRunReport(null);
+                        }}
+                        className={cn(
+                          "relative z-10 cursor-pointer rounded-full px-3.5 py-1.5 text-center text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                          active
+                            ? "font-medium text-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* 主按钮（触发/收起确认）+ 下拉切换范围按钮（仅切换选项，不直接触发删除确认） */}
+                <div ref={cleanMenuRef} className="relative inline-flex items-center">
+                  <Button
+                    type="button"
+                    variant={confirmOpen ? "secondary" : "outline"}
+                    size="sm"
+                    disabled={cleanDisabled}
+                    onClick={() => {
+                      if (confirmOpen) {
+                        setPendingCleanScope(null);
+                        setDryRunReport(null);
+                      } else {
+                        handleRequestCleanScope(selectedCleanScope);
+                      }
+                    }}
+                    className="rounded-r-none border-r-0"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    <span>{currentCleanOption.label}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={confirmOpen ? "secondary" : "outline"}
+                    size="sm"
+                    disabled={cleanDisabled}
+                    onClick={() => setShowCleanMenu((prev) => !prev)}
+                    aria-label="选择缓存清理类型"
+                    aria-expanded={showCleanMenu}
+                    className="rounded-l-none px-2.5"
+                  >
+                    <ChevronDown className="h-4 w-4" />
+                  </Button>
+
+                  {showCleanMenu && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 bottom-full z-30 mb-1.5 w-48 rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg"
+                    >
+                      {CLEAN_SCOPE_OPTIONS.map((opt) => {
+                        const selected = opt.scope === selectedCleanScope;
+                        return (
+                          <button
+                            key={opt.scope}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setSelectedCleanScope(opt.scope);
+                              setPendingCleanScope(null);
+                              setDryRunReport(null);
+                              setCleanError(null);
+                              setShowCleanMenu(false);
+                            }}
+                            className={cn(
+                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-accent",
+                              selected && "bg-accent/60 font-medium",
+                            )}
+                          >
+                            <span>{opt.label}</span>
+                            {selected && <Check className="h-4 w-4 text-primary" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* 二次确认提示面板 */}
           {pendingScopeMeta && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3.5 space-y-3">
+            <div className="space-y-3 rounded-xl border bg-muted/40 p-4">
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
-                <div className="space-y-1 text-xs">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="space-y-1 text-sm">
                   <div className="font-semibold text-foreground">
-                    二次确认：{pendingScopeMeta.label}（
+                    确认{pendingScopeMeta.label}（
                     {OLDER_THAN_OPTIONS.find((o) => o.value === olderThanDays)
-                      ?.label ?? "全部时间"}
+                      ?.label ?? "全部"}
                     ）
                   </div>
-                  <p className="text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     {pendingScopeMeta.description}
-                  </p>
-                  <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>
-                      安全边界：仅删除 media-cache/ 顶层常规文件并跳过符号链接与子目录，绝不触碰{" "}
-                      <code className="font-mono">db/</code>、
-                      <code className="font-mono">fts.db</code>、
-                      <code className="font-mono">vault.dpapi</code> 与微信源目录。
-                    </span>
                   </p>
                 </div>
               </div>

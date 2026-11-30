@@ -1730,6 +1730,7 @@ mod tests {
             proxy_url: None,
             theme: config::ThemePreference::System,
             ffmpeg_path: None,
+            ..GlobalConfig::default()
         };
         must_ok(
             config::save_global_config_with_paths(&paths, cfg),

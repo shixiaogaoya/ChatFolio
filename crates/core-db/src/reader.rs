@@ -14,9 +14,10 @@ use crate::discovery::AccountBinding;
 use crate::error::DbError;
 use crate::md5::{md5_hex, msg_table_name_for_session};
 use crate::model::{
-    AccountProfile, AttachmentCategory, CONTACT_FLAG_FOLDED, ChatSession, ContactInfo, CursorBatch,
-    HardlinkAttachment, HeadImageEntry, MessageCursor, MessageRecord, RichMessageRecord,
-    SessionMessagePage, SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
+    AccountProfile, AccountSelfIdentity, AttachmentCategory, CONTACT_FLAG_FOLDED, ChatSession,
+    ContactInfo, CursorBatch, HardlinkAttachment, HeadImageEntry, MessageCursor, MessageRecord,
+    RichMessageRecord, SessionKind, SessionMessagePage, SessionMessagesAround, TimelineCursor,
+    VoiceBlobEntry,
 };
 use crate::parser::parse_message_payload;
 use crate::schema::{
@@ -40,6 +41,7 @@ pub struct AccountDb {
     binding: AccountBinding,
     inventory: AccountDbInventory,
     contacts: BTreeMap<String, ContactInfo>,
+    biz_types: HashMap<String, i64>,
     md5_to_session: HashMap<String, String>,
     handle_cache: Arc<Mutex<ShardHandleCache>>,
 }
@@ -207,6 +209,7 @@ impl AccountDb {
     pub fn open(mut binding: AccountBinding) -> Result<Self, DbError> {
         let inventory = scan_account_db_dir(&binding.decrypted_db_dir)?;
         let contacts = load_contacts(&inventory)?;
+        let biz_types = load_biz_types(&inventory)?;
 
         if let Some(self_contact) = contacts.get(&binding.wxid) {
             let resolved = self_contact.display_name().to_owned();
@@ -250,6 +253,7 @@ impl AccountDb {
             binding,
             inventory,
             contacts,
+            biz_types,
             md5_to_session,
             handle_cache,
         })
@@ -373,19 +377,41 @@ impl AccountDb {
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })?;
 
+        let has_subscription_child = raw_rows
+            .iter()
+            .any(|(sid, _, _, _)| self.biz_types.get(sid) == Some(&0));
+
         let mut sessions = Vec::with_capacity(raw_rows.len());
         for (session_id, last_timestamp, fallback_name, last_message_preview) in raw_rows {
-            if session_id.is_empty() || session_id.starts_with("@placeholder_") {
+            if session_id.is_empty()
+                || session_id.starts_with("@placeholder_")
+                || session_id.eq_ignore_ascii_case("brandservicesessionholder")
+                || (has_subscription_child && session_id.eq_ignore_ascii_case("brandsessionholder"))
+            {
                 continue;
             }
             let contact = self.contacts.get(&session_id);
+            let is_system = is_builtin_system_session(&session_id);
             let title = contact
                 .map(|c| c.display_name().to_owned())
                 .filter(|s| !s.is_empty())
-                .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name))
+                .or_else(|| (!is_system && !fallback_name.is_empty()).then_some(fallback_name))
                 .unwrap_or_else(|| session_id.clone());
             let is_group = session_id.ends_with("@chatroom");
             let is_folded = contact.is_some_and(|c| (c.flag & CONTACT_FLAG_FOLDED) != 0);
+            let session_kind = if is_folded {
+                SessionKind::FoldedGroup
+            } else if is_group {
+                SessionKind::Group
+            } else if is_system {
+                SessionKind::System
+            } else {
+                match self.biz_types.get(&session_id).copied() {
+                    Some(1) => SessionKind::ServiceAccount,
+                    Some(0) => SessionKind::SubscriptionAccount,
+                    _ => SessionKind::Normal,
+                }
+            };
             sessions.push(ChatSession {
                 session_id,
                 title,
@@ -393,6 +419,7 @@ impl AccountDb {
                 last_timestamp,
                 last_message_preview,
                 is_folded,
+                session_kind,
             });
         }
 
@@ -804,56 +831,20 @@ impl AccountDb {
         let Some(head_path) = &self.inventory.head_image_db else {
             return Ok(None);
         };
+        let fallback_md5 = self
+            .contacts
+            .get(username)
+            .and_then(|c| c.head_img_md5.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         self.with_cached_db(head_path, |handle| {
-            let Some(schema) = handle.schemas.get("head_image").or_else(|| {
-                handle
-                    .schemas
-                    .values()
-                    .find(|s| s.name.to_ascii_lowercase().contains("head"))
-            }) else {
-                return Ok(None);
-            };
-
-            let Some(col_user) = schema.find_column(&["username", "user_name", "usrname"]) else {
-                return Ok(None);
-            };
-            let Some(col_blob) =
-                schema.find_column(&["image_buffer", "data", "head_img", "buffer", "image_data"])
-            else {
-                return Ok(None);
-            };
-            let col_md5 = schema.find_column(&["md5", "head_img_md5"]);
-            let col_ts = schema.find_column(&["update_time", "create_time"]);
-
-            let md5_expr = col_md5.map_or_else(|| "NULL".to_owned(), quote_ident);
-            let ts_expr = col_ts.map_or_else(|| "NULL".to_owned(), quote_ident);
-            let sql = format!(
-                "SELECT {}, {md5_expr}, {}, {ts_expr} FROM {} WHERE {} = ?1 LIMIT 1",
-                quote_ident(col_user),
-                quote_ident(col_blob),
-                quote_ident(&schema.name),
-                quote_ident(col_user),
-            );
-
-            let mut stmt = handle.conn.prepare(&sql)?;
-            let mut rows = stmt.query([username])?;
-            let Some(row) = rows.next()? else {
-                return Ok(None);
-            };
-            let user = value_ref_to_string(row.get_ref(0)?).unwrap_or_else(|| username.to_owned());
-            let md5 = value_ref_to_hex_or_string(row.get_ref(1)?);
-            let bytes = value_ref_to_bytes(row.get_ref(2)?).unwrap_or_default();
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            let update_time = value_ref_to_i64(row.get_ref(3)?);
-
-            Ok(Some(HeadImageEntry {
-                username: user,
-                md5,
-                bytes,
-                update_time,
-            }))
+            query_head_image_from_schemas(
+                &handle.conn,
+                &handle.schemas,
+                username,
+                fallback_md5.as_deref(),
+            )
         })
     }
 
@@ -1141,6 +1132,273 @@ impl AccountDb {
             .cloned()
             .unwrap_or_else(|| format!("unknown:{suffix}"))
     }
+}
+
+const BUILTIN_SYSTEM_SESSION_IDS: &[&str] = &[
+    "brandsessionholder",
+    "brandservicesessionholder",
+    "notifymessage",
+    "filehelper",
+    "weixin",
+    "newsapp",
+    "mphelper",
+    "fmessage",
+    "qmessage",
+    "qqmail",
+    "floatbottle",
+    "medianote",
+    "wa_app_kefu_message",
+    "opencustomerservicemsg",
+    "weixingame",
+    "tmessage",
+];
+
+fn is_builtin_system_session(session_id: &str) -> bool {
+    BUILTIN_SYSTEM_SESSION_IDS
+        .iter()
+        .any(|known| session_id.eq_ignore_ascii_case(known))
+}
+
+fn load_biz_types(inventory: &AccountDbInventory) -> Result<HashMap<String, i64>, DbError> {
+    let mut biz_types = HashMap::new();
+    let Some(contact_path) = &inventory.contact_db else {
+        return Ok(biz_types);
+    };
+    let conn = open_readonly_sqlite(contact_path)?;
+    let schemas = inspect_table_schemas(&conn)?;
+    let Some(schema) = schemas.get("biz_info") else {
+        return Ok(biz_types);
+    };
+    let Some(col_user) = schema.find_column(&["username", "user_name"]) else {
+        return Ok(biz_types);
+    };
+    let Some(col_type) = schema.find_column(&["type", "biz_type"]) else {
+        return Ok(biz_types);
+    };
+
+    let sql = format!(
+        "SELECT {}, {} FROM {}",
+        quote_ident(col_user),
+        quote_ident(col_type),
+        quote_ident(&schema.name),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        let username = value_ref_to_string(row.get_ref(0)?).unwrap_or_default();
+        let biz_type = value_ref_to_i64(row.get_ref(1)?);
+        Ok((username, biz_type))
+    })?;
+    for row_res in rows {
+        let (username, biz_type) = row_res?;
+        if !username.is_empty()
+            && let Some(bt) = biz_type
+        {
+            biz_types.insert(username, bt);
+        }
+    }
+    Ok(biz_types)
+}
+
+fn query_head_image_from_schemas(
+    conn: &Connection,
+    schemas: &BTreeMap<String, TableSchema>,
+    username: &str,
+    fallback_md5: Option<&str>,
+) -> Result<Option<HeadImageEntry>, DbError> {
+    let Some(schema) = schemas.get("head_image").or_else(|| {
+        schemas
+            .values()
+            .find(|s| s.name.to_ascii_lowercase().contains("head"))
+    }) else {
+        return Ok(None);
+    };
+
+    let Some(col_user) = schema.find_column(&["username", "user_name", "usrname"]) else {
+        return Ok(None);
+    };
+    let Some(col_blob) =
+        schema.find_column(&["image_buffer", "data", "head_img", "buffer", "image_data"])
+    else {
+        return Ok(None);
+    };
+    let col_md5 = schema.find_column(&["md5", "head_img_md5"]);
+    let col_ts = schema.find_column(&["update_time", "create_time"]);
+
+    let md5_expr = col_md5.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let ts_expr = col_ts.map_or_else(|| "NULL".to_owned(), quote_ident);
+
+    let by_user_sql = format!(
+        "SELECT {}, {md5_expr}, {}, {ts_expr} FROM {} WHERE {} = ?1 LIMIT 1",
+        quote_ident(col_user),
+        quote_ident(col_blob),
+        quote_ident(&schema.name),
+        quote_ident(col_user),
+    );
+
+    if let Some(entry) = run_single_head_image_query(conn, &by_user_sql, username, username)? {
+        return Ok(Some(entry));
+    }
+
+    if let Some(md5_col) = col_md5
+        && let Some(target_md5) = fallback_md5.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let by_md5_sql = format!(
+            "SELECT {}, {md5_expr}, {}, {ts_expr} FROM {} WHERE {} = ?1 LIMIT 1",
+            quote_ident(col_user),
+            quote_ident(col_blob),
+            quote_ident(&schema.name),
+            quote_ident(md5_col),
+        );
+        if let Some(entry) = run_single_head_image_query(conn, &by_md5_sql, target_md5, username)? {
+            return Ok(Some(entry));
+        }
+    }
+
+    Ok(None)
+}
+
+fn run_single_head_image_query(
+    conn: &Connection,
+    sql: &str,
+    param: &str,
+    default_username: &str,
+) -> Result<Option<HeadImageEntry>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([param])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let user = value_ref_to_string(row.get_ref(0)?).unwrap_or_else(|| default_username.to_owned());
+    let md5 = value_ref_to_hex_or_string(row.get_ref(1)?);
+    let bytes = value_ref_to_bytes(row.get_ref(2)?).unwrap_or_default();
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let update_time = value_ref_to_i64(row.get_ref(3)?);
+    Ok(Some(HeadImageEntry {
+        username: user,
+        md5,
+        bytes,
+        update_time,
+    }))
+}
+
+#[derive(Default)]
+struct SelfContactFields {
+    nick_name: Option<String>,
+    alias: Option<String>,
+    remark: Option<String>,
+    head_md5: Option<String>,
+}
+
+fn query_self_contact_fields(
+    contact_db_path: &Path,
+    wxid: &str,
+) -> Result<SelfContactFields, DbError> {
+    let conn = open_readonly_sqlite(contact_db_path)?;
+    let schemas = inspect_table_schemas(&conn)?;
+    let Some(schema) = schemas.get("contact") else {
+        return Ok(SelfContactFields::default());
+    };
+    let Some(col_user) = schema.find_column(&["username", "user_name"]) else {
+        return Ok(SelfContactFields::default());
+    };
+    let col_nick = schema.find_column(&["nick_name", "nickname"]);
+    let col_alias = schema.find_column(&["alias"]);
+    let col_remark = schema.find_column(&["remark"]);
+    let col_md5 = schema.find_column(&["head_img_md5"]);
+
+    let nick_expr = col_nick.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let alias_expr = col_alias.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let remark_expr = col_remark.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let md5_expr = col_md5.map_or_else(|| "NULL".to_owned(), quote_ident);
+
+    let sql = format!(
+        "SELECT {nick_expr}, {alias_expr}, {remark_expr}, {md5_expr} FROM {} WHERE {} = ?1 LIMIT 1",
+        quote_ident(&schema.name),
+        quote_ident(col_user),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([wxid])?;
+    let Some(row) = rows.next()? else {
+        return Ok(SelfContactFields::default());
+    };
+    let nick_name = value_ref_to_string(row.get_ref(0)?)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let alias = value_ref_to_string(row.get_ref(1)?)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let remark = value_ref_to_string(row.get_ref(2)?)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let head_md5 = value_ref_to_string(row.get_ref(3)?)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Ok(SelfContactFields {
+        nick_name,
+        alias,
+        remark,
+        head_md5,
+    })
+}
+
+/// 轻量只读读取已解密账号目录中本人的微信昵称、微信号与头像存在状态（不加载全量联系人，查完即释放连接）。
+pub fn read_account_self_identity(
+    db_dir: &Path,
+    wxid: &str,
+) -> Result<AccountSelfIdentity, DbError> {
+    let trimmed_wxid = wxid.trim();
+    if trimmed_wxid.is_empty() || !db_dir.is_dir() {
+        return Ok(AccountSelfIdentity::default());
+    }
+    let paths = scan_shard_paths(db_dir)?;
+    let fields = match paths.contact_db.as_deref() {
+        Some(contact_path) => query_self_contact_fields(contact_path, trimmed_wxid)?,
+        None => SelfContactFields::default(),
+    };
+    let display_name = fields
+        .nick_name
+        .clone()
+        .or_else(|| fields.alias.clone())
+        .or(fields.remark);
+    let has_avatar = match paths.head_image_db.as_deref() {
+        Some(head_path) => {
+            let conn = open_readonly_sqlite(head_path)?;
+            let schemas = inspect_table_schemas(&conn)?;
+            query_head_image_from_schemas(&conn, &schemas, trimmed_wxid, fields.head_md5.as_deref())?
+                .is_some()
+        }
+        None => false,
+    };
+    Ok(AccountSelfIdentity {
+        nick_name: fields.nick_name,
+        alias: fields.alias,
+        display_name,
+        has_avatar,
+    })
+}
+
+/// 轻量只读读取已解密账号目录中本人的本地头像缓存字节（查完立即关闭 `SQLite` 连接，绝不联网）。
+pub fn read_account_self_avatar(
+    db_dir: &Path,
+    wxid: &str,
+) -> Result<Option<HeadImageEntry>, DbError> {
+    let trimmed_wxid = wxid.trim();
+    if trimmed_wxid.is_empty() || !db_dir.is_dir() {
+        return Ok(None);
+    }
+    let paths = scan_shard_paths(db_dir)?;
+    let Some(head_path) = paths.head_image_db.as_deref() else {
+        return Ok(None);
+    };
+    let fallback_md5 = match paths.contact_db.as_deref() {
+        Some(contact_path) => query_self_contact_fields(contact_path, trimmed_wxid)?.head_md5,
+        None => None,
+    };
+    let conn = open_readonly_sqlite(head_path)?;
+    let schemas = inspect_table_schemas(&conn)?;
+    query_head_image_from_schemas(&conn, &schemas, trimmed_wxid, fallback_md5.as_deref())
 }
 
 fn load_contacts(inventory: &AccountDbInventory) -> Result<BTreeMap<String, ContactInfo>, DbError> {

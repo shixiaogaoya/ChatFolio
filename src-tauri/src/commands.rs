@@ -270,10 +270,13 @@ where
 
 /// 聚合探测本机多账号、可选离线 `xwechat_files` 目录与已有保险库账号。
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub async fn discover_setup_accounts(
+    viewer_state: tauri::State<'_, ViewerState>,
     offline_dir: Option<String>,
 ) -> Result<Vec<SetupAccountItem>, SetupErrorDto> {
-    run_blocking_setup(move || setup::discover_setup_accounts(offline_dir.as_deref())).await
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || setup::discover_setup_accounts_with_viewer(offline_dir.as_deref(), &viewer)).await
 }
 
 /// 扫描 `<workspace_dir>/providers/` 与安装目录 `providers/` 下外部扩展清单。
@@ -462,6 +465,20 @@ pub async fn get_contact_avatar(
     let viewer = viewer_state.inner().clone();
     let bytes =
         run_blocking_setup(move || viewer::get_contact_avatar_bytes(&viewer, &username)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// 从指定已解密账号工作区轻量读取该账号本人的本地头像原始二进制字节流。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_account_self_avatar(
+    viewer_state: tauri::State<'_, ViewerState>,
+    account_id: String,
+) -> Result<tauri::ipc::Response, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let bytes =
+        run_blocking_setup(move || viewer::get_account_self_avatar_bytes(&viewer, &account_id))
+            .await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 

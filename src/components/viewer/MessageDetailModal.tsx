@@ -15,6 +15,7 @@ import {
   getViewerWxamBadgeMeta,
   type ViewerMediaLoader,
 } from "@/components/viewer/viewerUtils";
+import { renderWechatTextWithEmoticons } from "@/components/viewer/wechatEmoticons";
 import {
   type AppError,
   parseAppError,
@@ -51,15 +52,7 @@ function ForwardedTreeNode({
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2 font-medium">
-          <span>{item.sender_name || "未知发送者"}</span>
-          <Badge variant="outline" className="font-mono text-[10px]">
-            {item.kind}
-          </Badge>
-          <span className="font-mono text-[10px] text-muted-foreground">
-            type={item.data_type}
-          </span>
-        </div>
+        <span className="font-medium">{item.sender_name || "未知发送者"}</span>
         {item.timestamp_label && (
           <span className="font-mono text-[11px] text-muted-foreground">
             {item.timestamp_label}
@@ -67,7 +60,9 @@ function ForwardedTreeNode({
         )}
       </div>
       <div className="text-xs leading-relaxed text-foreground/90 whitespace-pre-wrap break-words">
-        {item.summary || "(空摘要)"}
+        {item.summary
+          ? renderWechatTextWithEmoticons(item.summary)
+          : "(空摘要)"}
       </div>
       {item.children.length > 0 && (
         <div className="pt-1 space-y-1">
@@ -410,6 +405,20 @@ export function MessageDetailModal({
                 </span>
                 <span className="truncate font-mono">{message.sender_id}</span>
               </div>
+              {"card" in message.content &&
+                message.content.card.details.map(([label, val], idx) => (
+                  <div
+                    key={`${label}-${idx}`}
+                    className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5 sm:col-span-2"
+                  >
+                    <span className="shrink-0 text-muted-foreground">
+                      {label}
+                    </span>
+                    <span className="font-mono break-all text-right">
+                      {val}
+                    </span>
+                  </div>
+                ))}
             </div>
           </div>
         </div>

@@ -122,9 +122,13 @@ export function getAvatarInitials(name: string): string {
 
 const BUILTIN_SYSTEM_SESSION_TITLES: Readonly<Record<string, string>> = {
   brandsessionholder: "订阅号消息",
+  brandservicesessionholder: "服务号",
   notifymessage: "服务通知",
   filehelper: "文件传输助手",
   weixin: "微信团队",
+  wa_app_kefu_message: "小程序客服",
+  opencustomerservicemsg: "客服消息",
+  weixingame: "微信游戏",
   newsapp: "腾讯新闻",
   mphelper: "公众平台安全助手",
   fmessage: "朋友推荐消息",
@@ -132,7 +136,16 @@ const BUILTIN_SYSTEM_SESSION_TITLES: Readonly<Record<string, string>> = {
   qqmail: "QQ邮箱提醒",
   floatbottle: "漂流瓶",
   medianote: "语音记事本",
+  tmessage: "系统消息",
 };
+
+export function isSystemSessionId(sessionId: string): boolean {
+  const lower = sessionId.trim().toLowerCase();
+  return (
+    Object.prototype.hasOwnProperty.call(BUILTIN_SYSTEM_SESSION_TITLES, lower) ||
+    lower === "@placeholder_foldgroup"
+  );
+}
 
 export function formatSessionDisplayTitle(
   session: Pick<ViewerSessionDto, "session_id" | "title">,

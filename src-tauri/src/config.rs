@@ -30,6 +30,49 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// 界面配色预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreset {
+    #[default]
+    Anthropic,
+    Neutral,
+    Sage,
+    Slate,
+}
+
+/// 界面字体偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontPreference {
+    #[default]
+    Auto,
+    Sans,
+    Serif,
+}
+
+/// 界面圆角偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RadiusPreference {
+    #[default]
+    Auto,
+    None,
+    Sm,
+    Md,
+    Lg,
+}
+
+/// 界面密度偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DensityPreference {
+    Compact,
+    #[default]
+    Default,
+    Comfortable,
+}
+
 /// 持久化在 `<workspace_dir>/config.json` 中的全局配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +84,14 @@ pub struct GlobalConfig {
     pub update_check_enabled: bool,
     pub proxy_url: Option<String>,
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
+    #[serde(default)]
+    pub font_family: FontPreference,
+    #[serde(default)]
+    pub ui_radius: RadiusPreference,
+    #[serde(default)]
+    pub ui_density: DensityPreference,
     #[serde(default)]
     pub ffmpeg_path: Option<String>,
 }
@@ -57,6 +108,10 @@ impl Default for GlobalConfig {
             update_check_enabled: false,
             proxy_url: None,
             theme: ThemePreference::System,
+            theme_preset: ThemePreset::Anthropic,
+            font_family: FontPreference::Auto,
+            ui_radius: RadiusPreference::Auto,
+            ui_density: DensityPreference::Default,
             ffmpeg_path: None,
         }
     }
@@ -198,6 +253,10 @@ fn load_global_config_with_paths_locked(paths: &ConfigPaths) -> Result<GlobalCon
         update_check_enabled: false,
         proxy_url: None,
         theme: ThemePreference::System,
+        theme_preset: ThemePreset::Anthropic,
+        font_family: FontPreference::Auto,
+        ui_radius: RadiusPreference::Auto,
+        ui_density: DensityPreference::Default,
         ffmpeg_path: None,
     };
     save_global_config_with_paths_locked(paths, initial)
@@ -610,6 +669,10 @@ mod tests {
             update_check_enabled: true,
             proxy_url: Some(" http://127.0.0.1:7897 ".to_owned()),
             theme: ThemePreference::Dark,
+            theme_preset: ThemePreset::Sage,
+            font_family: FontPreference::Serif,
+            ui_radius: RadiusPreference::Lg,
+            ui_density: DensityPreference::Compact,
             ffmpeg_path: Some(format!(" {} ", ffmpeg_bin.display())),
         };
 
@@ -618,6 +681,10 @@ mod tests {
         assert!(saved.update_check_enabled);
         assert_eq!(saved.proxy_url.as_deref(), Some("http://127.0.0.1:7897"));
         assert_eq!(saved.theme, ThemePreference::Dark);
+        assert_eq!(saved.theme_preset, ThemePreset::Sage);
+        assert_eq!(saved.font_family, FontPreference::Serif);
+        assert_eq!(saved.ui_radius, RadiusPreference::Lg);
+        assert_eq!(saved.ui_density, DensityPreference::Compact);
         assert_eq!(
             saved.ffmpeg_path.as_deref(),
             Some(ffmpeg_bin.to_string_lossy().as_ref())
@@ -642,6 +709,7 @@ mod tests {
             proxy_url: Some("   ".to_owned()),
             theme: ThemePreference::Light,
             ffmpeg_path: Some("   ".to_owned()),
+            ..GlobalConfig::default()
         };
 
         let saved = must_ok(
@@ -731,6 +799,10 @@ mod tests {
             paths.default_workspace_dir.to_string_lossy()
         );
         assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert_eq!(loaded.theme_preset, ThemePreset::Anthropic);
+        assert_eq!(loaded.font_family, FontPreference::Auto);
+        assert_eq!(loaded.ui_radius, RadiusPreference::Auto);
+        assert_eq!(loaded.ui_density, DensityPreference::Default);
         assert!(!loaded.update_check_enabled);
         assert_eq!(loaded.active_account_id, None);
         assert_eq!(loaded.proxy_url, None);

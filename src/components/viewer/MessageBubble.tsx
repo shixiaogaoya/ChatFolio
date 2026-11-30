@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { MessageCardView } from "@/components/viewer/MessageCardView";
 import type { DetailModalMode } from "@/components/viewer/MessageDetailModal";
+import { getDeterministicAvatarTone } from "@/components/viewer/SystemAvatarIcon";
 import {
   formatDurationMs,
   formatMessageTime,
@@ -23,6 +24,7 @@ import {
   type ViewerMediaLoader,
   type VoicePlaybackState,
 } from "@/components/viewer/viewerUtils";
+import { renderWechatTextWithEmoticons } from "@/components/viewer/wechatEmoticons";
 import {
   type AppError,
   type BlobUrlPool,
@@ -348,13 +350,13 @@ export function MessageBubble({
         return (
           <div
             className={cn(
-              "max-w-[min(72ch,100%)] rounded-xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words shadow-xs",
+              "font-editorial max-w-[min(72ch,100%)] rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words shadow-xs",
               message.is_self
-                ? "bg-primary text-primary-foreground rounded-tr-xs"
+                ? "[background-color:var(--bubble-self)] [color:var(--bubble-self-foreground)] border [border-color:var(--bubble-self-border)] rounded-tr-xs"
                 : "border bg-card text-card-foreground rounded-tl-xs",
             )}
           >
-            {c.text || message.text}
+            {renderWechatTextWithEmoticons(c.text || message.text)}
           </div>
         );
 
@@ -362,9 +364,9 @@ export function MessageBubble({
         return (
           <div
             className={cn(
-              "max-w-[min(72ch,100%)] rounded-xl px-3.5 py-2.5 text-sm shadow-xs space-y-2",
+              "font-editorial max-w-[min(72ch,100%)] rounded-2xl px-4 py-3 text-[15px] shadow-xs space-y-2",
               message.is_self
-                ? "bg-primary text-primary-foreground rounded-tr-xs"
+                ? "[background-color:var(--bubble-self)] [color:var(--bubble-self-foreground)] border [border-color:var(--bubble-self-border)] rounded-tr-xs"
                 : "border bg-card text-card-foreground rounded-tl-xs",
             )}
           >
@@ -372,7 +374,7 @@ export function MessageBubble({
               className={cn(
                 "rounded-md border-l-2 px-2.5 py-1.5 text-xs space-y-0.5",
                 message.is_self
-                  ? "border-primary-foreground/50 bg-primary-foreground/10 text-primary-foreground/90"
+                  ? "border-primary/45 bg-black/[0.04] dark:bg-white/[0.06] text-foreground/80"
                   : "border-primary/40 bg-muted/70 text-muted-foreground",
               )}
             >
@@ -381,11 +383,13 @@ export function MessageBubble({
                 <span>{c.quoted_sender || "引用消息"}</span>
               </div>
               <div className="line-clamp-3 break-words">
-                {c.quoted_content || "(原消息摘要为空)"}
+                {c.quoted_content
+                  ? renderWechatTextWithEmoticons(c.quoted_content)
+                  : "(原消息摘要为空)"}
               </div>
             </div>
             <div className="whitespace-pre-wrap break-words leading-relaxed">
-              {c.text}
+              {renderWechatTextWithEmoticons(c.text)}
             </div>
           </div>
         );
@@ -420,15 +424,15 @@ export function MessageBubble({
               disabled={isLoading}
               onClick={() => onToggleVoice(message)}
               className={cn(
-                "flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs shadow-xs transition",
+                "flex max-w-full cursor-pointer items-center justify-between gap-3 rounded-2xl border px-3 py-2 text-xs shadow-xs transition",
                 widthClass,
                 isPlaying
                   ? "border-primary bg-primary/10 text-foreground"
                   : message.is_self
-                    ? "border-primary/40 bg-primary text-primary-foreground hover:bg-primary/90"
-                    : "bg-card text-card-foreground hover:bg-accent/60",
+                    ? "[background-color:var(--bubble-self)] [color:var(--bubble-self-foreground)] [border-color:var(--bubble-self-border)] hover:brightness-95 rounded-tr-xs"
+                    : "bg-card text-card-foreground hover:bg-accent/60 rounded-tl-xs",
               )}
-              title="点击按需在本地将 SILK v3 解码为 WAV 播放"
+              title="点击本地解码播放"
             >
               <span className="flex items-center gap-2">
                 {isLoading ? (
@@ -461,12 +465,14 @@ export function MessageBubble({
           <button
             type="button"
             onClick={() => onOpenDetail(message, "merged_forward")}
-            className="w-68 sm:w-80 cursor-pointer rounded-lg border bg-card p-3 text-left text-card-foreground shadow-xs transition hover:border-primary/50"
+            className="w-full max-w-[300px] cursor-pointer rounded-xl border bg-card p-3 text-left text-card-foreground shadow-xs transition hover:border-primary/50"
           >
-            <div className="flex items-center justify-between gap-2 pb-1.5 border-b">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/60">
               <span className="flex items-center gap-1.5 text-xs font-semibold truncate">
                 <Layers className="h-3.5 w-3.5 shrink-0 text-primary" />
-                <span className="truncate">{c.title || "聊天记录"}</span>
+                <span className="truncate">
+                  {renderWechatTextWithEmoticons(c.title || "聊天记录")}
+                </span>
               </span>
               {c.truncated_by_depth && (
                 <Badge variant="warning" className="shrink-0 text-[10px]">
@@ -480,13 +486,13 @@ export function MessageBubble({
                   <span className="font-medium text-foreground/80">
                     {item.sender_name}:{" "}
                   </span>
-                  <span>{item.summary}</span>
+                  <span>{renderWechatTextWithEmoticons(item.summary)}</span>
                 </div>
               ))}
-              {c.items.length === 0 && <div>（空合并转发条目）</div>}
+              {c.items.length === 0 && <div>（空聊天记录）</div>}
             </div>
-            <div className="mt-2 border-t pt-1.5 text-[11px] text-primary">
-              共 {c.items.length} 条记录 · 点击递归展开详情
+            <div className="mt-2 border-t border-border/60 pt-1.5 text-[11px] text-primary">
+              共 {c.items.length} 条记录
             </div>
           </button>
         );
@@ -509,16 +515,18 @@ export function MessageBubble({
 
       case "unknown":
         return (
-          <div className="max-w-sm rounded-lg border border-dashed bg-muted/60 px-3 py-2 text-xs text-muted-foreground space-y-1">
+          <div className="w-full max-w-[300px] rounded-xl border border-dashed bg-muted/50 px-3 py-2 text-xs text-muted-foreground space-y-1">
             <div className="flex items-center gap-1.5 font-medium text-foreground/80">
-              <HelpCircle className="h-3.5 w-3.5" />
-              <span>未识别消息类型</span>
-              <Badge variant="outline" className="font-mono text-[10px]">
-                raw_type={c.raw_type}
-              </Badge>
+              <HelpCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>暂不支持的消息</span>
+              <span className="font-mono text-[10px] text-muted-foreground">
+                type={c.raw_type}
+              </span>
             </div>
             <div className="break-words">
-              {c.summary || message.text || "(无摘要)"}
+              {renderWechatTextWithEmoticons(
+                c.summary || message.text || "(无摘要)",
+              )}
             </div>
           </div>
         );
@@ -531,17 +539,24 @@ export function MessageBubble({
     }
   };
 
+  const senderTone = getDeterministicAvatarTone(message.sender_id);
+
   return (
     <div
       className={cn(
-        "group flex items-start gap-2.5 px-4 py-2",
+        "group flex items-start gap-3 px-4 py-2.5",
         message.is_self ? "flex-row-reverse" : "flex-row",
       )}
     >
       {/* 发送者头像 */}
       <div
         ref={avatarRef}
-        className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted text-xs font-semibold text-muted-foreground"
+        className={cn(
+          "flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-xs font-semibold",
+          avatarUrl && !avatarLoadFailed
+            ? "bg-muted text-muted-foreground"
+            : cn("border-transparent", senderTone.bgClass, senderTone.textClass),
+        )}
         title={message.sender_id}
       >
         {avatarUrl && !avatarLoadFailed ? (
@@ -561,22 +576,22 @@ export function MessageBubble({
       {/* 消息体列 */}
       <div
         className={cn(
-          "flex min-w-0 max-w-[78%] flex-col gap-1",
+          "flex min-w-0 flex-1 max-w-[min(86%,680px)] flex-col gap-1.5",
           message.is_self ? "items-end" : "items-start",
         )}
       >
         <div
           className={cn(
-            "flex items-center gap-2 text-[11px] text-muted-foreground",
+            "flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground",
             message.is_self && "flex-row-reverse",
           )}
         >
           {(isGroupSession || !message.is_self) && (
-            <span className="font-medium text-foreground/80">
+            <span className="max-w-[12rem] truncate whitespace-nowrap font-medium text-foreground/85">
               {message.sender_name || message.sender_id}
             </span>
           )}
-          <span className="font-mono">
+          <span className="whitespace-nowrap font-mono text-[11px]">
             {formatMessageTime(message.timestamp)}
           </span>
           <button
@@ -586,7 +601,7 @@ export function MessageBubble({
             title="查看消息技术元数据"
             aria-label="查看消息技术元数据"
           >
-            <Info className="h-3 w-3" />
+            <Info className="h-3.5 w-3.5" />
           </button>
         </div>
 

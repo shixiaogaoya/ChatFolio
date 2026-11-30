@@ -408,12 +408,9 @@ export function MessageStreamPane({
   if (!session) {
     return (
       <section className="flex flex-1 flex-col items-center justify-center p-8 text-center text-muted-foreground">
-        <MessageSquare className="mb-3 h-10 w-10 opacity-40" />
+        <MessageSquare className="mb-3 h-10 w-10 opacity-35" />
         <div className="text-sm font-medium text-foreground">
-          请从左侧选择一个本地会话
-        </div>
-        <div className="mt-1 max-w-md text-xs">
-          所有聊天记录、头像与图片/语音均按需从工作目录明文副本与本地缓存只读加载，全程零网络请求。
+          选择一个会话查看聊天记录
         </div>
       </section>
     );
@@ -444,7 +441,7 @@ export function MessageStreamPane({
           {accountContext && wxamBadge && (
             <Badge
               variant={wxamBadge.variant}
-              className="hidden text-[10px] sm:inline-flex"
+              className="hidden text-[10px] lg:inline-flex"
             >
               {wxamBadge.label}
             </Badge>
@@ -487,7 +484,7 @@ export function MessageStreamPane({
         onPointerDown={() => {
           userScrolledAfterAnchorRef.current = true;
         }}
-        className="flex-1 overflow-y-auto min-h-0"
+        className="flex-1 overflow-x-hidden overflow-y-auto min-h-0"
       >
         {/* 顶部历史状态条 */}
         <div className="flex items-center justify-center py-2.5 text-xs text-muted-foreground">

@@ -43,6 +43,7 @@ pub fn run() {
             commands::get_viewer_contact,
             commands::get_attachment_metadata,
             commands::get_contact_avatar,
+            commands::get_account_self_avatar,
             commands::resolve_viewer_image,
             commands::resolve_viewer_voice,
             commands::read_cached_media,

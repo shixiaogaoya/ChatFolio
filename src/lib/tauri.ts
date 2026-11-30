@@ -37,6 +37,18 @@ import {
 } from "@/lib/syntheticViewerDemo";
 
 export type ThemePreference = "system" | "light" | "dark";
+export type ThemePreset = "anthropic" | "neutral" | "sage" | "slate";
+export type FontPreference = "auto" | "sans" | "serif";
+export type RadiusPreference = "auto" | "none" | "sm" | "md" | "lg";
+export type DensityPreference = "compact" | "default" | "comfortable";
+
+export type SessionKind =
+  | "normal"
+  | "group"
+  | "folded_group"
+  | "service_account"
+  | "subscription_account"
+  | "system";
 
 export type FfmpegSource = "custom" | "sidecar" | "none";
 
@@ -66,7 +78,28 @@ export interface GlobalConfig {
   update_check_enabled: boolean;
   proxy_url: string | null;
   theme: ThemePreference;
+  theme_preset?: ThemePreset;
+  font_family?: FontPreference;
+  ui_radius?: RadiusPreference;
+  ui_density?: DensityPreference;
   ffmpeg_path?: string | null;
+}
+
+export function normalizeGlobalConfigAppearance(
+  cfg: GlobalConfig,
+): Required<
+  Pick<
+    GlobalConfig,
+    "theme" | "theme_preset" | "font_family" | "ui_radius" | "ui_density"
+  >
+> {
+  return {
+    theme: cfg.theme ?? "system",
+    theme_preset: cfg.theme_preset ?? "anthropic",
+    font_family: cfg.font_family ?? "auto",
+    ui_radius: cfg.ui_radius ?? "auto",
+    ui_density: cfg.ui_density ?? "default",
+  };
 }
 
 export interface AppError {
@@ -88,6 +121,9 @@ export interface SetupAccountItem {
   account_id: string;
   wxid: string;
   display_name: string;
+  nick_name?: string | null;
+  alias?: string | null;
+  has_avatar?: boolean;
   source_kind: SetupSourceKind;
   source_account_dir: string | null;
   db_storage_dir: string | null;
@@ -234,6 +270,7 @@ export interface ViewerSessionDto {
   last_message_preview: string | null;
   has_avatar: boolean;
   is_folded: boolean;
+  session_kind?: SessionKind;
 }
 
 export interface GetSessionMessagesInput {
@@ -771,6 +808,10 @@ const DEMO_GLOBAL_CONFIG: GlobalConfig = {
   update_check_enabled: false,
   proxy_url: null,
   theme: "system",
+  theme_preset: "anthropic",
+  font_family: "auto",
+  ui_radius: "auto",
+  ui_density: "default",
   ffmpeg_path: null,
 };
 
@@ -778,7 +819,10 @@ const DEMO_SETUP_ACCOUNTS: SetupAccountItem[] = [
   {
     account_id: "wxid_synthetic_demo_01",
     wxid: "wxid_synthetic_demo_01",
-    display_name: "演示账号 01（合成样本）",
+    display_name: "林安（演示账号）",
+    nick_name: "林安（演示账号）",
+    alias: "memotrace_demo",
+    has_avatar: true,
     source_kind: "auto_default",
     source_account_dir: "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_01",
     db_storage_dir:
@@ -794,6 +838,9 @@ const DEMO_SETUP_ACCOUNTS: SetupAccountItem[] = [
     account_id: "wxid_synthetic_demo_02",
     wxid: "wxid_synthetic_demo_02",
     display_name: "演示账号 02（待初始化）",
+    nick_name: null,
+    alias: null,
+    has_avatar: false,
     source_kind: "auto_config",
     source_account_dir: "C:\\MemoTrace\\demo-source\\wxid_synthetic_demo_02",
     db_storage_dir:
@@ -1345,6 +1392,19 @@ export async function getContactAvatar(
   const raw = !isTauri()
     ? getSyntheticAvatarBytes(username)
     : await invoke<unknown>("get_contact_avatar", { username });
+  const bytes = normalizeBinaryResponse(raw);
+  return {
+    bytes,
+    mimeType: sniffImageMime(bytes),
+  };
+}
+
+export async function getAccountSelfAvatar(
+  accountId: string,
+): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
+  const raw = !isTauri()
+    ? getSyntheticAvatarBytes(accountId)
+    : await invoke<unknown>("get_account_self_avatar", { accountId });
   const bytes = normalizeBinaryResponse(raw);
   return {
     bytes,

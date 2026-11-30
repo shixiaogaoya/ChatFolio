@@ -8,7 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use memotrace_core_crypto::KeySet;
 use memotrace_core_db::{
     AccountBinding, AccountDb, AttachmentCategory, CardCategory, ContactInfo, ForwardedItem,
-    HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord, TimelineCursor,
+    HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord, SessionKind,
+    TimelineCursor, read_account_self_avatar,
 };
 use memotrace_core_key::{
     VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
@@ -650,6 +651,7 @@ pub struct ViewerSessionDto {
     pub last_message_preview: Option<String>,
     pub has_avatar: bool,
     pub is_folded: bool,
+    pub session_kind: SessionKind,
 }
 
 /// 倒序分页查询会话消息入参。
@@ -1326,6 +1328,7 @@ fn list_viewer_sessions_in_handle(
             last_message_preview: session.last_message_preview,
             has_avatar,
             is_folded: session.is_folded,
+            session_kind: session.session_kind,
         });
     }
 
@@ -1477,6 +1480,72 @@ fn get_contact_avatar_bytes_inner(
     let Some(entry) = handle.db.read_head_image(target)? else {
         return Err(AppError::media_not_found(
             "本地头像库中未找到该联系人的头像缓存。",
+            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+        ));
+    };
+    if entry.bytes.is_empty() {
+        return Err(AppError::media_not_found(
+            "本地头像缓存数据为空。",
+            "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
+        ));
+    }
+    Ok(entry.bytes)
+}
+
+/// 从指定账号工作区 `db/` 目录轻量只读读取账号本人本地头像原始字节（支持多账号引导页读取任意已解密账号）。
+pub fn get_account_self_avatar_bytes(
+    state: &ViewerState,
+    account_id: &str,
+) -> Result<Vec<u8>, AppError> {
+    let paths = resolve_paths_or_err()?;
+    get_account_self_avatar_bytes_with_paths(&paths, state, account_id)
+}
+
+/// 使用指定 [`ConfigPaths`] 轻量只读读取任意已解密账号本人的本地头像原始字节。
+pub fn get_account_self_avatar_bytes_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    account_id: &str,
+) -> Result<Vec<u8>, AppError> {
+    let clean_account_id = validate_non_empty_identifier(account_id, "account_id")?;
+    validate_account_id(clean_account_id)?;
+    let _read_guard = state.acquire_read_guard(clean_account_id)?;
+
+    let cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
+        AppError::new(
+            "CONFIG_ERROR",
+            msg,
+            "请检查工作区 config.json 与 bootstrap.json 是否格式正确。",
+        )
+    })?;
+    let workspace_dir = PathBuf::from(&cfg.workspace_dir);
+    let db_dir = workspace_dir
+        .join("accounts")
+        .join(clean_account_id)
+        .join("db");
+    if !db_dir.is_dir() || !dir_contains_sqlite_db(&db_dir) {
+        return Err(AppError::media_not_found(
+            "该账号尚未完成解密，暂无法读取本地头像。",
+            "请先完成密钥获取与首次解密。",
+        ));
+    }
+
+    let wxid = match read_vault_metadata_and_v2_key(&workspace_dir, clean_account_id) {
+        Ok((meta, opt_v2)) => {
+            drop(opt_v2);
+            let trimmed = meta.wxid.trim();
+            if trimmed.is_empty() {
+                extract_wxid_from_account_id(clean_account_id)
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(_) => extract_wxid_from_account_id(clean_account_id),
+    };
+
+    let Some(entry) = read_account_self_avatar(&db_dir, &wxid)? else {
+        return Err(AppError::media_not_found(
+            "本地头像库中未找到该账号本人的头像缓存。",
             "MemoTrace 坚持纯离线只读原则，绝不联网拉取头像。",
         ));
     };
@@ -3049,6 +3118,7 @@ mod tests {
             proxy_url: None,
             theme: config::ThemePreference::System,
             ffmpeg_path: None,
+            ..GlobalConfig::default()
         };
         must_ok(
             config::save_global_config_with_paths(&paths, cfg),

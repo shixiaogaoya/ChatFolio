@@ -5,7 +5,6 @@ import {
   Loader2,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -185,7 +184,8 @@ export function UpdaterSection({
     }
   };
 
-  const isBusy = Boolean(status?.busy) || isChecking || isInstalling;
+  const isBusy =
+    statusLoading || Boolean(status?.busy) || isChecking || isInstalling;
   const isPortable =
     runtimeMode === "portable" ||
     Boolean(status?.portable_mode || checkResult?.portable_mode);
@@ -207,62 +207,23 @@ export function UpdaterSection({
       : null;
 
   return (
-    <div className="space-y-3 rounded-lg border bg-background/50 p-3.5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-foreground">
-              版本更新
-            </span>
-            <Badge variant="outline" className="font-mono text-[10px]">
-              当前 v{status?.current_version ?? "0.1.0"}
+    <div className="space-y-3 rounded-lg border bg-background/50 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-sm font-medium text-foreground">版本更新</span>
+          <span className="font-mono text-xs text-muted-foreground">
+            v{status?.current_version ?? "0.1.0"}
+          </span>
+          {isPortable && (
+            <Badge variant="warning" className="text-[11px]">
+              便携版
             </Badge>
-            {statusLoading ? (
-              <Badge variant="secondary" className="text-[10px]">
-                读取中...
-              </Badge>
-            ) : status?.configured ? (
-              <Badge variant="success" className="gap-1 text-[10px]">
-                <ShieldCheck className="h-3 w-3" />
-                <span>更新签名已配置</span>
-              </Badge>
-            ) : (
-              <Badge variant="secondary" className="gap-1 text-[10px]">
-                <ShieldAlert className="h-3 w-3" />
-                <span>当前版本未启用在线更新</span>
-              </Badge>
-            )}
-            {isPortable ? (
-              <Badge variant="warning" className="text-[10px]">
-                便携版
-              </Badge>
-            ) : (
-              <Badge variant="outline" className="text-[10px]">
-                安装版
-              </Badge>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-            <span>
-              代理通道：
-              {status?.proxy_configured && status.proxy_display ? (
-                <code className="ml-1 font-mono text-foreground">
-                  {status.proxy_display}
-                </code>
-              ) : (
-                "直连（未配置代理）"
-              )}
-            </span>
-            {status?.has_pending_update && status.pending_version && (
-              <span>
-                待安装版本：
-                <code className="ml-1 font-mono text-foreground">
-                  v{status.pending_version}
-                </code>
-              </span>
-            )}
-          </div>
+          )}
+          {status?.has_pending_update && status.pending_version && (
+            <Badge variant="secondary" className="font-mono text-[11px]">
+              待安装 v{status.pending_version}
+            </Badge>
+          )}
         </div>
 
         <Button
@@ -277,25 +238,14 @@ export function UpdaterSection({
           ) : (
             <RefreshCw className="h-3.5 w-3.5" />
           )}
-          <span>{isChecking ? "正在检查..." : "立即检查更新"}</span>
+          <span>{isChecking ? "检查中..." : "检查更新"}</span>
         </Button>
       </div>
-
-      {!statusLoading && status && !status.configured && (
-        <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-          当前预发布/开发构建未启用签名更新，请在发布页手动下载新版安装。
-        </div>
-      )}
 
       {isPortable && (
         <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>
-            当前运行在便携版（检测到 <code className="font-mono">.memotrace-portable</code>）：配置与数据均隔离存放在程序目录{" "}
-            <code className="font-mono">workspace/</code> 与{" "}
-            <code className="font-mono">data/</code>{" "}
-            中，仅支持只读检查新版本与查看发布说明，不会触发就地覆盖安装。
-          </span>
+          <span>便携版仅支持检查更新，不触发覆盖安装。</span>
         </div>
       )}
 

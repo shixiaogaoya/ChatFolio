@@ -1,11 +1,9 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Archive,
   ArrowLeft,
   ChevronRight,
   RefreshCw,
   Search,
-  Users,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -13,12 +11,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  getDeterministicAvatarTone,
+  resolveSystemAvatarKind,
+  SystemAvatarIcon,
+  type SystemAvatarKind,
+} from "@/components/viewer/SystemAvatarIcon";
+import {
   formatSessionDisplayTitle,
   formatSessionTime,
   getAvatarInitials,
   useLazyAvatar,
   type ViewerMediaLoader,
 } from "@/components/viewer/viewerUtils";
+import { renderWechatTextWithEmoticons } from "@/components/viewer/wechatEmoticons";
 import type {
   AppError,
   BlobUrlPool,
@@ -76,6 +81,8 @@ function SessionRow({
   }, [avatarUrl, session.session_id]);
 
   const displayTitle = formatSessionDisplayTitle(session);
+  const systemKind = resolveSystemAvatarKind(session.session_id);
+  const tone = getDeterministicAvatarTone(session.session_id);
 
   return (
     <button
@@ -92,9 +99,11 @@ function SessionRow({
         ref={targetRef}
         className={cn(
           "flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-xs font-semibold",
-          session.is_group
-            ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25"
-            : "bg-muted text-muted-foreground",
+          avatarUrl && !avatarLoadFailed
+            ? "bg-muted"
+            : systemKind || session.is_group
+              ? "border-border/70 bg-transparent"
+              : cn("border-transparent", tone.bgClass, tone.textClass),
         )}
       >
         {avatarUrl && !avatarLoadFailed ? (
@@ -104,8 +113,10 @@ function SessionRow({
             className="h-full w-full object-cover"
             onError={() => setAvatarLoadFailed(true)}
           />
+        ) : systemKind ? (
+          <SystemAvatarIcon kind={systemKind} className="h-full w-full" />
         ) : session.is_group ? (
-          <Users className="h-4 w-4" />
+          <SystemAvatarIcon kind="group_fallback" className="h-full w-full" />
         ) : (
           <span>{getAvatarInitials(displayTitle)}</span>
         )}
@@ -114,7 +125,7 @@ function SessionRow({
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate text-sm font-medium">{displayTitle}</span>
+            <span className="truncate text-[15px] font-medium">{displayTitle}</span>
             {session.is_group && (
               <Badge
                 variant="secondary"
@@ -124,18 +135,47 @@ function SessionRow({
               </Badge>
             )}
           </div>
-          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
             {formatSessionTime(session.last_timestamp)}
           </span>
         </div>
 
-        <div className="truncate text-xs text-muted-foreground min-h-[1rem]">
-          {session.last_message_preview || ""}
+        <div className="truncate text-[13px] text-muted-foreground min-h-[1.15rem]">
+          {session.last_message_preview
+            ? renderWechatTextWithEmoticons(session.last_message_preview)
+            : ""}
         </div>
       </div>
     </button>
   );
 }
+
+type FolderKind = "folded" | "service" | "subscription";
+
+const FOLDER_META: Record<
+  FolderKind,
+  {
+    key: string;
+    title: string;
+    avatarKind: SystemAvatarKind;
+  }
+> = {
+  folded: {
+    key: "__fold_group__",
+    title: "折叠的聊天",
+    avatarKind: "folded_group",
+  },
+  service: {
+    key: "__service_group__",
+    title: "服务号",
+    avatarKind: "service_group",
+  },
+  subscription: {
+    key: "__subscription_group__",
+    title: "订阅号消息",
+    avatarKind: "subscription_group",
+  },
+};
 
 type SessionListEntry =
   | {
@@ -144,20 +184,44 @@ type SessionListEntry =
       session: ViewerSessionDto;
     }
   | {
-      kind: "fold_group";
-      key: "__fold_group__";
-      foldedCount: number;
+      kind: "folder_group";
+      key: string;
+      folder: FolderKind;
+      title: string;
+      avatarKind: SystemAvatarKind;
+      count: number;
       latestTitle: string;
       latestPreview: string | null;
       lastTimestamp: number;
     };
 
-function FoldGroupRow({
+function buildFolderGroupEntry(
+  folder: FolderKind,
+  items: ViewerSessionDto[],
+): Extract<SessionListEntry, { kind: "folder_group" }> {
+  const meta = FOLDER_META[folder];
+  const latest = items.reduce((best, cur) =>
+    cur.last_timestamp > best.last_timestamp ? cur : best,
+  );
+  return {
+    kind: "folder_group",
+    key: meta.key,
+    folder,
+    title: meta.title,
+    avatarKind: meta.avatarKind,
+    count: items.length,
+    latestTitle: formatSessionDisplayTitle(latest),
+    latestPreview: latest.last_message_preview,
+    lastTimestamp: latest.last_timestamp,
+  };
+}
+
+function FolderGroupRow({
   entry,
-  onOpenFolded,
+  onOpenFolder,
 }: {
-  entry: Extract<SessionListEntry, { kind: "fold_group" }>;
-  onOpenFolded: () => void;
+  entry: Extract<SessionListEntry, { kind: "folder_group" }>;
+  onOpenFolder: (folder: FolderKind) => void;
 }) {
   const previewText = entry.latestPreview
     ? `${entry.latestTitle}: ${entry.latestPreview}`
@@ -166,25 +230,26 @@ function FoldGroupRow({
   return (
     <button
       type="button"
-      onClick={onOpenFolded}
+      onClick={() => onOpenFolder(entry.folder)}
       className="flex h-full w-full cursor-pointer items-center gap-3 border-b border-border/50 px-3 py-2.5 text-left text-foreground transition-colors hover:bg-accent/50"
     >
-      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300">
-        <Archive className="h-4 w-4" />
-      </div>
+      <SystemAvatarIcon
+        kind={entry.avatarKind}
+        className="h-10 w-10 shrink-0 rounded-lg border border-border/70"
+      />
 
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate text-sm font-medium">折叠的聊天</span>
+            <span className="truncate text-[15px] font-medium">{entry.title}</span>
             <Badge
               variant="secondary"
               className="shrink-0 px-1.5 py-0 font-mono text-[10px]"
             >
-              {entry.foldedCount}
+              {entry.count}
             </Badge>
           </div>
-          <div className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+          <div className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
             <span className="font-mono">
               {formatSessionTime(entry.lastTimestamp)}
             </span>
@@ -192,8 +257,8 @@ function FoldGroupRow({
           </div>
         </div>
 
-        <div className="truncate text-xs text-muted-foreground">
-          {previewText}
+        <div className="truncate text-[13px] text-muted-foreground">
+          {renderWechatTextWithEmoticons(previewText)}
         </div>
       </div>
     </button>
@@ -215,18 +280,55 @@ export function SessionListPane({
   onAccountBusy,
 }: SessionListPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [showFolded, setShowFolded] = useState(false);
+  const [activeFolder, setActiveFolder] = useState<FolderKind | null>(null);
 
-  const foldedSessions = useMemo(
-    () => sessions.filter((item) => item.is_folded),
-    [sessions],
-  );
+  const { foldedSessions, serviceSessions, subscriptionSessions, topSessions } =
+    useMemo(() => {
+      const folded: ViewerSessionDto[] = [];
+      const service: ViewerSessionDto[] = [];
+      const subscription: ViewerSessionDto[] = [];
+      const rawTop: ViewerSessionDto[] = [];
+
+      for (const item of sessions) {
+        if (item.is_folded || item.session_kind === "folded_group") {
+          folded.push(item);
+        } else if (item.session_kind === "service_account") {
+          service.push(item);
+        } else if (item.session_kind === "subscription_account") {
+          subscription.push(item);
+        } else {
+          rawTop.push(item);
+        }
+      }
+
+      const filteredTop =
+        subscription.length > 0
+          ? rawTop.filter(
+              (item) =>
+                item.session_id.trim().toLowerCase() !== "brandsessionholder",
+            )
+          : rawTop;
+
+      return {
+        foldedSessions: folded,
+        serviceSessions: service,
+        subscriptionSessions: subscription,
+        topSessions: filteredTop,
+      };
+    }, [sessions]);
+
+  const activeFolderSessions = useMemo(() => {
+    if (activeFolder === "folded") return foldedSessions;
+    if (activeFolder === "service") return serviceSessions;
+    if (activeFolder === "subscription") return subscriptionSessions;
+    return [];
+  }, [activeFolder, foldedSessions, serviceSessions, subscriptionSessions]);
 
   useEffect(() => {
-    if (showFolded && foldedSessions.length === 0) {
-      setShowFolded(false);
+    if (activeFolder && activeFolderSessions.length === 0) {
+      setActiveFolder(null);
     }
-  }, [showFolded, foldedSessions.length]);
+  }, [activeFolder, activeFolderSessions.length]);
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
@@ -250,41 +352,47 @@ export function SessionListPane({
         }));
     }
 
-    if (showFolded) {
-      return foldedSessions.map((session) => ({
+    if (activeFolder) {
+      return activeFolderSessions.map((session) => ({
         kind: "session",
         key: session.session_id,
         session,
       }));
     }
 
-    const normalSessions = sessions.filter((item) => !item.is_folded);
-    if (foldedSessions.length === 0) {
-      return normalSessions.map((session) => ({
+    const folderEntries: Extract<SessionListEntry, { kind: "folder_group" }>[] =
+      [];
+    if (foldedSessions.length > 0) {
+      folderEntries.push(buildFolderGroupEntry("folded", foldedSessions));
+    }
+    if (serviceSessions.length > 0) {
+      folderEntries.push(buildFolderGroupEntry("service", serviceSessions));
+    }
+    if (subscriptionSessions.length > 0) {
+      folderEntries.push(
+        buildFolderGroupEntry("subscription", subscriptionSessions),
+      );
+    }
+
+    if (folderEntries.length === 0) {
+      return topSessions.map((session) => ({
         kind: "session",
         key: session.session_id,
         session,
       }));
     }
 
-    const latestFolded = foldedSessions.reduce((best, cur) =>
-      cur.last_timestamp > best.last_timestamp ? cur : best,
-    );
-    const foldEntry: Extract<SessionListEntry, { kind: "fold_group" }> = {
-      kind: "fold_group",
-      key: "__fold_group__",
-      foldedCount: foldedSessions.length,
-      latestTitle: formatSessionDisplayTitle(latestFolded),
-      latestPreview: latestFolded.last_message_preview,
-      lastTimestamp: latestFolded.last_timestamp,
-    };
+    folderEntries.sort((a, b) => b.lastTimestamp - a.lastTimestamp);
 
     const out: SessionListEntry[] = [];
-    let insertedFold = false;
-    for (const session of normalSessions) {
-      if (!insertedFold && foldEntry.lastTimestamp >= session.last_timestamp) {
-        out.push(foldEntry);
-        insertedFold = true;
+    let folderIdx = 0;
+    for (const session of topSessions) {
+      while (
+        folderIdx < folderEntries.length &&
+        folderEntries[folderIdx].lastTimestamp >= session.last_timestamp
+      ) {
+        out.push(folderEntries[folderIdx]);
+        folderIdx += 1;
       }
       out.push({
         kind: "session",
@@ -292,42 +400,55 @@ export function SessionListPane({
         session,
       });
     }
-    if (!insertedFold) {
-      out.push(foldEntry);
+    while (folderIdx < folderEntries.length) {
+      out.push(folderEntries[folderIdx]);
+      folderIdx += 1;
     }
     return out;
-  }, [sessions, foldedSessions, showFolded, trimmedQuery]);
+  }, [
+    sessions,
+    topSessions,
+    foldedSessions,
+    serviceSessions,
+    subscriptionSessions,
+    activeFolder,
+    activeFolderSessions,
+    trimmedQuery,
+  ]);
 
   const virtualizer = useVirtualizer({
     count: displayEntries.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 68,
+    estimateSize: () => 76,
     getItemKey: (index) => displayEntries[index]?.key ?? index,
     overscan: 8,
   });
 
   const headerCount = trimmedQuery
     ? `${displayEntries.length} / ${sessions.length}`
-    : showFolded
-      ? `${foldedSessions.length}`
+    : activeFolder
+      ? `${activeFolderSessions.length}`
       : `${sessions.length}`;
 
   return (
     <section
       aria-label="会话列表"
-      className="flex w-72 shrink-0 flex-col border-r bg-card/35 lg:w-80 min-h-0"
+      className="flex w-56 shrink-0 flex-col border-r bg-card/35 sm:w-64 lg:w-80 min-h-0"
     >
       <div className="shrink-0 space-y-2 border-b p-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {showFolded && !trimmedQuery ? (
+            {activeFolder && !trimmedQuery ? (
               <button
                 type="button"
-                onClick={() => setShowFolded(false)}
+                onClick={() => setActiveFolder(null)}
                 className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-foreground hover:text-primary"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>折叠的聊天 ({foldedSessions.length})</span>
+                <span>
+                  {FOLDER_META[activeFolder].title} (
+                  {activeFolderSessions.length})
+                </span>
               </button>
             ) : (
               <>
@@ -411,10 +532,10 @@ export function SessionListPane({
                     transform: `translateY(${virtualRow.start}px)`,
                   }}
                 >
-                  {entry.kind === "fold_group" ? (
-                    <FoldGroupRow
+                  {entry.kind === "folder_group" ? (
+                    <FolderGroupRow
                       entry={entry}
-                      onOpenFolded={() => setShowFolded(true)}
+                      onOpenFolder={(folder) => setActiveFolder(folder)}
                     />
                   ) : (
                     <SessionRow

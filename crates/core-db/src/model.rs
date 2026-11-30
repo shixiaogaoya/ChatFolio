@@ -17,6 +17,28 @@ pub struct AccountProfile {
 /// 微信 PC 4.x `contact.flag` 第 28 位（折叠的群聊标记）。
 pub const CONTACT_FLAG_FOLDED: i64 = 0x1000_0000;
 
+/// 会话类别（用于区分普通私聊、群聊、折叠群聊、服务号、订阅号与内置系统会话）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    #[default]
+    Normal,
+    Group,
+    FoldedGroup,
+    ServiceAccount,
+    SubscriptionAccount,
+    System,
+}
+
+/// 账号本人从本地已解密库中提取的只读身份摘要。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSelfIdentity {
+    pub nick_name: Option<String>,
+    pub alias: Option<String>,
+    pub display_name: Option<String>,
+    pub has_avatar: bool,
+}
+
 /// 会话摘要记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -28,6 +50,8 @@ pub struct ChatSession {
     pub last_message_preview: Option<String>,
     #[serde(default)]
     pub is_folded: bool,
+    #[serde(default)]
+    pub session_kind: SessionKind,
 }
 
 /// 支持渲染与导出的消息类型枚举。

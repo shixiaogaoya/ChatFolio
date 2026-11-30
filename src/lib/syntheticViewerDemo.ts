@@ -315,8 +315,36 @@ export function getSyntheticBinaryStore(): SyntheticBinaryStore {
     wxid_synthetic_demo_01: createSyntheticPngBytes(
       64,
       64,
-      [30, 41, 59],
-      [148, 163, 184],
+      [201, 100, 66],
+      [244, 230, 221],
+      "avatar",
+    ),
+    gh_synthetic_service_01: createSyntheticPngBytes(
+      64,
+      64,
+      [37, 99, 235],
+      [219, 234, 254],
+      "avatar",
+    ),
+    gh_synthetic_service_02: createSyntheticPngBytes(
+      64,
+      64,
+      [234, 88, 12],
+      [255, 237, 213],
+      "avatar",
+    ),
+    gh_synthetic_sub_01: createSyntheticPngBytes(
+      64,
+      64,
+      [79, 70, 229],
+      [224, 231, 255],
+      "avatar",
+    ),
+    gh_synthetic_sub_02: createSyntheticPngBytes(
+      64,
+      64,
+      [13, 148, 136],
+      [204, 251, 241],
       "avatar",
     ),
   };
@@ -487,9 +515,59 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     title: "Tauri v2 安全边界复核群",
     is_group: true,
     last_timestamp: 1_764_100_000,
-    last_message_preview: "已确认 CSP 禁止放开外网源",
+    last_message_preview: "已确认 CSP 禁止放开外网源[强]",
     has_avatar: false,
     is_folded: true,
+  },
+  {
+    session_id: "gh_synthetic_service_01",
+    title: "校虾校园服务",
+    is_group: false,
+    last_timestamp: 1_764_319_500,
+    last_message_preview: "订单已完成送达，点击查看服务通知[玫瑰]",
+    has_avatar: true,
+    is_folded: false,
+    session_kind: "service_account",
+  },
+  {
+    session_id: "gh_synthetic_service_02",
+    title: "智汇出行服务号",
+    is_group: false,
+    last_timestamp: 1_764_260_000,
+    last_message_preview: "行程提醒：本周出差车票已出票",
+    has_avatar: true,
+    is_folded: false,
+    session_kind: "service_account",
+  },
+  {
+    session_id: "gh_synthetic_sub_01",
+    title: "知者科研周刊",
+    is_group: false,
+    last_timestamp: 1_764_316_000,
+    last_message_preview: "华知大模型 7.0 焕新升级——多模态融合检索实测[旺柴]",
+    has_avatar: true,
+    is_folded: false,
+    session_kind: "subscription_account",
+  },
+  {
+    session_id: "gh_synthetic_sub_02",
+    title: "开源工程观察",
+    is_group: false,
+    last_timestamp: 1_764_240_000,
+    last_message_preview: "Local-first 桌面应用架构实践笔记",
+    has_avatar: true,
+    is_folded: false,
+    session_kind: "subscription_account",
+  },
+  {
+    session_id: "notifymessage",
+    title: "服务通知",
+    is_group: false,
+    last_timestamp: 1_764_280_000,
+    last_message_preview: "支付凭证：微信支付订单 ¥ 36.00",
+    has_avatar: false,
+    is_folded: false,
+    session_kind: "system",
   },
 ];
 
@@ -552,7 +630,7 @@ function buildPeer01Messages(): ViewerMessageDto[] {
       sender_name: "林安",
       is_self: false,
       timestamp: richBase + 60,
-      text: "这是标准多行文本消息：\n1. 核心层零联网\n2. 源目录 xwechat_files 严格只读",
+      text: "这是标准多行文本消息[害羞]：\n1. 核心层零联网[强]\n2. 源目录 xwechat_files 严格只读[旺柴]",
       shard: "message_1.db",
       raw_type: 1,
       full_local_type: 1,
@@ -560,7 +638,7 @@ function buildPeer01Messages(): ViewerMessageDto[] {
       was_zstd_compressed: true,
       content: {
         type: "text",
-        text: "这是标准多行文本消息：\n1. 核心层零联网\n2. 源目录 xwechat_files 严格只读",
+        text: "这是标准多行文本消息[害羞]：\n1. 核心层零联网[强]\n2. 源目录 xwechat_files 严格只读[旺柴]",
       },
     },
     {
@@ -571,7 +649,7 @@ function buildPeer01Messages(): ViewerMessageDto[] {
       sender_name: "我",
       is_self: true,
       timestamp: richBase + 120,
-      text: "收到，消息流默认加载缩略图，点开大图再升级原图。",
+      text: "收到[捂脸]，消息流默认加载缩略图，点开大图再升级原图[玫瑰]。",
       shard: "message_1.db",
       raw_type: 49,
       full_local_type: 244813135921,
@@ -579,9 +657,9 @@ function buildPeer01Messages(): ViewerMessageDto[] {
       was_zstd_compressed: true,
       content: {
         type: "quote",
-        text: "收到，消息流默认加载缩略图，点开大图再升级原图。",
+        text: "收到[捂脸]，消息流默认加载缩略图，点开大图再升级原图[玫瑰]。",
         quoted_sender: "林安",
-        quoted_content: "这是标准多行文本消息：1. 核心层零联网 2. 源目录 xwechat_files 严格只读",
+        quoted_content: "这是标准多行文本消息[害羞]：1. 核心层零联网[强] 2. 源目录 xwechat_files 严格只读",
         quoted_server_id: 20_102,
         quoted_type: 1,
       },
@@ -1180,9 +1258,95 @@ function buildFallbackSessionMessages(sessionId: string): ViewerMessageDto[] {
   ];
 }
 
+function buildService01Messages(): ViewerMessageDto[] {
+  return [
+    {
+      local_id: 1,
+      server_id: 50_001,
+      session_id: "gh_synthetic_service_01",
+      sender_id: "gh_synthetic_service_01",
+      sender_name: "校虾校园服务",
+      is_self: false,
+      timestamp: 1_764_319_450,
+      text: "订单配送中[加油]，预计 12 分钟送达宿舍楼下。",
+      shard: "biz_message_0.db",
+      raw_type: 1,
+      full_local_type: 1,
+      compress_flag: 0,
+      was_zstd_compressed: false,
+      content: {
+        type: "text",
+        text: "订单配送中[加油]，预计 12 分钟送达宿舍楼下。",
+      },
+    },
+    {
+      local_id: 2,
+      server_id: 50_002,
+      session_id: "gh_synthetic_service_01",
+      sender_id: "gh_synthetic_service_01",
+      sender_name: "校虾校园服务",
+      is_self: false,
+      timestamp: 1_764_319_500,
+      text: "[小程序] 校虾外卖：全天营业商家",
+      shard: "biz_message_0.db",
+      raw_type: 49,
+      full_local_type: 141733920817,
+      compress_flag: 4,
+      was_zstd_compressed: true,
+      content: {
+        type: "mini_program",
+        card: {
+          category: "mini_program",
+          title: "校虾外卖：全天营业商家",
+          subtitle: "校虾校园服务",
+          details: [
+            ["appid", "wx34e4dffd9997a9d0"],
+            ["pagepath", "pages/shopList/shopList.html?typeId=5443"],
+          ],
+        },
+      },
+    },
+  ];
+}
+
+function buildSubscription01Messages(): ViewerMessageDto[] {
+  return [
+    {
+      local_id: 1,
+      server_id: 60_001,
+      session_id: "gh_synthetic_sub_01",
+      sender_id: "gh_synthetic_sub_01",
+      sender_name: "知者科研周刊",
+      is_self: false,
+      timestamp: 1_764_316_000,
+      text: "[链接] 华知大模型 7.0 焕新升级——多模态融合检索实测[旺柴]",
+      shard: "biz_message_0.db",
+      raw_type: 49,
+      full_local_type: 21474836529,
+      compress_flag: 4,
+      was_zstd_compressed: true,
+      content: {
+        type: "link",
+        title: "华知大模型 7.0 焕新升级——多模态融合检索实测",
+        description: "聚焦本地知识库、长文档解析与跨模态检索效果评估。",
+        url: "https://example.invalid/articles/hz-7-multimodal",
+        source_name: "知者科研周刊",
+        card: {
+          category: "link",
+          title: "华知大模型 7.0 焕新升级——多模态融合检索实测",
+          subtitle: "知者科研周刊",
+          details: [["链接地址", "https://example.invalid/articles/hz-7-multimodal"]],
+        },
+      },
+    },
+  ];
+}
+
 const SYNTH_MESSAGES_BY_SESSION: Record<string, ViewerMessageDto[]> = {
   wxid_synthetic_peer_01: buildPeer01Messages(),
   wxid_synthetic_group_01: buildGroup01Messages(),
+  gh_synthetic_service_01: buildService01Messages(),
+  gh_synthetic_sub_01: buildSubscription01Messages(),
 };
 
 export function getSyntheticViewerAccountContext(): ViewerAccountContextDto {

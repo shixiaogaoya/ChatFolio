@@ -263,7 +263,14 @@ export function ChatViewerWorkspace({
         if (prev && list.some((item) => item.session_id === prev)) {
           return prev;
         }
-        return list[0]?.session_id ?? null;
+        const preferredTop = list.find(
+          (item) =>
+            !item.is_folded &&
+            item.session_kind !== "folded_group" &&
+            item.session_kind !== "service_account" &&
+            item.session_kind !== "subscription_account",
+        );
+        return (preferredTop ?? list[0])?.session_id ?? null;
       });
     } catch (err) {
       if (capturedAccGen !== accountGenRef.current) {

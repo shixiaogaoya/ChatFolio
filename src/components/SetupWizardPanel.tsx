@@ -24,7 +24,6 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardFooter,
   CardHeader,
   CardTitle,
@@ -33,11 +32,15 @@ import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { getDeterministicAvatarTone } from "@/components/viewer/SystemAvatarIcon";
+import { getAvatarInitials } from "@/components/viewer/viewerUtils";
 import {
+  BlobUrlPool,
   cancelAccountKeyScan,
   type DecryptRunSummaryDto,
   discoverSetupAccounts,
   type ExternalProviderItem,
+  getAccountSelfAvatar,
   type GlobalConfig,
   importManualKey,
   inspectAccountVault,
@@ -140,14 +143,30 @@ export function SetupWizardPanel({
   );
   const [offlineDirInput, setOfflineDirInput] = useState<string>("");
   const [lastOfflineDir, setLastOfflineDir] = useState<string | null>(null);
+  const [showOfflineDirForm, setShowOfflineDirForm] = useState<boolean>(false);
   const [isDiscovering, setIsDiscovering] = useState<boolean>(true);
   const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(
     null,
   );
+  const [accountAvatarUrls, setAccountAvatarUrls] = useState<
+    Record<string, string>
+  >({});
+  const avatarPoolRef = useRef<BlobUrlPool | null>(null);
+
+  useEffect(() => {
+    avatarPoolRef.current = new BlobUrlPool(24);
+    return () => {
+      avatarPoolRef.current?.clear();
+      avatarPoolRef.current = null;
+    };
+  }, []);
 
   // 区块 2：DPAPI 保险库与三通道密钥获取
   const [vaultSummary, setVaultSummary] = useState<VaultSummaryDto | null>(null);
   const [isInspectingVault, setIsInspectingVault] = useState<boolean>(false);
+  const [showVaultDetails, setShowVaultDetails] = useState<boolean>(false);
+  const [showKeyChannelsOverride, setShowKeyChannelsOverride] =
+    useState<boolean>(false);
   const [activeChannel, setActiveChannel] = useState<KeyChannelTab>("scan");
   const [isAcquiringKey, setIsAcquiringKey] = useState<boolean>(false);
   const [isScanningMemory, setIsScanningMemory] = useState<boolean>(false);
@@ -298,8 +317,59 @@ export function SetupWizardPanel({
     );
   }, [activeAccountId]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const pool = avatarPoolRef.current;
+    if (!pool || accounts.length === 0) {
+      return;
+    }
+
+    const targets = accounts.filter((acc) => acc.has_avatar);
+    if (targets.length === 0) {
+      return;
+    }
+
+    void (async () => {
+      const nextEntries: Record<string, string> = {};
+      for (const acc of targets) {
+        const cached = pool.get(acc.account_id);
+        if (cached) {
+          nextEntries[acc.account_id] = cached;
+          continue;
+        }
+        try {
+          const res = await getAccountSelfAvatar(acc.account_id);
+          if (cancelled) {
+            return;
+          }
+          if (res.bytes.byteLength > 0) {
+            nextEntries[acc.account_id] = pool.setBytes(
+              acc.account_id,
+              res.bytes,
+              res.mimeType,
+            );
+          }
+        } catch {
+          // 单个账号无自头像或正忙时保持首字母兜底
+        }
+      }
+      if (!cancelled && Object.keys(nextEntries).length > 0) {
+        setAccountAvatarUrls((prev) => ({ ...prev, ...nextEntries }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [accounts]);
+
   const selectedAccountIdVal = selectedAccount?.account_id ?? null;
   const selectedDbStorageDir = selectedAccount?.db_storage_dir ?? null;
+
+  useEffect(() => {
+    setShowVaultDetails(false);
+    setShowKeyChannelsOverride(false);
+  }, [selectedAccountIdVal]);
 
   useEffect(() => {
     if (!selectedAccountIdVal) {
@@ -627,69 +697,85 @@ export function SetupWizardPanel({
       <Card>
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Badge variant="outline" className="font-mono text-[11px]">
-                  步骤 1
-                </Badge>
-                <CardTitle>账号探测与切换</CardTitle>
-              </div>
-              <CardDescription>
-                识别本机微信账号、离线备份目录或已有备份账号，全程只读不改原数据。
-              </CardDescription>
+            <div className="flex items-center gap-2">
+              <Badge variant="outline" className="font-mono text-[11px]">
+                步骤 1
+              </Badge>
+              <CardTitle>账号探测与切换</CardTitle>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={anyBusy}
-              onClick={() => void handleRediscoverLocal()}
-            >
-              <RefreshCw
-                className={cn("h-3.5 w-3.5", isDiscovering && "animate-spin")}
-              />
-              <span>重新探测本机账号</span>
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={anyBusy}
+                onClick={() => setShowOfflineDirForm((prev) => !prev)}
+              >
+                <FolderSearch className="h-3.5 w-3.5" />
+                <span>
+                  {showOfflineDirForm || lastOfflineDir
+                    ? "收起离线目录"
+                    : "导入离线目录"}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={anyBusy}
+                onClick={() => void handleRediscoverLocal()}
+              >
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", isDiscovering && "animate-spin")}
+                />
+                <span>重新探测</span>
+              </Button>
+            </div>
           </div>
         </CardHeader>
 
         <CardContent className="space-y-4">
-          <form
-            onSubmit={(e) => void handleProbeOfflineDir(e)}
-            className="flex flex-col gap-2 sm:flex-row"
-          >
-            <Input
-              className="font-mono text-xs"
-              value={offlineDirInput}
-              disabled={anyBusy}
-              placeholder="可选：手动输入或选择离线 xwechat_files 根目录（例如 D:\WeChatBackup\xwechat_files）"
-              onChange={(e) => setOfflineDirInput(e.target.value)}
-            />
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
+          {(showOfflineDirForm || lastOfflineDir) && (
+            <form
+              onSubmit={(e) => void handleProbeOfflineDir(e)}
+              className="flex flex-col gap-2 rounded-lg border bg-background/50 p-3 sm:flex-row"
+            >
+              <Input
+                className="font-mono text-xs"
+                value={offlineDirInput}
                 disabled={anyBusy}
-                onClick={() => void handlePickOfflineDir()}
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>选择目录</span>
-              </Button>
-              <Button
-                type="submit"
-                variant="secondary"
-                disabled={anyBusy}
-                className="shrink-0"
-              >
-                <FolderSearch className="h-3.5 w-3.5" />
-                <span>探测离线目录</span>
-              </Button>
-            </div>
-          </form>
+                placeholder="输入离线 xwechat_files 根目录（例如 D:\WeChatBackup\xwechat_files）"
+                onChange={(e) => setOfflineDirInput(e.target.value)}
+              />
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={anyBusy}
+                  onClick={() => void handlePickOfflineDir()}
+                >
+                  <FolderOpen className="h-4 w-4" />
+                  <span>选择</span>
+                </Button>
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  disabled={anyBusy}
+                  className="shrink-0"
+                >
+                  <FolderSearch className="h-4 w-4" />
+                  <span>探测</span>
+                </Button>
+              </div>
+            </form>
+          )}
 
           {lastOfflineDir && (
-            <div className="text-xs text-muted-foreground">
-              当前已附加离线探测路径：
+            <div
+              className="truncate text-xs text-muted-foreground"
+              title={lastOfflineDir}
+            >
+              离线目录：
               <code className="ml-1 font-mono text-foreground">
                 {lastOfflineDir}
               </code>
@@ -702,8 +788,8 @@ export function SetupWizardPanel({
             </div>
           ) : accounts.length === 0 ? (
             <div className="rounded-md border border-dashed p-6 text-center text-xs text-muted-foreground">
-              未探测到微信账号目录或已有保险库。请确认本机已安装并登录微信 4.x，或在上方输入离线{" "}
-              <code className="font-mono">xwechat_files</code> 目录路径。
+              未探测到本机微信账号，可点击右上角「导入离线目录」手动指定{" "}
+              <code className="font-mono">xwechat_files</code> 路径。
             </div>
           ) : (
             <div className="grid gap-3 md:grid-cols-2">
@@ -712,91 +798,99 @@ export function SetupWizardPanel({
                 const sourceMeta = SOURCE_KIND_META[account.source_kind];
                 const isSwitchingThis =
                   switchingAccountId === account.account_id;
+                const primaryName =
+                  account.nick_name?.trim() ||
+                  account.display_name ||
+                  maskWxid(account.wxid);
+                const subIdentifier = account.alias?.trim()
+                  ? `微信号: ${account.alias.trim()}`
+                  : maskWxid(account.wxid);
+                const avatarUrl = accountAvatarUrls[account.account_id];
+                const avatarTone = getDeterministicAvatarTone(account.account_id);
 
                 return (
                   <div
                     key={`${account.account_id}-${account.source_kind}`}
                     className={cn(
-                      "flex flex-col justify-between gap-3 rounded-lg border p-3.5 text-left transition-colors",
+                      "flex flex-col justify-between gap-3 rounded-xl border p-3.5 text-left transition-colors",
                       isSelected
-                        ? "border-primary bg-accent/50"
-                        : "bg-background/60 hover:bg-accent/30",
+                        ? "border-primary bg-accent/45"
+                        : "bg-background/60 hover:bg-accent/25",
                     )}
+                    title={account.db_storage_dir ?? account.account_id}
                   >
                     <button
                       type="button"
                       onClick={() => handleSelectAccount(account)}
-                      className="w-full cursor-pointer space-y-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex w-full cursor-pointer items-center gap-3 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">
-                            {account.display_name || maskWxid(account.wxid)}
-                          </div>
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                            ID: {account.account_id} · {maskWxid(account.wxid)}
+                      <div
+                        className={cn(
+                          "flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-sm font-semibold",
+                          avatarUrl
+                            ? "bg-muted"
+                            : cn(
+                                "border-transparent",
+                                avatarTone.bgClass,
+                                avatarTone.textClass,
+                              ),
+                        )}
+                      >
+                        {avatarUrl ? (
+                          <img
+                            src={avatarUrl}
+                            alt={primaryName}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <span>{getAvatarInitials(primaryName)}</span>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-semibold">
+                            {primaryName}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {account.is_active && (
+                              <Badge variant="success">当前</Badge>
+                            )}
+                            <Badge variant={sourceMeta.variant}>
+                              {sourceMeta.label}
+                            </Badge>
                           </div>
                         </div>
-                        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-                          {account.is_active && (
-                            <Badge variant="success">当前激活</Badge>
+
+                        <div className="truncate font-mono text-[11px] text-muted-foreground">
+                          {subIdentifier} · {account.account_id}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                          <span>
+                            {account.has_decrypted_db
+                              ? `明文库 ${account.decrypted_db_count} 个`
+                              : "未解密"}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            {account.has_vault ? "已存密钥" : "待配置密钥"}
+                          </span>
+                          {!account.has_source_db_storage && (
+                            <>
+                              <span>·</span>
+                              <span className="text-amber-700 dark:text-amber-300">
+                                缺源库
+                              </span>
+                            </>
                           )}
-                          <Badge variant={sourceMeta.variant}>
-                            {sourceMeta.label}
-                          </Badge>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap gap-1.5">
-                        <Badge
-                          variant={account.has_vault ? "success" : "outline"}
-                          className="text-[11px]"
-                        >
-                          {account.has_vault
-                            ? "已有 vault.dpapi"
-                            : "无 vault.dpapi"}
-                        </Badge>
-                        <Badge
-                          variant={
-                            account.has_decrypted_db ? "secondary" : "outline"
-                          }
-                          className="text-[11px]"
-                        >
-                          {account.has_decrypted_db
-                            ? `明文库 ${account.decrypted_db_count} 个`
-                            : "尚无明文库"}
-                        </Badge>
-                        <Badge
-                          variant={
-                            account.has_source_db_storage
-                              ? "outline"
-                              : "warning"
-                          }
-                          className="text-[11px]"
-                        >
-                          {account.has_source_db_storage
-                            ? "源 db_storage 可读"
-                            : "缺源 db_storage"}
-                        </Badge>
-                      </div>
-
-                      <div className="space-y-0.5 text-[11px] text-muted-foreground">
-                        <div
-                          className="truncate font-mono"
-                          title={account.db_storage_dir ?? "未定位"}
-                        >
-                          源库：{account.db_storage_dir ?? "未定位"}
-                        </div>
-                        <div>
-                          最近活跃：
-                          {formatUnixTimestamp(account.latest_activity_unix)}
                         </div>
                       </div>
                     </button>
 
-                    <div className="flex items-center justify-between border-t pt-2.5">
-                      <span className="text-[11px] text-muted-foreground">
-                        {isSelected ? "已选为向导目标账号" : "点击上方信息选中"}
+                    <div className="flex items-center justify-between border-t border-border/60 pt-2.5 text-[11px] text-muted-foreground">
+                      <span className="truncate">
+                        活跃 {formatUnixTimestamp(account.latest_activity_unix)}
                       </span>
                       <Button
                         type="button"
@@ -806,10 +900,10 @@ export function SetupWizardPanel({
                         onClick={() => void handleSwitchAccount(account.account_id)}
                       >
                         {account.is_active
-                          ? "已是当前账号"
+                          ? "已是当前"
                           : isSwitchingThis
                             ? "切换中..."
-                            : "切换为当前账号"}
+                            : "切换账号"}
                       </Button>
                     </div>
                   </div>
@@ -824,26 +918,21 @@ export function SetupWizardPanel({
       <Card>
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Badge variant="outline" className="font-mono text-[11px]">
-                  步骤 2
-                </Badge>
-                <CardTitle>密钥获取与校验</CardTitle>
-              </div>
-              <CardDescription>
-                获取的密钥经本地数据库校验后，使用系统加密保存至本机。
-              </CardDescription>
+            <div className="flex items-center gap-2">
+              <Badge variant="outline" className="font-mono text-[11px]">
+                步骤 2
+              </Badge>
+              <CardTitle>密钥获取与校验</CardTitle>
             </div>
             {selectedAccount && (
               <Badge variant="outline" className="font-mono text-xs">
-                目标：{selectedAccount.account_id}
+                {selectedAccount.nick_name?.trim() || selectedAccount.account_id}
               </Badge>
             )}
           </div>
         </CardHeader>
 
-        <CardContent className="space-y-5">
+        <CardContent className="space-y-4">
           {!selectedAccount ? (
             <div className="rounded-md border border-dashed p-5 text-center text-xs text-muted-foreground">
               请先在步骤 1 中选择一个目标账号。
@@ -851,27 +940,50 @@ export function SetupWizardPanel({
           ) : (
             <>
               {/* 当前保险库指纹摘要 */}
-              <div className="rounded-lg border bg-background/60 p-4">
+              <div className="rounded-xl border bg-background/60 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm font-medium">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
                     {vaultSummary ? (
                       <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                     ) : (
                       <Unlock className="h-4 w-4 text-muted-foreground" />
                     )}
-                    <span>当前账号密钥状态</span>
+                    <span className="text-sm font-medium">密钥状态</span>
+                    {isInspectingVault ? (
+                      <Badge variant="secondary">正在复验...</Badge>
+                    ) : vaultSummary ? (
+                      <>
+                        <Badge variant="success">已验真入库</Badge>
+                        <span className="text-muted-foreground">
+                          {vaultSummary.verified_dbs.length} 个数据库 ·{" "}
+                          {vaultSummary.source_kind}
+                        </span>
+                      </>
+                    ) : (
+                      <Badge variant="outline">未配置</Badge>
+                    )}
                   </div>
-                  {isInspectingVault ? (
-                    <Badge variant="secondary">正在复验保险库...</Badge>
-                  ) : vaultSummary ? (
-                    <Badge variant="success">已验真入库</Badge>
-                  ) : (
-                    <Badge variant="outline">尚未建立保险库</Badge>
+
+                  {vaultSummary && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs text-muted-foreground"
+                      onClick={() => setShowVaultDetails((prev) => !prev)}
+                    >
+                      <span>{showVaultDetails ? "收起明细" : "查看明细"}</span>
+                      {showVaultDetails ? (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
                   )}
                 </div>
 
-                {vaultSummary ? (
-                  <div className="mt-3 space-y-3">
+                {vaultSummary && showVaultDetails && (
+                  <div className="space-y-3 border-t border-border/60 pt-3">
                     <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                       <div className="rounded-md border bg-card p-2.5">
                         <div className="text-[11px] text-muted-foreground">
@@ -926,8 +1038,7 @@ export function SetupWizardPanel({
                     {vaultSummary.verified_dbs.length > 0 && (
                       <div className="space-y-1">
                         <div className="text-[11px] font-medium text-muted-foreground">
-                          已通过 HMAC 验真的数据库列表（
-                          {vaultSummary.verified_dbs.length}）：
+                          已验真数据库（{vaultSummary.verified_dbs.length}）：
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           {vaultSummary.verified_dbs.map((dbRel) => (
@@ -943,11 +1054,11 @@ export function SetupWizardPanel({
                       </div>
                     )}
                   </div>
-                ) : (
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    该账号工作区尚未生成{" "}
-                    <code className="font-mono">vault.dpapi</code>
-                    。请从下方 A / B / C 三个通道中选择一种方式获取密钥并完成验真入库。
+                )}
+
+                {!vaultSummary && !isInspectingVault && (
+                  <p className="text-xs text-muted-foreground">
+                    尚未保存密钥，请从下方选择一种方式获取并完成验真入库。
                   </p>
                 )}
               </div>
@@ -956,54 +1067,78 @@ export function SetupWizardPanel({
                 <div className="flex items-start gap-2.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>
-                    当前选中账号缺少可读的源{" "}
-                    <code className="font-mono">db_storage</code>{" "}
-                    目录。请在步骤 1 中输入包含该账号的离线{" "}
-                    <code className="font-mono">xwechat_files</code>{" "}
-                    路径后再执行扫 Key、手动验真导入或首次解密。
+                    当前账号缺少可读源 <code className="font-mono">db_storage</code>
+                    ，请在步骤 1 导入包含该账号的离线目录后再获取密钥或解密。
                   </span>
                 </div>
               )}
 
+              {vaultSummary && selectedAccount.has_decrypted_db && (
+                <div className="flex items-center justify-between rounded-lg border bg-background/40 px-3.5 py-2.5 text-xs">
+                  <span className="text-muted-foreground">
+                    密钥与明文库已就绪，如需更新密钥可展开通道操作。
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setShowKeyChannelsOverride((prev) => !prev)
+                    }
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>
+                      {showKeyChannelsOverride
+                        ? "收起获取通道"
+                        : "重新获取或更新密钥"}
+                    </span>
+                  </Button>
+                </div>
+              )}
+
+              {(!(vaultSummary && selectedAccount.has_decrypted_db) ||
+                showKeyChannelsOverride) && (
+                <>
+
               {/* 三通道切换选项卡 */}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <button
                   type="button"
                   onClick={() => setActiveChannel("scan")}
                   className={cn(
-                    "flex cursor-pointer items-center justify-center gap-2 rounded-md border px-3 py-2.5 text-xs font-medium transition-colors",
+                    "flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors",
                     activeChannel === "scan"
                       ? "border-primary bg-accent text-accent-foreground"
                       : "bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                   )}
                 >
-                  <ScanSearch className="h-3.5 w-3.5" />
+                  <ScanSearch className="h-4 w-4" />
                   <span>通道 A：本机 0x0410 只读扫 Key</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveChannel("manual")}
                   className={cn(
-                    "flex cursor-pointer items-center justify-center gap-2 rounded-md border px-3 py-2.5 text-xs font-medium transition-colors",
+                    "flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors",
                     activeChannel === "manual"
                       ? "border-primary bg-accent text-accent-foreground"
                       : "bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                   )}
                 >
-                  <KeyRound className="h-3.5 w-3.5" />
+                  <KeyRound className="h-4 w-4" />
                   <span>通道 B：手动导入密钥</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveChannel("provider")}
                   className={cn(
-                    "flex cursor-pointer items-center justify-center gap-2 rounded-md border px-3 py-2.5 text-xs font-medium transition-colors",
+                    "flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors",
                     activeChannel === "provider"
                       ? "border-primary bg-accent text-accent-foreground"
                       : "bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                   )}
                 >
-                  <Terminal className="h-3.5 w-3.5" />
+                  <Terminal className="h-4 w-4" />
                   <span>通道 C：外部 providers/ 扩展</span>
                 </button>
               </div>
@@ -1013,21 +1148,12 @@ export function SetupWizardPanel({
                 <div className="space-y-4 rounded-lg border bg-background/40 p-4">
                   <div className="flex items-start gap-2.5 text-xs text-muted-foreground">
                     <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <div className="space-y-1">
+                    <div className="space-y-0.5">
                       <div className="font-medium text-foreground">
                         最小只读进程扫描边界（0x0410）
                       </div>
-                      <p className="leading-relaxed">
-                        仅对正在运行的微信进程申请{" "}
-                        <code className="font-mono">
-                          PROCESS_VM_READ | PROCESS_QUERY_INFORMATION
-                        </code>{" "}
-                        （<code className="font-mono">0x0410</code>
-                        ）只读权限，不申请{" "}
-                        <code className="font-mono">PROCESS_ALL_ACCESS</code>
-                        ，不向进程写入或注入任何代码。扫得的候选密钥将在内存中即时对目标{" "}
-                        <code className="font-mono">db_storage</code> 执行
-                        SQLCipher 4 HMAC 验真后加密存入保险库。
+                      <p>
+                        仅申请 <code className="font-mono">PROCESS_VM_READ | PROCESS_QUERY_INFORMATION</code>，候选密钥经 HMAC 验真后加密存入保险库。
                       </p>
                     </div>
                   </div>
@@ -1460,6 +1586,8 @@ export function SetupWizardPanel({
                   </div>
                 </div>
               )}
+                </>
+              )}
             </>
           )}
         </CardContent>
@@ -1469,23 +1597,18 @@ export function SetupWizardPanel({
       <Card>
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Badge variant="outline" className="font-mono text-[11px]">
-                  步骤 3
-                </Badge>
-                <CardTitle>首次解密初始化</CardTitle>
-              </div>
-              <CardDescription>
-                只读读取微信源数据库并解密生成本地备份副本，完成后自动激活该账号。
-              </CardDescription>
+            <div className="flex items-center gap-2">
+              <Badge variant="outline" className="font-mono text-[11px]">
+                步骤 3
+              </Badge>
+              <CardTitle>首次解密初始化</CardTitle>
             </div>
           </div>
         </CardHeader>
 
         <CardContent className="space-y-4">
           <div className="rounded-md border bg-background/60 p-3 text-xs">
-            <div className="text-muted-foreground">目标只读源目录（db_storage）</div>
+            <div className="text-muted-foreground">源目录（db_storage）</div>
             <div
               className="mt-1 truncate font-mono font-medium"
               title={selectedAccount?.db_storage_dir ?? "未选中有效源目录"}
@@ -1500,7 +1623,7 @@ export function SetupWizardPanel({
                 强制全量重解（忽略增量清单）
               </div>
               <div className="text-xs text-muted-foreground">
-                默认关闭（复用增量签名与页变更清单）；开启后将忽略已有清单重新全量落盘明文副本。
+                默认关闭；开启后将重新全量生成明文副本。
               </div>
             </div>
             <Switch

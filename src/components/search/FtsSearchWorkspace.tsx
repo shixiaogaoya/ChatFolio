@@ -2,11 +2,16 @@ import {
   AlertCircle,
   ArrowUpRight,
   Calendar,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Database,
+  Filter,
   FilterX,
   KeyRound,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
   RefreshCw,
   RotateCw,
   Search,
@@ -137,6 +142,104 @@ function formatProgressPhase(phase: string): string {
   }
 }
 
+interface FilterSelectOption {
+  value: string;
+  label: string;
+}
+
+function FilterSelect({
+  id,
+  value,
+  options,
+  onChange,
+}: {
+  id: string;
+  value: string;
+  options: FilterSelectOption[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const currentLabel =
+    options.find((opt) => opt.value === value)?.label ?? options[0]?.label ?? "";
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        id={id}
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-card px-3.5 text-left text-sm text-foreground shadow-xs transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className="truncate">{currentLabel}</span>
+        <ChevronDown
+          className={cn(
+            "h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150",
+            open && "rotate-180",
+          )}
+        />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          className="absolute left-0 z-30 mt-1.5 max-h-64 w-full min-w-[10rem] overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
+        >
+          {options.map((opt) => {
+            const selected = opt.value === value;
+            return (
+              <button
+                key={opt.value || "__all__"}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                onClick={() => {
+                  setOpen(false);
+                  onChange(opt.value);
+                }}
+                className={cn(
+                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent",
+                  selected && "bg-accent/60 font-medium",
+                )}
+              >
+                <span className="truncate">{opt.label}</span>
+                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function FtsSearchWorkspace({
   activeAccountId,
   onNavigateToWizard,
@@ -167,6 +270,34 @@ export function FtsSearchWorkspace({
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [sortBy, setSortBy] = useState<FtsSortBy>("timestamp_desc");
+  const [showFilters, setShowFilters] = useState(false);
+  const [showIndexMenu, setShowIndexMenu] = useState(false);
+  const indexMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showIndexMenu) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        indexMenuRef.current &&
+        !indexMenuRef.current.contains(event.target as Node)
+      ) {
+        setShowIndexMenu(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowIndexMenu(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showIndexMenu]);
 
   const [hits, setHits] = useState<FtsSearchHitDto[]>([]);
   const [totalHits, setTotalHits] = useState(0);
@@ -563,35 +694,30 @@ export function FtsSearchWorkspace({
   const indexingActive = isSyncing || Boolean(status?.is_indexing);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* 顶部 fts.db 索引状态卡片 */}
       <Card>
         <CardHeader className="pb-3">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <Database className="h-4 w-4 text-primary" />
-                <CardTitle>全文检索</CardTitle>
-                {indexingActive ? (
-                  <Badge variant="warning" className="gap-1">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    <span>索引同步中</span>
-                  </Badge>
-                ) : status?.exists ? (
-                  <Badge variant="success">索引已就绪</Badge>
-                ) : (
-                  <Badge variant="secondary">尚未建立索引</Badge>
-                )}
-                {status?.exists && status.needs_update && !indexingActive && (
-                  <Badge variant="warning">有新消息待更新</Badge>
-                )}
-              </div>
-              <CardDescription>
-                本地建立聊天全文索引，支持 1–2 字中文短词检索与跳转到对应聊天位置。
-              </CardDescription>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Database className="h-4.5 w-4.5 text-primary" />
+              <CardTitle>全文检索</CardTitle>
+              {indexingActive ? (
+                <Badge variant="warning" className="gap-1">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>索引中</span>
+                </Badge>
+              ) : status?.exists ? (
+                <Badge variant="success">已就绪</Badge>
+              ) : (
+                <Badge variant="secondary">未建立</Badge>
+              )}
+              {status?.exists && status.needs_update && !indexingActive && (
+                <Badge variant="warning">待更新</Badge>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2">
               <Button
                 type="button"
                 size="sm"
@@ -601,19 +727,9 @@ export function FtsSearchWorkspace({
                 {indexingActive ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <Database className="h-3.5 w-3.5" />
                 )}
-                <span>{status?.exists ? "增量更新索引" : "建立全文索引"}</span>
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={indexingActive || statusLoading}
-                onClick={() => void handleSyncIndex(true)}
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                <span>全量重建</span>
+                <span>{status?.exists ? "更新索引" : "建立索引"}</span>
               </Button>
               {indexingActive && (
                 <Button
@@ -624,65 +740,91 @@ export function FtsSearchWorkspace({
                   onClick={() => void handleCancelSync()}
                 >
                   <Square className="h-3.5 w-3.5" />
-                  <span>{isCancelling ? "正在中止..." : "中止"}</span>
+                  <span>{isCancelling ? "中止中..." : "中止"}</span>
                 </Button>
               )}
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={statusLoading}
-                onClick={() => void loadStatusAndSessions()}
-                title="刷新索引状态"
-              >
-                <RefreshCw
-                  className={cn(
-                    "h-3.5 w-3.5",
-                    statusLoading && "animate-spin",
-                  )}
-                />
-              </Button>
+              <div ref={indexMenuRef} className="relative">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  className="h-8 w-8"
+                  aria-label="更多索引操作"
+                  title="更多索引操作"
+                  onClick={() => setShowIndexMenu((prev) => !prev)}
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </Button>
+                {showIndexMenu && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 z-30 mt-1.5 w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={indexingActive || statusLoading}
+                      onClick={() => {
+                        setShowIndexMenu(false);
+                        void handleSyncIndex(true);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:opacity-50"
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                      <span>全量重建索引</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={statusLoading}
+                      onClick={() => {
+                        setShowIndexMenu(false);
+                        void loadStatusAndSessions();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "h-3.5 w-3.5",
+                          statusLoading && "animate-spin",
+                        )}
+                      />
+                      <span>刷新状态</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </CardHeader>
 
         <CardContent className="space-y-3">
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">
-                已索引消息（可检索）
-              </div>
-              <div className="mt-0.5 font-mono text-sm font-semibold">
-                {(status?.indexed_messages ?? 0).toLocaleString()} 条
-              </div>
-            </div>
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">
-                累计扫描消息（含纯媒体）
-              </div>
-              <div className="mt-0.5 font-mono text-sm font-semibold">
-                {(status?.scanned_messages ?? 0).toLocaleString()} 条
-              </div>
-            </div>
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">
-                fts.db 库大小 / 水位表
-              </div>
-              <div className="mt-0.5 font-mono text-sm font-semibold">
-                {formatByteSize(status?.db_byte_len ?? 0)} ·{" "}
-                {status?.table_watermark_count ?? 0} 表
-              </div>
-            </div>
-            <div className="rounded-md border bg-background/60 px-3 py-2">
-              <div className="text-[11px] text-muted-foreground">
-                最近同步时间
-              </div>
-              <div className="mt-0.5 truncate font-mono text-xs font-medium">
-                {status?.last_indexed_unix
-                  ? formatMessageTime(status.last_indexed_unix)
-                  : "暂无同步记录"}
-              </div>
-            </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border bg-background/60 px-3.5 py-2 text-xs text-muted-foreground">
+            <span>
+              已索引{" "}
+              <strong className="font-mono text-foreground">
+                {(status?.indexed_messages ?? 0).toLocaleString()}
+              </strong>{" "}
+              条
+            </span>
+            <span>·</span>
+            <span>
+              累计扫描{" "}
+              <strong className="font-mono text-foreground">
+                {(status?.scanned_messages ?? 0).toLocaleString()}
+              </strong>{" "}
+              条
+            </span>
+            <span>·</span>
+            <span className="font-mono">
+              fts.db {formatByteSize(status?.db_byte_len ?? 0)} ({status?.table_watermark_count ?? 0} 表)
+            </span>
+            <span>·</span>
+            <span className="font-mono">
+              {status?.last_indexed_unix
+                ? `更新于 ${formatMessageTime(status.last_indexed_unix)}`
+                : "尚未同步"}
+            </span>
           </div>
 
           {indexingActive && (
@@ -751,200 +893,224 @@ export function FtsSearchWorkspace({
                 <Input
                   aria-label="全文检索关键词"
                   className="pl-9"
-                  placeholder="输入关键词检索（支持 1–2 字中文短词如「图」「微信」、英文词或短语）"
+                  placeholder="搜索聊天记录..."
                   value={queryInput}
                   onChange={(e) => setQueryInput(e.target.value)}
                 />
               </div>
-              <Button
-                type="submit"
-                disabled={isSearching || !queryInput.trim() || Boolean(dateRangeError)}
-                className="shrink-0"
-              >
-                {isSearching ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Search className="h-4 w-4" />
-                )}
-                <span>搜索</span>
-              </Button>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  type="button"
+                  variant={showFilters || hasActiveFilters ? "secondary" : "outline"}
+                  onClick={() => setShowFilters((prev) => !prev)}
+                  className="shrink-0"
+                >
+                  <Filter className="h-3.5 w-3.5" />
+                  <span>筛选</span>
+                  {hasActiveFilters && (
+                    <Badge variant="default" className="ml-0.5 px-1.5 py-0 text-[10px]">
+                      {
+                        [
+                          selectedSessionId,
+                          senderQuery.trim(),
+                          selectedKind,
+                          startDate,
+                          endDate,
+                        ].filter(Boolean).length
+                      }
+                    </Badge>
+                  )}
+                  {showFilters ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={isSearching || !queryInput.trim() || Boolean(dateRangeError)}
+                  className="shrink-0"
+                >
+                  {isSearching ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Search className="h-4 w-4" />
+                  )}
+                  <span>搜索</span>
+                </Button>
+              </div>
             </div>
 
-            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-              {/* 会话筛选 */}
-              <div className="space-y-1">
-                <label
-                  htmlFor="fts-filter-session"
-                  className="text-[11px] font-medium text-muted-foreground"
-                >
-                  会话范围
-                </label>
-                <select
-                  id="fts-filter-session"
-                  value={selectedSessionId}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setSelectedSessionId(next);
-                    if (queryInput.trim()) {
-                      void executeSearch({
-                        query: queryInput,
-                        offset: 0,
-                        append: false,
-                        sessionId: next,
-                        sender: senderQuery,
-                        kind: selectedKind,
-                        fromDate: startDate,
-                        toDate: endDate,
-                        sort: sortBy,
-                      });
-                    }
-                  }}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <option value="">全部会话 ({sessions.length})</option>
-                  {sessions.map((s) => (
-                    <option key={s.session_id} value={s.session_id}>
-                      {formatSessionDisplayTitle(s)}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            {showFilters && (
+              <div className="space-y-3 rounded-lg border bg-background/50 p-3.5">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {/* 会话筛选 */}
+                  <div className="min-w-0 space-y-1.5">
+                    <label
+                      htmlFor="fts-filter-session"
+                      className="flex h-4 items-center text-xs font-medium text-muted-foreground"
+                    >
+                      会话范围
+                    </label>
+                    <FilterSelect
+                      id="fts-filter-session"
+                      value={selectedSessionId}
+                      options={[
+                        { value: "", label: `全部会话 (${sessions.length})` },
+                        ...sessions.map((s) => ({
+                          value: s.session_id,
+                          label: formatSessionDisplayTitle(s),
+                        })),
+                      ]}
+                      onChange={(next) => {
+                        setSelectedSessionId(next);
+                        if (queryInput.trim()) {
+                          void executeSearch({
+                            query: queryInput,
+                            offset: 0,
+                            append: false,
+                            sessionId: next,
+                            sender: senderQuery,
+                            kind: selectedKind,
+                            fromDate: startDate,
+                            toDate: endDate,
+                            sort: sortBy,
+                          });
+                        }
+                      }}
+                    />
+                  </div>
 
-              {/* 消息类型筛选 */}
-              <div className="space-y-1">
-                <label
-                  htmlFor="fts-filter-kind"
-                  className="text-[11px] font-medium text-muted-foreground"
-                >
-                  消息类型
-                </label>
-                <select
-                  id="fts-filter-kind"
-                  value={selectedKind}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setSelectedKind(next);
-                    if (queryInput.trim()) {
-                      void executeSearch({
-                        query: queryInput,
-                        offset: 0,
-                        append: false,
-                        sessionId: selectedSessionId,
-                        sender: senderQuery,
-                        kind: next,
-                        fromDate: startDate,
-                        toDate: endDate,
-                        sort: sortBy,
-                      });
-                    }
-                  }}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  {KIND_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  {/* 消息类型筛选 */}
+                  <div className="min-w-0 space-y-1.5">
+                    <label
+                      htmlFor="fts-filter-kind"
+                      className="flex h-4 items-center text-xs font-medium text-muted-foreground"
+                    >
+                      消息类型
+                    </label>
+                    <FilterSelect
+                      id="fts-filter-kind"
+                      value={selectedKind}
+                      options={KIND_OPTIONS}
+                      onChange={(next) => {
+                        setSelectedKind(next);
+                        if (queryInput.trim()) {
+                          void executeSearch({
+                            query: queryInput,
+                            offset: 0,
+                            append: false,
+                            sessionId: selectedSessionId,
+                            sender: senderQuery,
+                            kind: next,
+                            fromDate: startDate,
+                            toDate: endDate,
+                            sort: sortBy,
+                          });
+                        }
+                      }}
+                    />
+                  </div>
 
-              {/* 发送者筛选 */}
-              <div className="space-y-1">
-                <label
-                  htmlFor="fts-filter-sender"
-                  className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground"
-                >
-                  <User className="h-3 w-3" />
-                  <span>发送者</span>
-                </label>
-                <Input
-                  id="fts-filter-sender"
-                  className="h-9 text-xs"
-                  placeholder="昵称或 wxid..."
-                  value={senderQuery}
-                  onChange={(e) => setSenderQuery(e.target.value)}
-                />
-              </div>
+                  {/* 发送者筛选 */}
+                  <div className="min-w-0 space-y-1.5">
+                    <label
+                      htmlFor="fts-filter-sender"
+                      className="flex h-4 items-center gap-1 text-xs font-medium text-muted-foreground"
+                    >
+                      <User className="h-3.5 w-3.5" />
+                      <span>发送者</span>
+                    </label>
+                    <Input
+                      id="fts-filter-sender"
+                      className="h-10 text-sm"
+                      placeholder="昵称或 wxid"
+                      value={senderQuery}
+                      onChange={(e) => setSenderQuery(e.target.value)}
+                    />
+                  </div>
 
-              {/* 起止日期 */}
-              <div className="space-y-1">
-                <label
-                  htmlFor="fts-filter-start-date"
-                  className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground"
-                >
-                  <Calendar className="h-3 w-3" />
-                  <span>起止日期</span>
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    id="fts-filter-start-date"
-                    aria-label="开始日期"
-                    type="date"
-                    className="h-9 px-2 text-xs"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                  />
-                  <span className="text-xs text-muted-foreground">-</span>
-                  <Input
-                    id="fts-filter-end-date"
-                    aria-label="结束日期"
-                    type="date"
-                    className="h-9 px-2 text-xs"
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                  />
+                  {/* 排序切换 */}
+                  <div className="min-w-0 space-y-1.5">
+                    <label
+                      htmlFor="fts-filter-sort"
+                      className="flex h-4 items-center text-xs font-medium text-muted-foreground"
+                    >
+                      结果排序
+                    </label>
+                    <FilterSelect
+                      id="fts-filter-sort"
+                      value={sortBy}
+                      options={[
+                        { value: "timestamp_desc", label: "按时间倒序" },
+                        { value: "relevance", label: "按相关度优先" },
+                      ]}
+                      onChange={(nextValue) => {
+                        const next = nextValue as FtsSortBy;
+                        setSortBy(next);
+                        if (queryInput.trim()) {
+                          void executeSearch({
+                            query: queryInput,
+                            offset: 0,
+                            append: false,
+                            sessionId: selectedSessionId,
+                            sender: senderQuery,
+                            kind: selectedKind,
+                            fromDate: startDate,
+                            toDate: endDate,
+                            sort: next,
+                          });
+                        }
+                      }}
+                    />
+                  </div>
                 </div>
-              </div>
 
-              {/* 排序切换 */}
-              <div className="space-y-1">
-                <label
-                  htmlFor="fts-filter-sort"
-                  className="text-[11px] font-medium text-muted-foreground"
-                >
-                  结果排序
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    id="fts-filter-sort"
-                    value={sortBy}
-                    onChange={(e) => {
-                      const next = e.target.value as FtsSortBy;
-                      setSortBy(next);
-                      if (queryInput.trim()) {
-                        void executeSearch({
-                          query: queryInput,
-                          offset: 0,
-                          append: false,
-                          sessionId: selectedSessionId,
-                          sender: senderQuery,
-                          kind: selectedKind,
-                          fromDate: startDate,
-                          toDate: endDate,
-                          sort: next,
-                        });
-                      }
-                    }}
-                    className="flex h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <option value="timestamp_desc">按时间倒序</option>
-                    <option value="relevance">按相关度优先</option>
-                  </select>
+                {/* 第二行：起止日期 + 重置 */}
+                <div className="flex flex-wrap items-end justify-between gap-3 border-t border-border/50 pt-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="fts-filter-start-date"
+                      className="flex items-center gap-1 text-xs font-medium text-muted-foreground"
+                    >
+                      <Calendar className="h-3.5 w-3.5" />
+                      <span>起止日期</span>
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        id="fts-filter-start-date"
+                        aria-label="开始日期"
+                        type="date"
+                        className="h-10 w-40 px-2.5 text-sm"
+                        value={startDate}
+                        onChange={(e) => setStartDate(e.target.value)}
+                      />
+                      <span className="text-xs text-muted-foreground">—</span>
+                      <Input
+                        id="fts-filter-end-date"
+                        aria-label="结束日期"
+                        type="date"
+                        className="h-10 w-40 px-2.5 text-sm"
+                        value={endDate}
+                        onChange={(e) => setEndDate(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
                   {hasActiveFilters && (
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-9 shrink-0 px-2"
                       onClick={handleResetFilters}
-                      title="重置筛选条件"
                     >
                       <FilterX className="h-3.5 w-3.5" />
+                      <span>重置筛选</span>
                     </Button>
                   )}
                 </div>
               </div>
-            </div>
+            )}
 
             {dateRangeError && (
               <div className="text-xs text-destructive">{dateRangeError}</div>
@@ -971,35 +1137,24 @@ export function FtsSearchWorkspace({
       {!status?.exists && !indexingActive ? (
         <Card>
           <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center">
-            <Database className="h-8 w-8 text-muted-foreground/60" />
-            <div className="space-y-1">
-              <div className="text-sm font-medium">
-                当前账号尚未生成全文检索索引库
-              </div>
-              <div className="max-w-md text-xs text-muted-foreground">
-                点击顶部「建立全文索引」将从明文库按游标增量构建{" "}
-                <code className="font-mono">fts.db</code>，构建过程中即可协作式中止与断点续建。
-              </div>
-            </div>
+            <Database className="h-8 w-8 text-muted-foreground/50" />
+            <div className="text-sm font-medium">尚未生成全文索引</div>
             <Button
               size="sm"
               disabled={indexingActive}
               onClick={() => void handleSyncIndex(false)}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>立即建立全文索引</span>
+              <Database className="h-3.5 w-3.5" />
+              <span>立即建立索引</span>
             </Button>
           </CardContent>
         </Card>
       ) : !hasSearched ? (
         <Card>
           <CardContent className="flex flex-col items-center justify-center gap-2 py-10 text-center text-muted-foreground">
-            <MessageSquare className="h-8 w-8 opacity-45" />
+            <MessageSquare className="h-8 w-8 opacity-40" />
             <div className="text-sm font-medium text-foreground">
-              输入关键词开始离线全文检索
-            </div>
-            <div className="max-w-md text-xs">
-              支持 1–2 字中文短词（例如「图」「只读」「归档」）、ASCII 前缀及会话/发送者/类型/日期组合过滤，点击结果可直接跳转至聊天上下文位置。
+              输入关键词开始检索
             </div>
           </CardContent>
         </Card>
