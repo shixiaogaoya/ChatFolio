@@ -45,3 +45,5 @@ providers/*/
 .DS_Store
 Thumbs.db
 *.log
+.playwright-mcp/
+output/

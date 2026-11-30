@@ -1,0 +1,61 @@
+name: 缺陷报告（Bug Report）
+description: 反馈 ChatFolio 使用或兼容问题（提交前请务必移除个人隐私数据）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！**提交前请务必脱敏**：严禁上传真实 `wxid`、密钥、`kvcomm` 文件、原始 `.db`/`.dat`/`.silk` 文件或包含个人用户名的完整日志路径。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述遇到的问题及期望表现。
+      placeholder: 例如：解密/浏览某类消息时提示……
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 列出尽量精简的可复现操作路径。
+      placeholder: |
+        1. 打开「……」页面
+        2. 执行「……」操作
+        3. 出现错误码或异常现象
+    validations:
+      required: true
+  - type: input
+    id: app_version
+    attributes:
+      label: ChatFolio 版本与分发形态
+      placeholder: 例如 v0.1.0（NSIS 安装版 / Portable 便携版 / 源码构建）
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: Windows 版本
+      placeholder: 例如 Windows 11 24H2 x64
+    validations:
+      required: true
+  - type: input
+    id: wechat_version
+    attributes:
+      label: 微信 PC 客户端版本
+      placeholder: 例如 微信 PC 4.0.x / 4.1.x / 4.2.x（如涉及离线导入请注明）
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏错误信息或截图（可选）
+      description: 请确认仅包含脱敏后的错误码、8 位指纹或合成示例。
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 隐私与数据确认
+      options:
+        - label: 我已确认本 Issue 内容及附件中不包含真实 `wxid`、密钥、原始聊天库或可识别个人隐私的数据
+          required: true

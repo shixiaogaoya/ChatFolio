@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 报告安全漏洞（请勿公开提交）
+    url: https://github.com/shixiaogaoya/ChatFolio/security/advisories/new
+    about: 涉及密钥、权限、脱敏或校验绕过问题，请通过私密安全通道报告
+  - name: 查看架构与 OpenSpec 规范
+    url: https://github.com/shixiaogaoya/ChatFolio/blob/main/openspec/README.md
+    about: 提交新功能前可先了解现有能力域划分与设计约束

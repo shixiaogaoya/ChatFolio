@@ -1,0 +1,26 @@
+name: 功能建议（Feature Request）
+description: 提出新功能、导出格式或体验改进建议
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 需求背景与痛点
+      description: 描述你想解决的使用场景，而不仅仅是具体实现方式。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案与交互
+      description: 说明希望达到的效果或边界条件。
+    validations:
+      required: true
+  - type: checkboxes
+    id: boundary_check
+    attributes:
+      label: 工程边界确认
+      options:
+        - label: 该需求不要求核心层联网、不修改微信 `xwechat_files` 原目录、也不依赖进程注入
+          required: false
