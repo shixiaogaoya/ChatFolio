@@ -208,6 +208,7 @@ export interface ContactInfo {
   nick_name: string | null;
   remark: string | null;
   head_img_md5: string | null;
+  flag?: number;
 }
 
 export interface ViewerAccountContextDto {
@@ -232,6 +233,7 @@ export interface ViewerSessionDto {
   last_timestamp: number;
   last_message_preview: string | null;
   has_avatar: boolean;
+  is_folded: boolean;
 }
 
 export interface GetSessionMessagesInput {
@@ -499,17 +501,14 @@ export class BlobUrlPool {
 
   setBytes(
     key: string,
-    bytes: ArrayBuffer | Uint8Array,
+    bytes: ArrayBuffer | Uint8Array | number[],
     mimeType: string,
   ): string {
     const existing = this.get(key);
     if (existing) {
       return existing;
     }
-    const part: ArrayBuffer =
-      bytes instanceof ArrayBuffer
-        ? bytes
-        : bytes.slice().buffer;
+    const part = normalizeBinaryResponse(bytes);
     const blob = new Blob([part], { type: mimeType });
     return this.setBlob(key, blob);
   }
@@ -630,6 +629,44 @@ export class MediaLoadQueue {
       next.run();
     }
   }
+}
+
+export function normalizeBinaryResponse(raw: unknown): ArrayBuffer {
+  if (raw instanceof ArrayBuffer) {
+    return raw;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    const view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (raw.buffer instanceof ArrayBuffer) {
+      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+    }
+    return Uint8Array.from(view).buffer;
+  }
+  if (Array.isArray(raw)) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      const value = raw[i];
+      if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < 0 ||
+        value > 255
+      ) {
+        throw {
+          code: "INVALID_RESPONSE",
+          message: "媒体数据格式无效",
+          hint: "请重新载入当前会话或稍后重试。",
+        } satisfies AppError;
+      }
+      out[i] = value;
+    }
+    return out.buffer;
+  }
+  throw {
+    code: "INVALID_RESPONSE",
+    message: "媒体数据格式无效",
+    hint: "请重新载入当前会话或稍后重试。",
+  } satisfies AppError;
 }
 
 export function sniffImageMime(bytes: ArrayBuffer | Uint8Array): string {
@@ -1086,6 +1123,13 @@ export async function getDefaultWorkspaceDir(): Promise<string> {
   return invoke<string>("get_default_workspace_dir");
 }
 
+export async function getDefaultExportDir(): Promise<string> {
+  if (!isTauri()) {
+    return "";
+  }
+  return invoke<string>("get_default_export_dir");
+}
+
 export async function loadGlobalConfig(): Promise<GlobalConfig> {
   if (!isTauri()) {
     return { ...DEMO_GLOBAL_CONFIG };
@@ -1298,9 +1342,10 @@ export async function getAttachmentMetadata(
 export async function getContactAvatar(
   username: string,
 ): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
-  const bytes = !isTauri()
+  const raw = !isTauri()
     ? getSyntheticAvatarBytes(username)
-    : await invoke<ArrayBuffer>("get_contact_avatar", { username });
+    : await invoke<unknown>("get_contact_avatar", { username });
+  const bytes = normalizeBinaryResponse(raw);
   return {
     bytes,
     mimeType: sniffImageMime(bytes),
@@ -1334,9 +1379,10 @@ export async function readCachedMedia(cacheKey: string): Promise<ArrayBuffer> {
     } satisfies AppError;
   }
   if (!isTauri()) {
-    return getSyntheticCachedMediaBytes(cacheKey);
+    return normalizeBinaryResponse(getSyntheticCachedMediaBytes(cacheKey));
   }
-  return invoke<ArrayBuffer>("read_cached_media", { cacheKey });
+  const raw = await invoke<unknown>("read_cached_media", { cacheKey });
+  return normalizeBinaryResponse(raw);
 }
 
 // ---------------------------------------------------------------------------

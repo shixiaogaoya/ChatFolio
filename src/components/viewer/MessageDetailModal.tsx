@@ -204,10 +204,10 @@ export function MessageDetailModal({
 
   const titleText =
     mode === "image"
-      ? "本地图片原图预览"
+      ? "原图预览"
       : mode === "merged_forward" && message.content.type === "merged_forward"
         ? message.content.title || "合并转发详情"
-        : "消息技术元数据";
+        : "消息详细信息";
 
   return (
     <div
@@ -254,13 +254,13 @@ export function MessageDetailModal({
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     <div className="space-y-0.5">
                       <div className="font-medium">
-                        原图不可直接解码，已诚实降级（FallbackThumbnail）
+                        原图暂无法解码，当前显示缩略图
                       </div>
                       <div>
                         {resolvedInfo.fallback_reason ||
                           (wxamBadge?.source === "none"
-                            ? "未找到原图或未检测到可用 ffmpeg（内置 sidecar / 自定义路径），WxAM 仅展示本地缩略图或占位信息。"
-                            : "未找到原图或 WxAM 原图解码失败，仅展示本地缩略图或占位信息。")}
+                            ? "未检测到可用的 FFmpeg 组件，部分动图原图暂以缩略图展示。"
+                            : "未找到本地原图文件或解码失败，暂展示缩略图。")}
                       </div>
                     </div>
                   </div>
@@ -270,12 +270,12 @@ export function MessageDetailModal({
                   {imageLoading ? (
                     <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground">
                       <Loader2 className="h-6 w-6 animate-spin" />
-                      <span>正在本地解码原图（variant=original）...</span>
+                      <span>正在加载原图...</span>
                     </div>
                   ) : imageUrl && !imageLoadFailed ? (
                     <img
                       src={imageUrl}
-                      alt={message.text || "本地图片预览"}
+                      alt={message.text || "原图预览"}
                       className="max-h-[55vh] max-w-full rounded object-contain"
                       onError={() => setImageLoadFailed(true)}
                     />
@@ -284,10 +284,10 @@ export function MessageDetailModal({
                       <ImageOff className="h-8 w-8 opacity-60" />
                       <div>
                         {imageLoadFailed
-                          ? "本地图片渲染失败（Blob URL 已失效或图片数据损坏）。"
+                          ? "图片加载失败"
                           : imageError ||
                             resolvedInfo?.fallback_reason ||
-                            "本地无可用原图与缩略图缓存（绝不联网下载）。"}
+                            "本地未找到可用图片缓存。"}
                       </div>
                     </div>
                   )}
@@ -369,40 +369,39 @@ export function MessageDetailModal({
               </div>
             )}
 
-          {/* 技术元数据（所有模式均可查看） */}
+          {/* 详细信息（所有模式均可查看） */}
           <div className="rounded-lg border bg-background/60 p-3.5 space-y-2">
             <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
               <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-              <span>消息底层元数据（只读脱敏 DTO）</span>
+              <span>消息记录详情</span>
             </div>
             <div className="grid gap-2 text-xs sm:grid-cols-2">
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
-                <span className="text-muted-foreground">分片 (shard)</span>
+                <span className="text-muted-foreground">所在数据文件</span>
                 <span className="font-mono">{message.shard}</span>
               </div>
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
-                <span className="text-muted-foreground">局部主键 (local_id)</span>
+                <span className="text-muted-foreground">本地消息编号</span>
                 <span className="font-mono">{message.local_id}</span>
               </div>
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
-                <span className="text-muted-foreground">服务端 ID (server_id)</span>
+                <span className="text-muted-foreground">消息服务端编号</span>
                 <span className="font-mono">{message.server_id}</span>
               </div>
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
-                <span className="text-muted-foreground">原始类型码 (raw_type)</span>
+                <span className="text-muted-foreground">原始消息类型</span>
                 <span className="font-mono">
-                  {message.raw_type} (full: {message.full_local_type})
+                  {message.raw_type} ({message.full_local_type})
                 </span>
               </div>
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
-                <span className="text-muted-foreground">Zstd 压缩</span>
+                <span className="text-muted-foreground">是否压缩存储</span>
                 <span className="font-mono">
-                  {message.was_zstd_compressed ? "是" : "否"} (flag=
-                  {message.compress_flag})
+                  {message.was_zstd_compressed ? "是" : "否"}
                 </span>
               </div>
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
-                <span className="text-muted-foreground">消息种类 (content.type)</span>
+                <span className="text-muted-foreground">展示类型</span>
                 <span className="font-mono">{message.content.type}</span>
               </div>
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5 sm:col-span-2">

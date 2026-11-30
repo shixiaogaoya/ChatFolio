@@ -39,6 +39,7 @@
 | [add-ffmpeg-ci](./changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md) | M4 构建更新 | `media-decode` | CI 构建期下载校验 LGPL 裁剪版 `ffmpeg` 并作为 Tauri sidecar 打包与运行期集成 | 已归档（含未实测留痕） |
 | [add-auto-updater](./changes/archive/2026-11-30-add-auto-updater/proposal.md) | M4 构建更新 | `updater` | 集成 `tauri-plugin-updater`、minisign 验签更新、代理脱敏与便携模式保护 | 已归档（含未实测留痕） |
 | [add-release-bundle](./changes/archive/2026-11-30-add-release-bundle/proposal.md) | M4 构建更新 | `updater` | Windows NSIS 安装版 + 免安装便携版（Portable ZIP）打包、便携路径隔离与公开首发脱敏核验 | 已归档（含未实测留痕） |
+| [fix-viewer-ux](./changes/archive/2026-11-30-fix-viewer-ux/proposal.md) | 修复打磨 | `message-db` | 修复媒体二进制 IPC/CSP、过滤并收纳折叠群聊、导出默认下载目录及精简界面文案 | 已归档（含真机未实测留痕） |
 
 ## 工作目录统一布局
 

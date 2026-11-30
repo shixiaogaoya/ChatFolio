@@ -217,18 +217,20 @@ pub(crate) fn collect_target_sessions(
     missing_ids.sort();
 
     for sid in missing_ids {
-        let title = account
-            .db
-            .resolve_contact(sid)
+        let contact = account.db.resolve_contact(sid);
+        let title = contact
             .map(|c| c.display_name().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| sid.clone());
+        let is_folded =
+            contact.is_some_and(|c| (c.flag & memotrace_core_db::CONTACT_FLAG_FOLDED) != 0);
         matched.push(ChatSession {
             session_id: sid.clone(),
             title,
             is_group: sid.ends_with("@chatroom"),
             last_timestamp: 0,
             last_message_preview: None,
+            is_folded,
         });
     }
 

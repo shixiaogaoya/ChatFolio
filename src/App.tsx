@@ -2,7 +2,6 @@ import {
   AlertCircle,
   Archive,
   CheckCircle2,
-  Cpu,
   FolderCog,
   FolderOpen,
   KeyRound,
@@ -63,71 +62,46 @@ import {
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
-type NavId =
-  | "overview"
-  | "capabilities"
-  | "wizard"
-  | "chat"
-  | "search"
-  | "sync"
-  | "export";
+type NavId = "wizard" | "chat" | "search" | "sync" | "export" | "overview";
 
 interface NavItem {
   id: NavId;
   label: string;
   icon: ComponentType<{ className?: string }>;
-  stage: string;
-  slice?: string;
-  placeholderSummary?: string;
-  placeholderScope?: string[];
 }
 
 const PRIMARY_NAV: NavItem[] = [
   {
-    id: "overview",
-    label: "桌面概览 / 工作区设置",
-    icon: Settings2,
-    stage: "M1 已就绪",
-  },
-  {
     id: "wizard",
     label: "引导与账号",
     icon: KeyRound,
-    stage: "M1 已就绪",
   },
   {
     id: "chat",
     label: "聊天浏览",
     icon: MessageSquare,
-    stage: "M2 已就绪",
   },
   {
     id: "search",
     label: "全文检索",
     icon: Search,
-    stage: "M2 已就绪",
   },
   {
     id: "sync",
     label: "增量同步",
     icon: RefreshCw,
-    stage: "M2 已就绪",
   },
   {
     id: "export",
     label: "离线导出",
     icon: Archive,
-    stage: "M3 已就绪",
   },
   {
-    id: "capabilities",
-    label: "M0 核心底座状态",
-    icon: Cpu,
-    stage: "M0 已就绪",
+    id: "overview",
+    label: "设置",
+    icon: Settings2,
   },
 ];
-
-const PLANNED_NAV: NavItem[] = [];
 
 const THEME_OPTIONS: {
   value: ThemePreference;
@@ -167,26 +141,11 @@ function configsEqual(
   );
 }
 
-function getCapabilityBadgeVariant(
-  status: string,
-): "success" | "warning" | "secondary" {
-  const normalized = status.trim().toLowerCase();
-  if (
-    normalized === "ready" ||
-    normalized === "ok" ||
-    normalized === "available"
-  ) {
-    return "success";
-  }
-  if (normalized === "degraded" || normalized === "pending") {
-    return "warning";
-  }
-  return "secondary";
-}
-
 export default function App() {
   const desktopHost = isDesktopHost();
-  const [activeNav, setActiveNav] = useState<NavId>("overview");
+  const [activeNav, setActiveNav] = useState<NavId>("wizard");
+  const initialNavResolvedRef = useRef<boolean>(false);
+  const userPickedNavRef = useRef<boolean>(false);
   const [shellStatus, setShellStatus] = useState<AppShellStatus | null>(null);
   const [savedConfig, setSavedConfig] = useState<GlobalConfig | null>(null);
   const [draftConfig, setDraftConfig] = useState<GlobalConfig | null>(null);
@@ -223,6 +182,13 @@ export default function App() {
       setDraftConfig(config);
       setProxyInput(normalizeOptionalInput(config.proxy_url));
       setFfmpegInput(normalizeOptionalInput(config.ffmpeg_path));
+
+      if (!initialNavResolvedRef.current) {
+        initialNavResolvedRef.current = true;
+        if (!userPickedNavRef.current) {
+          setActiveNav(config.active_account_id ? "chat" : "wizard");
+        }
+      }
 
       if (
         !startupUpdateTriggeredRef.current &&
@@ -449,11 +415,11 @@ export default function App() {
       return { variant: "success" as const, label: "自定义本机路径" };
     }
     if (source === "sidecar") {
-      return { variant: "success" as const, label: "内置 LGPL sidecar" };
+      return { variant: "success" as const, label: "内置可用" };
     }
     return {
       variant: "secondary" as const,
-      label: "未检测到（WxAM 降级缩略图）",
+      label: "未检测到",
     };
   }, [shellStatus, savedConfig?.ffmpeg_path]);
 
@@ -510,7 +476,7 @@ export default function App() {
       setWorkspaceRefreshNonce((prev) => prev + 1);
       setSaveFeedback({
         type: "success",
-        message: `配置已原子保存至 ${updatedStatus.active_config_path}`,
+        message: "设置已保存",
       });
     } catch (err) {
       setSaveFeedback({
@@ -521,8 +487,6 @@ export default function App() {
       setIsSaving(false);
     }
   };
-
-  const currentPlannedItem = PLANNED_NAV.find((item) => item.id === activeNav);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -538,7 +502,7 @@ export default function App() {
                 MemoTrace
               </div>
               <div className="text-[11px] text-muted-foreground">
-                本地只读归档壳层
+                微信聊天记录本地备份
               </div>
             </div>
           </div>
@@ -551,9 +515,6 @@ export default function App() {
 
         <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
           <div className="space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-              当前可用
-            </div>
             {PRIMARY_NAV.map((item) => {
               const Icon = item.icon;
               const isActive = activeNav === item.id;
@@ -561,7 +522,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveNav(item.id)}
+                  onClick={() => {
+                    userPickedNavRef.current = true;
+                    setActiveNav(item.id);
+                  }}
                   className={cn(
                     "flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition-colors",
                     isActive
@@ -577,50 +541,14 @@ export default function App() {
               );
             })}
           </div>
-
-          {PLANNED_NAV.length > 0 && (
-            <div className="space-y-1">
-              <div className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                规划切片占位
-              </div>
-              {PLANNED_NAV.map((item) => {
-                const Icon = item.icon;
-                const isActive = activeNav === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setActiveNav(item.id)}
-                    className={cn(
-                      "flex w-full cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition-colors",
-                      isActive
-                        ? "bg-accent font-medium text-accent-foreground"
-                        : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-                    )}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="h-4 w-4 shrink-0 opacity-75" />
-                      <span className="truncate">{item.label}</span>
-                    </span>
-                    <span className="ml-2 shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      {item.stage.split(" ")[0]}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </nav>
 
         <Separator />
 
-        <div className="space-y-2 p-3 text-xs text-muted-foreground">
+        <div className="p-3 text-xs text-muted-foreground">
           <div className="flex items-center gap-1.5 font-medium text-foreground">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
             <span>核心层零联网 · 源目录只读</span>
-          </div>
-          <div className="truncate font-mono text-[11px]">
-            平台：{shellStatus?.platform ?? "检测中"}
           </div>
         </div>
       </aside>
@@ -632,23 +560,21 @@ export default function App() {
           <div className="flex items-center gap-3">
             <h1 className="text-sm font-semibold">
               {PRIMARY_NAV.find((i) => i.id === activeNav)?.label ??
-                currentPlannedItem?.label ??
                 "MemoTrace"}
             </h1>
-            {desktopHost ? (
-              <Badge variant="success">Tauri 桌面宿主已连接</Badge>
-            ) : (
-              <Badge variant="warning">
-                纯浏览器只读演示模式（未运行在桌面宿主内）
-              </Badge>
+            {!desktopHost && (
+              <Badge variant="warning">浏览器演示模式</Badge>
             )}
             {updateCheckResult?.status === "available" &&
               updateCheckResult.available_version && (
                 <button
                   type="button"
-                  onClick={() => setActiveNav("overview")}
+                  onClick={() => {
+                    userPickedNavRef.current = true;
+                    setActiveNav("overview");
+                  }}
                   className="cursor-pointer"
-                  title="前往工作区设置查看更新详情"
+                  title="前往设置查看更新"
                 >
                   <Badge variant="default">
                     发现新版本 v{updateCheckResult.available_version}
@@ -705,18 +631,11 @@ export default function App() {
           <main className="flex-1 overflow-y-auto p-6">
             <div className="mx-auto max-w-5xl space-y-5">
             {!desktopHost && (
-              <div className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <div className="space-y-0.5">
-                  <div className="font-medium">
-                    当前处于纯浏览器预览环境，未运行在 Tauri v2 桌面宿主内
-                  </div>
-                  <div className="opacity-90">
-                    界面当前展示安全降级的只读演示数据；实际读写本地{" "}
-                    <code className="font-mono">config.json</code> 与调用 Rust
-                    核心能力需通过 Tauri 桌面端启动。
-                  </div>
-                </div>
+              <div className="flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>
+                  当前处于浏览器演示模式，仅展示本地演示数据；实际解密与设置保存需在桌面端运行。
+                </span>
               </div>
             )}
 
@@ -725,7 +644,7 @@ export default function App() {
                 <div className="flex items-start gap-2.5">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <div>
-                    <div className="font-medium">桌面宿主数据加载失败</div>
+                    <div className="font-medium">数据加载失败</div>
                     <div className="mt-0.5">{loadError}</div>
                   </div>
                 </div>
@@ -741,23 +660,21 @@ export default function App() {
 
             {activeNav === "overview" && (
               <div className="space-y-5">
-                {/* 宿主与路径概览 */}
+                {/* 工作区概览 */}
                 <Card>
                   <CardHeader className="pb-3">
                     <div className="flex items-center justify-between gap-4">
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
-                          <CardTitle>桌面宿主与工作区概览</CardTitle>
+                          <CardTitle>工作区概览</CardTitle>
                           {runtimeMode === "portable" ? (
-                            <Badge variant="warning">
-                              便携版（数据隔离于程序目录）
-                            </Badge>
+                            <Badge variant="warning">便携版</Badge>
                           ) : (
                             <Badge variant="outline">安装版</Badge>
                           )}
                         </div>
                         <CardDescription>
-                          所有解密副本、媒体缓存与检索库统一隔离存放在独立工作目录中。
+                          所有解密数据、缓存与检索索引统一保存在独立工作目录，不修改微信原数据。
                         </CardDescription>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
@@ -766,7 +683,7 @@ export default function App() {
                           onClick={() => setActiveNav("wizard")}
                         >
                           <KeyRound className="h-3.5 w-3.5" />
-                          <span>前往引导与账号</span>
+                          <span>引导与账号</span>
                         </Button>
                         <Button
                           variant="outline"
@@ -785,7 +702,7 @@ export default function App() {
                       </div>
                     </div>
                   </CardHeader>
-                  <CardContent className="grid gap-3 sm:grid-cols-2">
+                  <CardContent>
                     <div className="rounded-md border bg-background/60 p-3">
                       <div className="text-xs text-muted-foreground">
                         当前激活账号
@@ -795,48 +712,22 @@ export default function App() {
                           "未选择（请前往引导与账号初始化）"}
                       </div>
                     </div>
-                    <div className="rounded-md border bg-background/60 p-3">
-                      <div className="text-xs text-muted-foreground">
-                        生效配置文件（config.json）
-                      </div>
-                      <div
-                        className="mt-1 truncate font-mono text-xs font-medium"
-                        title={shellStatus?.active_config_path}
-                      >
-                        {shellStatus?.active_config_path ?? "加载中..."}
-                      </div>
-                    </div>
-                    <div className="rounded-md border bg-background/60 p-3 sm:col-span-2">
-                      <div className="text-xs text-muted-foreground">
-                        系统默认工作目录
-                      </div>
-                      <div
-                        className="mt-1 truncate font-mono text-xs font-medium"
-                        title={shellStatus?.default_workspace_dir}
-                      >
-                        {shellStatus?.default_workspace_dir ?? "加载中..."}
-                      </div>
-                    </div>
                   </CardContent>
                 </Card>
 
-                {/* 工作区全局配置编辑 */}
+                {/* 设置表单 */}
                 <Card>
                   <form onSubmit={(e) => void handleSaveConfig(e)}>
                     <CardHeader>
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <FolderCog className="h-4 w-4 text-muted-foreground" />
-                          <CardTitle>工作区全局配置（config.json）</CardTitle>
+                          <CardTitle>设置</CardTitle>
                         </div>
                         {hasUnsavedChanges && (
                           <Badge variant="warning">存在未保存修改</Badge>
                         )}
                       </div>
-                      <CardDescription>
-                        配置项通过排他临时文件与原子重命名持久化至工作区根目录下的{" "}
-                        <code className="font-mono text-xs">config.json</code>。
-                      </CardDescription>
                     </CardHeader>
 
                     <CardContent className="space-y-5">
@@ -846,7 +737,7 @@ export default function App() {
                             htmlFor="workspace-dir-input"
                             className="text-sm font-medium"
                           >
-                            工作目录路径（workspace_dir）
+                            工作目录
                           </label>
                           <Button
                             type="button"
@@ -897,8 +788,7 @@ export default function App() {
                           </p>
                         ) : (
                           <p className="text-xs text-muted-foreground">
-                            严禁设为微信原始目录（<code className="font-mono">xwechat_files</code>{" "}
-                            或 <code className="font-mono">db_storage</code>），确保源数据全程只读。
+                            请使用独立目录，不可设为微信原始数据目录（xwechat_files）。
                           </p>
                         )}
                       </div>
@@ -906,9 +796,7 @@ export default function App() {
                       <Separator />
 
                       <div className="space-y-2">
-                        <div className="text-sm font-medium">
-                          外观主题（theme）
-                        </div>
+                        <div className="text-sm font-medium">外观主题</div>
                         <div className="grid grid-cols-3 gap-2">
                           {THEME_OPTIONS.map((option) => {
                             const Icon = option.icon;
@@ -941,7 +829,7 @@ export default function App() {
                           htmlFor="proxy-url-input"
                           className="text-sm font-medium"
                         >
-                          网络代理地址（proxy_url，可选）
+                          网络代理（可选，仅用于检查更新）
                         </label>
                         <Input
                           id="proxy-url-input"
@@ -958,15 +846,9 @@ export default function App() {
                             setProxyInput(e.target.value);
                           }}
                         />
-                        {proxyValidationError ? (
+                        {proxyValidationError && (
                           <p className="text-xs text-destructive">
                             {proxyValidationError}
-                          </p>
-                        ) : (
-                          <p className="text-xs text-muted-foreground">
-                            仅在未来 M4 宿主更新检查启用时使用；底层{" "}
-                            <code className="font-mono">crates/core-*</code>{" "}
-                            保持绝对零联网。
                           </p>
                         )}
                       </div>
@@ -979,7 +861,7 @@ export default function App() {
                             htmlFor="ffmpeg-path-input"
                             className="text-sm font-medium"
                           >
-                            本机 ffmpeg 可执行路径（ffmpeg_path，可选）
+                            FFmpeg 路径（可选，留空使用内置）
                           </label>
                           <Badge variant={ffmpegSourceBadge.variant}>
                             {ffmpegSourceBadge.label}
@@ -992,7 +874,7 @@ export default function App() {
                             ffmpegValidationError &&
                               "border-destructive focus-visible:ring-destructive",
                           )}
-                          placeholder="留空时自动启用内置 LGPL sidecar（若未内置则 WxAM 降级缩略图），例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
+                          placeholder="留空使用软件内置版本，例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
                           value={ffmpegInput}
                           disabled={isLoading || !draftConfig}
                           onChange={(e) => {
@@ -1006,9 +888,7 @@ export default function App() {
                           </p>
                         ) : (
                           <p className="text-xs text-muted-foreground">
-                            正式安装包已内置裁剪版 LGPL{" "}
-                            <code className="font-mono">ffmpeg</code>{" "}
-                            sidecar，留空即可自动启用；仅在需覆盖内置版本或源码开发调试时手填本机绝对路径（禁止落入微信源目录）。
+                            用于解码微信高压缩动图，默认使用随包内置版本，通常无需填写。
                           </p>
                         )}
                       </div>
@@ -1019,15 +899,14 @@ export default function App() {
                         <div className="flex items-center justify-between gap-4">
                           <div className="space-y-0.5">
                             <div className="text-sm font-medium">
-                              更新检查开关（update_check_enabled）
+                              自动检查更新
                             </div>
                             <div className="text-xs text-muted-foreground">
-                              默认关闭。开启并保存后，桌面端启动时将通过 minisign
-                              验签通道静默检查更新（绝不跳过验签，不自动覆盖安装）。
+                              默认关闭；开启后在启动时静默检查新版本，需要确认后才安装。
                             </div>
                           </div>
                           <Switch
-                            aria-label="更新检查开关"
+                            aria-label="自动检查更新"
                             checked={draftConfig?.update_check_enabled ?? false}
                             disabled={isLoading || !draftConfig}
                             onCheckedChange={(checked) => {
@@ -1070,10 +949,7 @@ export default function App() {
                       )}
                     </CardContent>
 
-                    <CardFooter className="justify-between border-t pt-4">
-                      <div className="text-xs text-muted-foreground">
-                        配置模式版本：v{draftConfig?.schema_version ?? 1}
-                      </div>
+                    <CardFooter className="justify-end border-t pt-4">
                       <div className="flex items-center gap-2">
                         <Button
                           type="button"
@@ -1096,9 +972,7 @@ export default function App() {
                           }
                         >
                           <Save className="h-3.5 w-3.5" />
-                          <span>
-                            {isSaving ? "正在保存..." : "保存 config.json"}
-                          </span>
+                          <span>{isSaving ? "保存中..." : "保存设置"}</span>
                         </Button>
                       </div>
                     </CardFooter>
@@ -1165,154 +1039,6 @@ export default function App() {
                 refreshNonce={workspaceRefreshNonce}
                 onNavigateToWizard={() => setActiveNav("wizard")}
               />
-            )}
-
-            {activeNav === "capabilities" && (
-              <div className="space-y-5">
-                <Card>
-                  <CardHeader>
-                    <div className="flex items-center justify-between gap-4">
-                      <div>
-                        <CardTitle>M0 核心底座模块就绪状态</CardTitle>
-                        <CardDescription>
-                          通过{" "}
-                          <code className="font-mono text-xs">
-                            get_app_shell_status
-                          </code>{" "}
-                          读取当前桌面宿主链接的 5 个 Rust 核心 crate 状态。
-                        </CardDescription>
-                      </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isLoading || isRefreshingStatus}
-                        onClick={() => void refreshShellStatus()}
-                      >
-                        <RefreshCw
-                          className={cn(
-                            "h-3.5 w-3.5",
-                            isRefreshingStatus && "animate-spin",
-                          )}
-                        />
-                        <span>刷新状态</span>
-                      </Button>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-2.5">
-                    {(shellStatus?.core_capabilities ?? []).map((cap) => (
-                      <div
-                        key={cap.module}
-                        className="flex flex-col justify-between gap-2 rounded-md border bg-background/60 px-4 py-3 sm:flex-row sm:items-center"
-                      >
-                        <div className="space-y-0.5">
-                          <div className="font-mono text-sm font-medium">
-                            {cap.module}
-                          </div>
-                          <div className="text-xs text-muted-foreground">
-                            {cap.detail}
-                          </div>
-                        </div>
-                        <Badge
-                          variant={getCapabilityBadgeVariant(cap.status)}
-                          className="w-fit shrink-0 font-mono uppercase"
-                        >
-                          {cap.status}
-                        </Badge>
-                      </div>
-                    ))}
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardHeader className="pb-3">
-                    <CardTitle>架构红线与隔离边界</CardTitle>
-                  </CardHeader>
-                  <CardContent className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-3">
-                    <div className="rounded-md border bg-background/60 p-3">
-                      <div className="font-medium text-foreground">
-                        核心层零联网
-                      </div>
-                      <p className="mt-1">
-                        <code className="font-mono">crates/core-*</code>{" "}
-                        不引入任何 HTTP/TLS 网络依赖，全部数据解析在本地完成。
-                      </p>
-                    </div>
-                    <div className="rounded-md border bg-background/60 p-3">
-                      <div className="font-medium text-foreground">
-                        源目录严格只读
-                      </div>
-                      <p className="mt-1">
-                        绝不修改或加锁微信{" "}
-                        <code className="font-mono">xwechat_files</code>{" "}
-                        原目录，副本写入隔离工作区。
-                      </p>
-                    </div>
-                    <div className="rounded-md border bg-background/60 p-3">
-                      <div className="font-medium text-foreground">
-                        最小只读进程权限
-                      </div>
-                      <p className="mt-1">
-                        内存扫描仅申请{" "}
-                        <code className="font-mono">0x0410</code>
-                        ，严禁远程注入或调试器权限。
-                      </p>
-                    </div>
-                  </CardContent>
-                </Card>
-              </div>
-            )}
-
-            {currentPlannedItem && (
-              <Card>
-                <CardHeader>
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <currentPlannedItem.icon className="h-5 w-5 text-muted-foreground" />
-                      <div>
-                        <CardTitle>{currentPlannedItem.label}</CardTitle>
-                        <CardDescription className="mt-1">
-                          对应 OpenSpec 切片：
-                          <code className="ml-1 font-mono text-xs">
-                            {currentPlannedItem.slice}
-                          </code>
-                        </CardDescription>
-                      </div>
-                    </div>
-                    <Badge variant="secondary">
-                      {currentPlannedItem.stage}
-                    </Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <p className="text-sm text-foreground/90">
-                    {currentPlannedItem.placeholderSummary}
-                  </p>
-                  <div className="rounded-md border bg-background/60 p-3.5">
-                    <div className="text-xs font-medium text-foreground">
-                      规划范围与约束
-                    </div>
-                    <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-muted-foreground">
-                      {currentPlannedItem.placeholderScope?.map((line) => (
-                        <li key={line}>{line}</li>
-                      ))}
-                    </ul>
-                  </div>
-                </CardContent>
-                <CardFooter className="justify-between border-t pt-4">
-                  <span className="text-xs text-muted-foreground">
-                    当前版本仅完成{" "}
-                    <code className="font-mono">init-tauri-shell</code>{" "}
-                    桌面壳层骨架，此业务模块按切片路线图后续接入。
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setActiveNav("overview")}
-                  >
-                    返回工作区设置
-                  </Button>
-                </CardFooter>
-              </Card>
             )}
             </div>
           </main>

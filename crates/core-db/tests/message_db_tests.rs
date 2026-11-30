@@ -1425,3 +1425,89 @@ fn non_message_msg_prefixed_aux_table_does_not_break_cursor_reads()
     assert_eq!(page.messages.len(), 19);
     Ok(())
 }
+
+#[test]
+fn list_sessions_filters_placeholders_and_marks_folded_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    use memotrace_core_db::CONTACT_FLAG_FOLDED;
+
+    let tmp = tempdir()?;
+    let db_dir = tmp.path().join("with_flag");
+    std::fs::create_dir_all(&db_dir)?;
+
+    let contact_conn = rusqlite::Connection::open(db_dir.join("contact.db"))?;
+    contact_conn.execute_batch(
+        "CREATE TABLE contact(username TEXT PRIMARY KEY, alias TEXT, nick_name TEXT, remark TEXT, head_img_md5 TEXT, flag INTEGER);
+         INSERT INTO contact VALUES ('wxid_synthetic_direct', NULL, '普通好友', NULL, NULL, 2);
+         INSERT INTO contact VALUES ('synthetic_folded@chatroom', NULL, '已折叠群', NULL, NULL, 268435458);
+         INSERT INTO contact VALUES ('synthetic_normal@chatroom', NULL, '普通群', NULL, NULL, 2);",
+    )?;
+    drop(contact_conn);
+
+    let session_conn = rusqlite::Connection::open(db_dir.join("session.db"))?;
+    session_conn.execute_batch(
+        "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT, last_sender_display_name TEXT);
+         INSERT INTO SessionTable VALUES ('@placeholder_foldgroup', 1764320900, '已折叠群: 最新消息', '');
+         INSERT INTO SessionTable VALUES ('wxid_synthetic_direct', 1764320800, '在吗', '普通好友');
+         INSERT INTO SessionTable VALUES ('synthetic_folded@chatroom', 1764320700, '最新消息', '成员A');
+         INSERT INTO SessionTable VALUES ('synthetic_normal@chatroom', 1764320600, '群消息', '成员B');",
+    )?;
+    drop(session_conn);
+
+    let db = AccountDb::open_db_dir(&db_dir, "wxid_synthetic_owner", None)?;
+    assert_eq!(
+        db.resolve_contact("synthetic_folded@chatroom")
+            .map(|c| c.flag & CONTACT_FLAG_FOLDED != 0),
+        Some(true)
+    );
+    let sessions = db.list_sessions()?;
+    assert_eq!(sessions.len(), 3);
+    assert!(
+        !sessions
+            .iter()
+            .any(|s| s.session_id.starts_with("@placeholder_")),
+        "@placeholder_* 系统占位行必须被过滤"
+    );
+    let folded = sessions
+        .iter()
+        .find(|s| s.session_id == "synthetic_folded@chatroom")
+        .ok_or("missing folded group")?;
+    assert!(folded.is_folded);
+    assert!(
+        sessions
+            .iter()
+            .filter(|s| s.session_id != "synthetic_folded@chatroom")
+            .all(|s| !s.is_folded)
+    );
+
+    // 缺少 flag 列的旧版 contact 表应安全回退 flag=0 与 is_folded=false
+    let legacy_dir = tmp.path().join("legacy_no_flag");
+    std::fs::create_dir_all(&legacy_dir)?;
+    let legacy_contact = rusqlite::Connection::open(legacy_dir.join("contact.db"))?;
+    legacy_contact.execute_batch(
+        "CREATE TABLE contact(username TEXT PRIMARY KEY, nick_name TEXT);
+         INSERT INTO contact VALUES ('legacy_group@chatroom', '旧版群');",
+    )?;
+    drop(legacy_contact);
+
+    let legacy_session = rusqlite::Connection::open(legacy_dir.join("session.db"))?;
+    legacy_session.execute_batch(
+        "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT);
+         INSERT INTO SessionTable VALUES ('@placeholder_foldgroup', 1764320500, '占位');
+         INSERT INTO SessionTable VALUES ('legacy_group@chatroom', 1764320400, '消息');",
+    )?;
+    drop(legacy_session);
+
+    let legacy_db = AccountDb::open_db_dir(&legacy_dir, "wxid_synthetic_owner", None)?;
+    let legacy_sessions = legacy_db.list_sessions()?;
+    assert_eq!(legacy_sessions.len(), 1);
+    assert!(!legacy_sessions[0].is_folded);
+    assert_eq!(
+        legacy_db
+            .resolve_contact("legacy_group@chatroom")
+            .map(|c| c.flag),
+        Some(0)
+    );
+
+    Ok(())
+}

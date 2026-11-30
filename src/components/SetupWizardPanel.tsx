@@ -85,18 +85,18 @@ const KEY_MODE_OPTIONS: {
 }[] = [
   {
     value: "auto",
-    label: "自动识别 (auto)",
+    label: "自动识别",
     desc: "优先按原始密钥验真，失败时回退口令派生",
   },
   {
     value: "raw_enc_key",
-    label: "原始密钥 (raw_enc_key)",
+    label: "原始密钥",
     desc: "直接作为 32 字节 AES 密钥使用",
   },
   {
     value: "passphrase",
-    label: "派生口令 (passphrase)",
-    desc: "经 SQLCipher 4 PBKDF2 派生页面密钥",
+    label: "派生口令",
+    desc: "经口令派生页面密钥后解密",
   },
 ];
 
@@ -632,12 +632,10 @@ export function SetupWizardPanel({
                 <Badge variant="outline" className="font-mono text-[11px]">
                   步骤 1
                 </Badge>
-                <CardTitle>账号来源探测与多账号切换</CardTitle>
+                <CardTitle>账号探测与切换</CardTitle>
               </div>
               <CardDescription>
-                自动聚合本机微信目录、离线备份{" "}
-                <code className="font-mono text-xs">xwechat_files</code>{" "}
-                目录及已有工作区保险库；源数据目录全程保持严格只读。
+                识别本机微信账号、离线备份目录或已有备份账号，全程只读不改原数据。
               </CardDescription>
             </div>
             <Button
@@ -831,13 +829,10 @@ export function SetupWizardPanel({
                 <Badge variant="outline" className="font-mono text-[11px]">
                   步骤 2
                 </Badge>
-                <CardTitle>密钥获取、HMAC 验真与 DPAPI 保险库</CardTitle>
+                <CardTitle>密钥获取与校验</CardTitle>
               </div>
               <CardDescription>
-                所有通道获取的密钥均须通过真实库 SQLCipher 4 HMAC
-                验真，再经 Windows DPAPI 加密写入账号隔离的{" "}
-                <code className="font-mono text-xs">vault.dpapi</code>
-                ；前端仅展示 8 位 SHA-256 指纹。
+                获取的密钥经本地数据库校验后，使用系统加密保存至本机。
               </CardDescription>
             </div>
             {selectedAccount && (
@@ -864,7 +859,7 @@ export function SetupWizardPanel({
                     ) : (
                       <Unlock className="h-4 w-4 text-muted-foreground" />
                     )}
-                    <span>当前账号保险库状态（vault.dpapi）</span>
+                    <span>当前账号密钥状态</span>
                   </div>
                   {isInspectingVault ? (
                     <Badge variant="secondary">正在复验保险库...</Badge>
@@ -1479,13 +1474,10 @@ export function SetupWizardPanel({
                 <Badge variant="outline" className="font-mono text-[11px]">
                   步骤 3
                 </Badge>
-                <CardTitle>首次只读解密初始化</CardTitle>
+                <CardTitle>首次解密初始化</CardTitle>
               </div>
               <CardDescription>
-                使用已验真的 <code className="font-mono text-xs">vault.dpapi</code>{" "}
-                对源 <code className="font-mono text-xs">db_storage</code>{" "}
-                执行并行只读解密（含运行期{" "}
-                <code className="font-mono text-xs">-wal</code> 帧合并），产物写入隔离工作区并在成功后自动激活当前账号。
+                只读读取微信源数据库并解密生成本地备份副本，完成后自动激活该账号。
               </CardDescription>
             </div>
           </div>

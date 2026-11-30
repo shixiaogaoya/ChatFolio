@@ -14,6 +14,9 @@ pub struct AccountProfile {
     pub message_shard_count: usize,
 }
 
+/// 微信 PC 4.x `contact.flag` 第 28 位（折叠的群聊标记）。
+pub const CONTACT_FLAG_FOLDED: i64 = 0x1000_0000;
+
 /// 会话摘要记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -23,6 +26,8 @@ pub struct ChatSession {
     pub last_timestamp: i64,
     #[serde(default)]
     pub last_message_preview: Option<String>,
+    #[serde(default)]
+    pub is_folded: bool,
 }
 
 /// 支持渲染与导出的消息类型枚举。
@@ -182,6 +187,8 @@ pub struct ContactInfo {
     pub nick_name: Option<String>,
     pub remark: Option<String>,
     pub head_img_md5: Option<String>,
+    #[serde(default)]
+    pub flag: i64,
 }
 
 impl ContactInfo {

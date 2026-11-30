@@ -18,28 +18,17 @@ export function getViewerWxamBadgeMeta(
     | undefined,
 ): {
   source: FfmpegSource;
-  variant: "success" | "secondary";
+  variant: "secondary";
   label: string;
-} {
+} | null {
   const source = resolveViewerFfmpegSource(accountContext);
-  if (source === "sidecar") {
-    return {
-      source,
-      variant: "success",
-      label: "WxAM: 内置 LGPL ffmpeg",
-    };
-  }
-  if (source === "custom") {
-    return {
-      source,
-      variant: "success",
-      label: "WxAM: 自定义 ffmpeg",
-    };
+  if (source === "sidecar" || source === "custom") {
+    return null;
   }
   return {
     source: "none",
     variant: "secondary",
-    label: "WxAM: 降级缩略图",
+    label: "部分动图仅显示缩略图",
   };
 }
 

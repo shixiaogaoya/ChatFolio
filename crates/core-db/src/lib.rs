@@ -25,10 +25,10 @@ pub use fts::{
     validate_account_id,
 };
 pub use model::{
-    AccountProfile, AttachmentCategory, CardCategory, ChatSession, ContactInfo, CursorBatch,
-    ForwardedItem, HardlinkAttachment, HeadImageEntry, InfoCard, MessageCursor, MessageKind,
-    MessageRecord, ParsedContent, RichMessageRecord, SessionMessagePage, SessionMessagesAround,
-    TimelineCursor, VoiceBlobEntry,
+    AccountProfile, AttachmentCategory, CONTACT_FLAG_FOLDED, CardCategory, ChatSession,
+    ContactInfo, CursorBatch, ForwardedItem, HardlinkAttachment, HeadImageEntry, InfoCard,
+    MessageCursor, MessageKind, MessageRecord, ParsedContent, RichMessageRecord,
+    SessionMessagePage, SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
 };
 pub use parser::{
     DecodedMessagePayload, MAX_DECOMPRESSED_BYTES, MAX_FORWARD_DEPTH, PackedInfoHints, ZSTD_MAGIC,

@@ -426,7 +426,7 @@ export function MessageStreamPane({
     >
       {/* 会话顶栏 */}
       <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-card/40 px-4 py-2.5">
-        <div className="min-w-0 space-y-0.5">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h2 className="truncate text-sm font-semibold">
               {formatSessionDisplayTitle(session)}
@@ -437,25 +437,17 @@ export function MessageStreamPane({
                 <span>群聊</span>
               </Badge>
             )}
-            <Badge variant="outline" className="font-mono text-[10px]">
-              已载入 {messages.length} 条
-            </Badge>
-          </div>
-          <div className="truncate font-mono text-[11px] text-muted-foreground">
-            {session.session_id}
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
           {accountContext && wxamBadge && (
-            <div className="hidden items-center gap-1.5 sm:flex">
-              <Badge variant="outline" className="font-mono text-[10px]">
-                分片 {accountContext.message_shard_count}
-              </Badge>
-              <Badge variant={wxamBadge.variant} className="text-[10px]">
-                {wxamBadge.label}
-              </Badge>
-            </div>
+            <Badge
+              variant={wxamBadge.variant}
+              className="hidden text-[10px] sm:inline-flex"
+            >
+              {wxamBadge.label}
+            </Badge>
           )}
           <Button
             variant="ghost"

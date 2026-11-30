@@ -555,7 +555,7 @@ export function SyncManagerWorkspace({
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
                 <Database className="h-4 w-4 text-primary" />
-                <CardTitle>日常增量同步与索引联动</CardTitle>
+                <CardTitle>增量同步与缓存管理</CardTitle>
                 {overview && (
                   <Badge variant="outline" className="font-mono text-[11px]">
                     {overview.account_id}

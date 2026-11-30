@@ -426,6 +426,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_320_800,
     last_message_preview: "[合成文件] MemoTrace_架构说明_合成样本.pdf",
     has_avatar: true,
+    is_folded: false,
   },
   {
     session_id: "wxid_synthetic_group_01",
@@ -434,6 +435,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_318_400,
     last_message_preview: "周默: [合并转发] 上周设计评审纪要",
     has_avatar: true,
+    is_folded: false,
   },
   {
     session_id: "wxid_synthetic_peer_02",
@@ -442,6 +444,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_290_000,
     last_message_preview: "好的，明文库仅写入工作目录，源目录保持只读。",
     has_avatar: true,
+    is_folded: false,
   },
   {
     session_id: "wxid_synthetic_peer_03",
@@ -450,6 +453,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_250_000,
     last_message_preview: "[链接] 本地只读归档格式说明",
     has_avatar: false,
+    is_folded: false,
   },
   {
     session_id: "wxid_synthetic_group_02",
@@ -458,6 +462,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_210_000,
     last_message_preview: "[系统消息] 合成测试环境初始化完成",
     has_avatar: false,
+    is_folded: true,
   },
   {
     session_id: "wxid_synthetic_peer_04",
@@ -466,6 +471,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_180_000,
     last_message_preview: "[图片]",
     has_avatar: false,
+    is_folded: false,
   },
   {
     session_id: "wxid_synthetic_peer_05",
@@ -474,6 +480,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_140_000,
     last_message_preview: "[语音] 1\"",
     has_avatar: false,
+    is_folded: false,
   },
   {
     session_id: "wxid_synthetic_group_03",
@@ -482,6 +489,7 @@ const SYNTH_SESSIONS: ViewerSessionDto[] = [
     last_timestamp: 1_764_100_000,
     last_message_preview: "已确认 CSP 禁止放开外网源",
     has_avatar: false,
+    is_folded: true,
   },
 ];
 

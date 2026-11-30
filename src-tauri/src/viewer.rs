@@ -649,6 +649,7 @@ pub struct ViewerSessionDto {
     pub last_timestamp: i64,
     pub last_message_preview: Option<String>,
     pub has_avatar: bool,
+    pub is_folded: bool,
 }
 
 /// 倒序分页查询会话消息入参。
@@ -1324,6 +1325,7 @@ fn list_viewer_sessions_in_handle(
             last_timestamp: session.last_timestamp,
             last_message_preview: session.last_message_preview,
             has_avatar,
+            is_folded: session.is_folded,
         });
     }
 

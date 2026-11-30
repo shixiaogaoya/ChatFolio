@@ -997,6 +997,7 @@ export function ChatViewerWorkspace({
         session_id: selectedSessionId,
         title: selectedSessionId,
         is_group: selectedSessionId.endsWith("@chatroom"),
+        is_folded: false,
         last_timestamp: 0,
         last_message_preview: null,
         has_avatar: false,
