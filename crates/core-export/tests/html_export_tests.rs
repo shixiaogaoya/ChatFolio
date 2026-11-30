@@ -36,7 +36,7 @@ fn open_fast_test_db(path: &Path, ctx: &str) -> Connection {
     conn
 }
 
-fn commit_fast_test_db(conn: Connection) {
+fn commit_fast_test_db(conn: &Connection) {
     must_ok(conn.execute_batch("COMMIT;"), "提交测试库事务");
 }
 
@@ -188,7 +188,7 @@ fn inject_extra_media_fixtures(
         ),
         "插入 WxAM 缩略图 hardlink",
     );
-    commit_fast_test_db(hardlink_conn);
+    commit_fast_test_db(&hardlink_conn);
 
     let media_conn = open_fast_test_db(&db_dir.join("media_0.db"), "打开 media_0.db");
     must_ok(
@@ -198,7 +198,7 @@ fn inject_extra_media_fixtures(
         ),
         "更新合成语音为有效 SILK v3",
     );
-    commit_fast_test_db(media_conn);
+    commit_fast_test_db(&media_conn);
 }
 
 fn inject_extra_export_test_records(
@@ -279,7 +279,7 @@ fn inject_extra_export_test_records(
         ),
         "插入跨月消息",
     );
-    commit_fast_test_db(msg_conn);
+    commit_fast_test_db(&msg_conn);
 }
 
 fn find_msg_table_for_direct(conn: &Connection) -> String {

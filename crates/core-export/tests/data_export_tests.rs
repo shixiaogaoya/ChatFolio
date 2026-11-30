@@ -37,7 +37,7 @@ fn open_fast_test_db(path: &Path, ctx: &str) -> Connection {
     conn
 }
 
-fn commit_fast_test_db(conn: Connection) {
+fn commit_fast_test_db(conn: &Connection) {
     must_ok(conn.execute_batch("COMMIT;"), "提交测试库事务");
 }
 
@@ -221,7 +221,7 @@ fn inject_test_media_fixtures(
         ),
         "插入 WxAM 缩略图 hardlink",
     );
-    commit_fast_test_db(hardlink_conn);
+    commit_fast_test_db(&hardlink_conn);
 
     let media_conn = open_fast_test_db(&db_dir.join("media_0.db"), "打开 media_0.db");
     must_ok(
@@ -231,7 +231,7 @@ fn inject_test_media_fixtures(
         ),
         "更新合成语音为有效 SILK v3",
     );
-    commit_fast_test_db(media_conn);
+    commit_fast_test_db(&media_conn);
 }
 
 fn inject_test_messages(db_dir: &Path, valid_v1_md5: &str, wxam_md5: &str, emoji_md5: &str) {
@@ -297,7 +297,7 @@ fn inject_test_messages(db_dir: &Path, valid_v1_md5: &str, wxam_md5: &str, emoji
         ),
         "插入不安全协议链接消息",
     );
-    commit_fast_test_db(msg_conn);
+    commit_fast_test_db(&msg_conn);
 }
 
 #[test]
@@ -423,7 +423,8 @@ fn append_same_second_and_newer_delta(db_dir: &Path, group_table: &str) {
         ),
         "插入后续新秒消息",
     );
-    commit_fast_test_db(conn1);
+    commit_fast_test_db(&conn1);
+    drop(conn1);
 
     let conn0 = open_fast_test_db(&db_dir.join("message_0.db"), "再次打开 message_0.db");
     must_ok(
@@ -433,7 +434,7 @@ fn append_same_second_and_newer_delta(db_dir: &Path, group_table: &str) {
         ),
         "插入同秒更高 local_id 消息",
     );
-    commit_fast_test_db(conn0);
+    commit_fast_test_db(&conn0);
 }
 
 fn assert_json_dir_sanitized(out_dir: &Path, expected_files: usize) {
@@ -498,7 +499,8 @@ fn json_export_two_round_same_second_cross_shard_cursor_and_zero_delta_idempoten
         ),
         "插入第一轮同秒基准消息",
     );
-    commit_fast_test_db(conn0);
+    commit_fast_test_db(&conn0);
+    drop(conn0);
 
     let out_r1 = tmp.path().join("json_r1");
     let r1 = run_json_round(&src_r1, out_r1.clone(), MediaExportOptions::all(), None, None);
@@ -852,7 +854,8 @@ fn invalid_avatar_bytes_skip_broken_png_and_emit_warning() {
         ),
         "写入无效头像字节",
     );
-    commit_fast_test_db(head_conn);
+    commit_fast_test_db(&head_conn);
+    drop(head_conn);
 
     let db = must_ok(
         AccountDb::open_db_dir(

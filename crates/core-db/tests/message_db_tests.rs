@@ -1524,15 +1524,7 @@ fn list_sessions_filters_placeholders_and_marks_folded_groups()
     Ok(())
 }
 
-#[test]
-fn biz_message_shards_biz_info_classification_and_self_identity_work()
--> Result<(), Box<dyn std::error::Error>> {
-    use chatfolio_core_db::{
-        SessionKind, read_account_self_avatar, read_account_self_identity,
-    };
-
-    let tmp = tempdir()?;
-    let db_dir = tmp.path().join("biz_and_self");
+fn setup_biz_and_self_test_dbs(db_dir: &std::path::Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let msg_dir = db_dir.join("message");
     let contact_dir = db_dir.join("contact");
     let session_dir = db_dir.join("session");
@@ -1597,6 +1589,19 @@ fn biz_message_shards_biz_info_classification_and_self_identity_work()
          COMMIT;"
     ))?;
     drop(biz_msg_conn);
+    Ok(png_bytes)
+}
+
+#[test]
+fn biz_message_shards_biz_info_classification_and_self_identity_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    use chatfolio_core_db::{
+        SessionKind, read_account_self_avatar, read_account_self_identity,
+    };
+
+    let tmp = tempdir()?;
+    let db_dir = tmp.path().join("biz_and_self");
+    let png_bytes = setup_biz_and_self_test_dbs(&db_dir)?;
 
     let db = AccountDb::open_db_dir(&db_dir, "wxid_synthetic_me", None)?;
     assert_eq!(db.inventory().message_shards.len(), 1);
