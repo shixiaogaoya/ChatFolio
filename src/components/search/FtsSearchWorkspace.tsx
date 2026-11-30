@@ -571,7 +571,7 @@ export function FtsSearchWorkspace({
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <Database className="h-4 w-4 text-primary" />
-                <CardTitle>独立全文索引库（fts.db）</CardTitle>
+                <CardTitle>全文检索</CardTitle>
                 {indexingActive ? (
                   <Badge variant="warning" className="gap-1">
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -583,13 +583,11 @@ export function FtsSearchWorkspace({
                   <Badge variant="secondary">尚未建立索引</Badge>
                 )}
                 {status?.exists && status.needs_update && !indexingActive && (
-                  <Badge variant="warning">检测到新消息 · 待增量更新</Badge>
+                  <Badge variant="warning">有新消息待更新</Badge>
                 )}
               </div>
               <CardDescription>
-                基于 CJK 单字与英数原词预分词构建，与{" "}
-                <code className="font-mono text-xs">db/</code>{" "}
-                明文库物理隔离，支持 1–2 字短词及多维过滤。
+                本地建立聊天全文索引，支持 1–2 字中文短词检索与跳转到对应聊天位置。
               </CardDescription>
             </div>
 

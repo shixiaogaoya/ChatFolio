@@ -56,6 +56,7 @@ import {
   type ExportMediaOptionsInput,
   type ExportProgressDto,
   type ExportSessionItemDto,
+  getDefaultExportDir,
   type HtmlExportReportDto,
   isDesktopHost,
   type JsonExportReportDto,
@@ -314,6 +315,9 @@ export function ExportWorkspace({
   const [outputDir, setOutputDir] = useState<string>(() =>
     desktopHost ? "" : DEMO_DEFAULT_OUTPUT_DIRS.html,
   );
+  const [defaultExportBaseDir, setDefaultExportBaseDir] = useState<string>("");
+  const formatTabRef = useRef<ExportFormatTab>(formatTab);
+  formatTabRef.current = formatTab;
   const [demoDirNotice, setDemoDirNotice] = useState<string | null>(null);
 
   // 增量游标 JSON 专属配置与本会话游标记忆
@@ -340,6 +344,33 @@ export function ExportWorkspace({
   useEffect(() => {
     setExportTheme(defaultTheme);
   }, [defaultTheme]);
+
+  useEffect(() => {
+    if (!desktopHost) {
+      return;
+    }
+    let cancelled = false;
+    void getDefaultExportDir()
+      .then((base) => {
+        if (cancelled) {
+          return;
+        }
+        const trimmedBase = base.trim();
+        if (!trimmedBase) {
+          return;
+        }
+        setDefaultExportBaseDir(trimmedBase);
+        setOutputDir((prev) =>
+          prev.trim() ? prev : joinDirAndFilename(trimmedBase, formatTabRef.current),
+        );
+      })
+      .catch(() => {
+        // 无法获取下载目录时保持空白由用户手动选择
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopHost]);
 
   const loadAccounts = useCallback(async () => {
     const seq = ++accountsReqSeqRef.current;
@@ -509,17 +540,23 @@ export function ExportWorkspace({
     if (isExporting || nextTab === formatTab) {
       return;
     }
+    const prevTab = formatTab;
     setFormatTab(nextTab);
     setExportError(null);
     setDemoDirNotice(null);
     setDemoCursorNotice(null);
+    const trimmedOut = outputDir.trim();
     if (!desktopHost) {
-      const trimmedOut = outputDir.trim();
       const isDefaultDemoDir = Object.values(DEMO_DEFAULT_OUTPUT_DIRS).includes(
         trimmedOut,
       );
       if (!trimmedOut || isDefaultDemoDir) {
         setOutputDir(DEMO_DEFAULT_OUTPUT_DIRS[nextTab]);
+      }
+    } else if (defaultExportBaseDir) {
+      const prevDefault = joinDirAndFilename(defaultExportBaseDir, prevTab);
+      if (!trimmedOut || trimmedOut === prevDefault) {
+        setOutputDir(joinDirAndFilename(defaultExportBaseDir, nextTab));
       }
     }
   };
@@ -814,13 +851,10 @@ export function ExportWorkspace({
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <Archive className="h-4 w-4 text-primary" />
-                <CardTitle>离线归档导出中心</CardTitle>
-                <Badge variant="success">全格式就绪</Badge>
+                <CardTitle>离线导出</CardTitle>
               </div>
               <CardDescription>
-                所有导出产物严格隔离写入独立目标目录，严禁触碰微信源目录与解密库；支持{" "}
-                <code className="font-mono">file://</code>{" "}
-                分片 HTML、Markdown 笔记归档与确定性增量游标 JSON 导出。
+                导出为可离线双击打开的 HTML 网页、Markdown 笔记或结构化 JSON，支持按账号与时间范围筛选。
               </CardDescription>
             </div>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1769,7 +1803,7 @@ export function ExportWorkspace({
                   htmlFor="export-output-dir"
                   className="text-xs font-medium"
                 >
-                  目标输出目录（output_dir）
+                  导出目录
                 </label>
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <Input

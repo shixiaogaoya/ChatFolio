@@ -15,7 +15,7 @@ use memotrace_core_media::{
     WXAM_HEADER_PREFIX,
 };
 use serde::Serialize;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 use crate::config::{self, GlobalConfig};
 use crate::error::AppError;
@@ -223,6 +223,23 @@ pub fn get_app_shell_status(app_handle: tauri::AppHandle) -> Result<AppShellStat
 #[tauri::command]
 pub fn get_default_workspace_dir() -> Result<String, String> {
     config::get_default_workspace_dir()
+}
+
+/// 返回系统下载目录下的默认导出目录（`<Downloads>\MemoTrace-Export`），不提前创建目录。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_default_export_dir(app: tauri::AppHandle) -> Result<String, AppError> {
+    let download_dir = app.path().download_dir().map_err(|err| {
+        AppError::new(
+            "EXPORT_DIR_UNAVAILABLE",
+            format!("无法获取系统下载目录：{err}"),
+            "请手动选择或填写一个独立的本地导出目录。",
+        )
+    })?;
+    Ok(download_dir
+        .join("MemoTrace-Export")
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// 加载当前生效的 `GlobalConfig`（首次启动自动生成默认配置）。

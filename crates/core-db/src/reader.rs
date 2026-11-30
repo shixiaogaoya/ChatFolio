@@ -14,9 +14,9 @@ use crate::discovery::AccountBinding;
 use crate::error::DbError;
 use crate::md5::{md5_hex, msg_table_name_for_session};
 use crate::model::{
-    AccountProfile, AttachmentCategory, ChatSession, ContactInfo, CursorBatch, HardlinkAttachment,
-    HeadImageEntry, MessageCursor, MessageRecord, RichMessageRecord, SessionMessagePage,
-    SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
+    AccountProfile, AttachmentCategory, CONTACT_FLAG_FOLDED, ChatSession, ContactInfo, CursorBatch,
+    HardlinkAttachment, HeadImageEntry, MessageCursor, MessageRecord, RichMessageRecord,
+    SessionMessagePage, SessionMessagesAround, TimelineCursor, VoiceBlobEntry,
 };
 use crate::parser::parse_message_payload;
 use crate::schema::{
@@ -375,23 +375,24 @@ impl AccountDb {
 
         let mut sessions = Vec::with_capacity(raw_rows.len());
         for (session_id, last_timestamp, fallback_name, last_message_preview) in raw_rows {
-            if session_id.is_empty() {
+            if session_id.is_empty() || session_id.starts_with("@placeholder_") {
                 continue;
             }
-            let title = self
-                .contacts
-                .get(&session_id)
+            let contact = self.contacts.get(&session_id);
+            let title = contact
                 .map(|c| c.display_name().to_owned())
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name))
                 .unwrap_or_else(|| session_id.clone());
             let is_group = session_id.ends_with("@chatroom");
+            let is_folded = contact.is_some_and(|c| (c.flag & CONTACT_FLAG_FOLDED) != 0);
             sessions.push(ChatSession {
                 session_id,
                 title,
                 is_group,
                 last_timestamp,
                 last_message_preview,
+                is_folded,
             });
         }
 
@@ -1161,14 +1162,16 @@ fn load_contacts(inventory: &AccountDbInventory) -> Result<BTreeMap<String, Cont
         let col_nick = schema.find_column(&["nick_name", "nickname"]);
         let col_remark = schema.find_column(&["remark"]);
         let col_head = schema.find_column(&["head_img_md5", "small_head_url"]);
+        let col_flag = schema.find_column(&["flag"]);
 
         let alias_expr = col_alias.map_or_else(|| "NULL".to_owned(), quote_ident);
         let nick_expr = col_nick.map_or_else(|| "NULL".to_owned(), quote_ident);
         let remark_expr = col_remark.map_or_else(|| "NULL".to_owned(), quote_ident);
         let head_expr = col_head.map_or_else(|| "NULL".to_owned(), quote_ident);
+        let flag_expr = col_flag.map_or_else(|| "0".to_owned(), quote_ident);
 
         let sql = format!(
-            "SELECT {}, {alias_expr}, {nick_expr}, {remark_expr}, {head_expr} FROM {}",
+            "SELECT {}, {alias_expr}, {nick_expr}, {remark_expr}, {head_expr}, {flag_expr} FROM {}",
             quote_ident(col_user),
             quote_ident(&schema.name),
         );
@@ -1179,12 +1182,14 @@ fn load_contacts(inventory: &AccountDbInventory) -> Result<BTreeMap<String, Cont
             let nick_name = value_ref_to_string(row.get_ref(2)?).filter(|s| !s.is_empty());
             let remark = value_ref_to_string(row.get_ref(3)?).filter(|s| !s.is_empty());
             let head_img_md5 = value_ref_to_string(row.get_ref(4)?).filter(|s| !s.is_empty());
+            let flag = value_ref_to_i64(row.get_ref(5)?).unwrap_or(0);
             Ok(ContactInfo {
                 username,
                 alias,
                 nick_name,
                 remark,
                 head_img_md5,
+                flag,
             })
         })?;
         for row_res in rows {

@@ -24,7 +24,6 @@ import {
   type UpdateInstallResultDto,
   type UpdateProgressDto,
   type UpdateProgressPhase,
-  type UpdaterPubkeySource,
   type UpdaterStatusDto,
 } from "@/lib/tauri";
 
@@ -46,16 +45,6 @@ function formatUpdaterBytes(bytes: number | null | undefined): string {
     return `${(bytes / 1024).toFixed(1)} KB`;
   }
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function formatPubkeySourceLabel(source: UpdaterPubkeySource): string {
-  if (source === "tauri_config") {
-    return "tauri.conf.json";
-  }
-  if (source === "compile_env") {
-    return "编译期注入";
-  }
-  return "未配置";
 }
 
 function formatProgressPhaseLabel(phase: UpdateProgressPhase): string {
@@ -223,7 +212,7 @@ export function UpdaterSection({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-foreground">
-              签名自更新状态
+              版本更新
             </span>
             <Badge variant="outline" className="font-mono text-[10px]">
               当前 v{status?.current_version ?? "0.1.0"}
@@ -235,20 +224,17 @@ export function UpdaterSection({
             ) : status?.configured ? (
               <Badge variant="success" className="gap-1 text-[10px]">
                 <ShieldCheck className="h-3 w-3" />
-                <span>
-                  minisign 公钥就绪（{formatPubkeySourceLabel(status.pubkey_source)} ·{" "}
-                  {status.endpoints_count} 端点）
-                </span>
+                <span>更新签名已配置</span>
               </Badge>
             ) : (
               <Badge variant="secondary" className="gap-1 text-[10px]">
                 <ShieldAlert className="h-3 w-3" />
-                <span>未配置正式发布公钥</span>
+                <span>当前版本未启用在线更新</span>
               </Badge>
             )}
             {isPortable ? (
               <Badge variant="warning" className="text-[10px]">
-                便携版（数据隔离于程序目录）
+                便携版
               </Badge>
             ) : (
               <Badge variant="outline" className="text-[10px]">
@@ -297,7 +283,7 @@ export function UpdaterSection({
 
       {!statusLoading && status && !status.configured && (
         <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-          当前构建未注入正式发布 minisign 公钥或更新端点，已安全降级为禁用签名更新检查与安装（绝不跳过签名验证）。
+          当前预发布/开发构建未启用签名更新，请在发布页手动下载新版安装。
         </div>
       )}
 

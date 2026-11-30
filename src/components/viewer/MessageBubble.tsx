@@ -200,10 +200,10 @@ function LazyImageOrEmojiBody({
 
     if (emojiMissing) {
       const fallbackReason = imageLoadFailed
-        ? "本地表情图片渲染失败（数据损坏或 Blob 失效）"
+        ? "表情加载失败"
         : errorMsg ||
           resolved?.fallback_reason ||
-          (!hasMediaKey ? "表情消息缺少本地 MD5 索引" : undefined);
+          (!hasMediaKey ? "缺少表情索引" : undefined);
       return (
         <div ref={containerRef}>
           <MessageCardView
@@ -259,7 +259,7 @@ function LazyImageOrEmojiBody({
         type="button"
         onClick={() => onOpenDetail(message, "image")}
         className="group relative flex min-h-[136px] w-56 cursor-pointer items-center justify-center overflow-hidden rounded-lg border bg-card/90 text-left shadow-xs transition hover:border-primary/50 sm:w-64"
-        title="点击查看原图预览与解码详情"
+        title="查看原图"
       >
         {!hasMediaKey ? (
           <div className="flex flex-col items-center gap-1.5 p-4 text-center text-xs text-muted-foreground">
@@ -269,20 +269,20 @@ function LazyImageOrEmojiBody({
         ) : loading ? (
           <div className="flex flex-col items-center gap-1.5 p-4 text-xs text-muted-foreground">
             <Loader2 className="h-5 w-5 animate-spin" />
-            <span>正在加载本地缩略图...</span>
+            <span>加载图片...</span>
           </div>
         ) : imageUrl && !imageLoadFailed ? (
           <>
             <img
               src={imageUrl}
-              alt={message.text || "聊天图片缩略图"}
+              alt={message.text || "聊天图片"}
               className="max-h-60 w-full object-contain bg-muted/30"
               onError={() => setImageLoadFailed(true)}
             />
             {resolved?.status === "fallback_thumbnail" && (
               <span className="absolute bottom-1.5 left-1.5 inline-flex items-center gap-1 rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white shadow-xs">
                 <AlertTriangle className="h-3 w-3" />
-                <span>缩略图降级</span>
+                <span>缩略图</span>
               </span>
             )}
           </>
@@ -291,19 +291,14 @@ function LazyImageOrEmojiBody({
             <ImageOff className="h-5 w-5 opacity-70" />
             <span className="line-clamp-3">
               {imageLoadFailed
-                ? "本地图片渲染失败（Blob URL 已失效或图片数据损坏）"
+                ? "图片加载失败"
                 : errorMsg ||
                   resolved?.fallback_reason ||
-                  "本地图片缓存缺失（不联网下载）"}
+                  "图片未找到（仅读取本地缓存）"}
             </span>
           </div>
         )}
       </button>
-      {resolved?.status === "fallback_thumbnail" && resolved.fallback_reason && (
-        <div className="max-w-64 text-[11px] text-amber-700 dark:text-amber-300">
-          {resolved.fallback_reason}
-        </div>
-      )}
     </div>
   );
 }

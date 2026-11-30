@@ -24,6 +24,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_shell_status,
             commands::get_default_workspace_dir,
+            commands::get_default_export_dir,
             commands::load_global_config,
             commands::save_global_config,
             commands::discover_setup_accounts,
