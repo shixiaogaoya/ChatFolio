@@ -3,7 +3,7 @@
 
 仅依赖 Python 3 标准库，支持两种模式：
 1. `--repo-only`（接入常规 CI）：
-   - 校验 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`package.json` 版本号三方一致；
+   - 校验根 `Cargo.toml`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`package.json` 版本号四方一致；
    - 复核基础 `src-tauri/tauri.conf.json` 不含硬编码 `externalBin` 或 `createUpdaterArtifacts`；
    - 复核 `THIRD_PARTY_NOTICES.md`、`docs/release.md`、`LICENSE` 存在且无真实 `wxid` / 私钥泄露；
    - 复核 `scripts/ci/ffmpeg-manifest.json` 合法。
@@ -141,7 +141,23 @@ def verify_repo(repo_root: Path, *, tag: str | None = None) -> tuple[list[str], 
     violations: list[str] = []
     versions: dict[str, str] = {}
 
-    # 1. 三方版本号一致性：src-tauri/Cargo.toml、src-tauri/tauri.conf.json、package.json
+    # 1. 四方版本号一致性：Cargo.toml（workspace）、src-tauri/Cargo.toml、src-tauri/tauri.conf.json、package.json
+    root_cargo_toml_path = repo_root / "Cargo.toml"
+    if not root_cargo_toml_path.is_file():
+        violations.append("Cargo.toml: [missing] 文件不存在")
+    else:
+        try:
+            root_cargo_data = tomllib.loads(root_cargo_toml_path.read_text(encoding="utf-8"))
+            ver = root_cargo_data.get("workspace", {}).get("package", {}).get("version")
+            if isinstance(ver, str) and SEMVER_RE.match(ver.strip()):
+                versions["Cargo.toml"] = ver.strip()
+            else:
+                violations.append(
+                    f"Cargo.toml: [version] [workspace.package].version 缺失或格式非法：{ver!r}"
+                )
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            violations.append(f"Cargo.toml: [parse] 解析失败：{exc}")
+
     cargo_toml_path = repo_root / "src-tauri" / "Cargo.toml"
     if not cargo_toml_path.is_file():
         violations.append("src-tauri/Cargo.toml: [missing] 文件不存在")
@@ -197,11 +213,11 @@ def verify_repo(repo_root: Path, *, tag: str | None = None) -> tuple[list[str], 
 
     resolved_version: str | None = None
     unique_versions = set(versions.values())
-    if len(versions) == 3 and len(unique_versions) == 1:
+    if len(versions) == 4 and len(unique_versions) == 1:
         resolved_version = next(iter(unique_versions))
     elif len(unique_versions) > 1:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(versions.items()))
-        violations.append(f"version-mismatch: [version] 三方版本号不一致（{summary}）")
+        violations.append(f"version-mismatch: [version] 四方版本号不一致（{summary}）")
 
     if tag:
         expected = tag.strip().lstrip("v")

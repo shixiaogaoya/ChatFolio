@@ -41,15 +41,17 @@ npx tauri signer generate -w "$HOME\memotrace-release-signing.key"
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥设口令时必填 | 解密私钥所用口令 |
 | `MEMOTRACE_UPDATER_PUBKEY` | 正式签名发版必填 | 与私钥配对的 Base64 minisign 公钥，供构建期叠加注入 `plugins.updater.pubkey` 与编译期环境变量 |
 
-> 未配置上述 Secrets 时，可通过 `workflow_dispatch` + `dry_run: true` 跑通无签名演练打包（仍完整验证 LGPL FFmpeg、NSIS、Portable ZIP、脱敏与 `SHA256SUMS.txt`），但不会开启 `createUpdaterArtifacts` 或生成 `latest.json`。
+> [!NOTE]
+> 未配置上述 Secrets 时，可通过 `workflow_dispatch` + `dry_run: true` 跑通无签名演练打包（仍完整验证 LGPL FFmpeg、NSIS、Portable ZIP、脱敏与 `SHA256SUMS.txt`），但不会开启 `createUpdaterArtifacts` 或生成 `latest.json`。**若只配置了其中一个 Secret，或触发正式 `v*.*.*` tag 发版时缺少任意必填签名 Secret，工作流会主动失败阻断**，避免误发无签名 Release。
 
 ## 4. 发版前本地核验（版本号与红线）
 
-正式打 tag 前，先确保以下三处版本号完全一致（例如 `0.1.0`）：
+正式打 tag 前，先确保以下四处版本号完全一致（例如 `0.1.0`）：
 
-1. `src-tauri/Cargo.toml` 的 `[package].version`
-2. `src-tauri/tauri.conf.json` 的 `"version"`
-3. `package.json` 的 `"version"`
+1. 根 `Cargo.toml` 的 `[workspace.package].version`
+2. `src-tauri/Cargo.toml` 的 `[package].version`
+3. `src-tauri/tauri.conf.json` 的 `"version"`
+4. `package.json` 的 `"version"`
 
 然后在本机运行全量门禁：
 

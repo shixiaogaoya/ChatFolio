@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "memotrace-cli"
-version = "0.1.0-m0"
+version = "0.1.0"
 dependencies = [
  "aes",
  "ecb",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "memotrace-core-crypto"
-version = "0.1.0-m0"
+version = "0.1.0"
 dependencies = [
  "aes",
  "cbc",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "memotrace-core-db"
-version = "0.1.0-m0"
+version = "0.1.0"
 dependencies = [
  "quick-xml 0.37.5",
  "rusqlite",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "memotrace-core-export"
-version = "0.1.0-m0"
+version = "0.1.0"
 dependencies = [
  "memotrace-core-db",
  "memotrace-core-media",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "memotrace-core-key"
-version = "0.1.0-m0"
+version = "0.1.0"
 dependencies = [
  "goblin",
  "memotrace-core-crypto",
@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "memotrace-core-media"
-version = "0.1.0-m0"
+version = "0.1.0"
 dependencies = [
  "aes",
  "cbc",

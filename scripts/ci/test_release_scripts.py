@@ -39,6 +39,10 @@ def _create_minimal_repo(root: Path, *, version: str = "0.1.0") -> None:
     (root / "docs").mkdir(parents=True, exist_ok=True)
     (root / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
 
+    (root / "Cargo.toml").write_text(
+        f'[workspace]\nmembers = ["src-tauri"]\n\n[workspace.package]\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
     (root / "src-tauri" / "Cargo.toml").write_text(
         f'[package]\nname = "memotrace-app"\nversion = "{version}"\n',
         encoding="utf-8",
@@ -280,10 +284,22 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             )
             code, _o, err = _run_main(verifier, ["--repo-root", str(root), "--repo-only"])
             self.assertNotEqual(0, code)
-            self.assertIn("三方版本号不一致", err)
+            self.assertIn("四方版本号不一致", err)
 
             (root / "package.json").write_text(
                 json.dumps({"name": "memotrace-app", "version": "0.1.0"}),
+                encoding="utf-8",
+            )
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["src-tauri"]\n\n[workspace.package]\nversion = "0.1.0-m0"\n',
+                encoding="utf-8",
+            )
+            code_ws, _o_ws, err_ws = _run_main(verifier, ["--repo-root", str(root), "--repo-only"])
+            self.assertNotEqual(0, code_ws)
+            self.assertIn("四方版本号不一致", err_ws)
+
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["src-tauri"]\n\n[workspace.package]\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
             (root / "src-tauri" / "tauri.conf.json").write_text(

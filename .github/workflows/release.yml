@@ -105,8 +105,17 @@ jobs:
           $ErrorActionPreference = "Stop"
           $overlayPath = Join-Path $env:RUNNER_TEMP "release-overlay.json"
           $argsList = @("-B", "scripts/ci/prepare_release_config.py", "--output", $overlayPath)
+          $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:MEMOTRACE_UPDATER_PUBKEY)
+          $hasSigningKey = ($env:HAS_SIGNING_KEY -eq "true")
+          if ($hasPubkey -ne $hasSigningKey) {
+            throw "更新签名 Secrets 配置不完整：MEMOTRACE_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY 必须成对配置（详见 docs/release.md）"
+          }
+          $isSignedRelease = ("${{ steps.meta.outputs.is_tag }}" -eq "true") -and ("${{ steps.meta.outputs.dry_run }}" -ne "true")
+          if ($isSignedRelease -and -not ($hasPubkey -and $hasSigningKey)) {
+            throw "正式 tag 发布必须配置 MEMOTRACE_UPDATER_PUBKEY 与 TAURI_SIGNING_PRIVATE_KEY，禁止生成无签名 Release（仅 workflow_dispatch dry_run 允许无签名演练）"
+          }
           $updaterEnabled = "false"
-          if (-not [string]::IsNullOrWhiteSpace($env:MEMOTRACE_UPDATER_PUBKEY) -and $env:HAS_SIGNING_KEY -eq "true") {
+          if ($hasPubkey -and $hasSigningKey) {
             $endpoint = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
             $argsList += @("--updater-pubkey", $env:MEMOTRACE_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
             $updaterEnabled = "true"
@@ -191,7 +200,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $metaArgs = @("-B", "scripts/ci/generate_release_metadata.py", "--dist-dir", $distDir)
-          if ($destSig -and "${{ steps.overlay.outputs.updater_enabled }}" -eq "true") {
+          if ("${{ steps.overlay.outputs.updater_enabled }}" -eq "true") {
+            if (-not $destSig) {
+              throw "已启用签名更新器，但未找到 NSIS 安装包签名文件 (*.exe.sig)"
+            }
             $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName"
             $metaArgs += @(
               "--nsis-exe", $destNsis,
