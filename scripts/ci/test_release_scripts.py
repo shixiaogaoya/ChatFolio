@@ -447,15 +447,15 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             self.assertIn("forbidden-ext", err)
             self.assertIn("real-wxid", err)
 
-            # 2) 篡改 SHA256SUMS.txt
+            # 2) 篡改 SHA256SUMS.txt（仅翻转首行 64 位十六进制摘要的首字符，绝不触碰文件名）
             dist2 = _build_valid_dist(root, version="0.1.0", include_updater=True)
             sums = dist2 / "SHA256SUMS.txt"
-            sums.write_text(
-                sums.read_text(encoding="utf-8").replace("a", "b", 1)
-                if "a" in sums.read_text(encoding="utf-8")
-                else "0" * 64 + "  ChatFolio_0.1.0_x64-setup.exe\n",
-                encoding="utf-8",
-            )
+            orig_lines = sums.read_text(encoding="utf-8").splitlines(keepends=True)
+            self.assertTrue(orig_lines, "SHA256SUMS.txt 不应为空")
+            first_hex = orig_lines[0][0]
+            tampered_first = ("1" if first_hex.lower() == "0" else "0") + orig_lines[0][1:]
+            orig_lines[0] = tampered_first
+            sums.write_text("".join(orig_lines), encoding="utf-8")
             code2, _o2, err2 = _run_main(
                 verifier, ["--repo-root", str(root), "--dist-dir", str(dist2)]
             )

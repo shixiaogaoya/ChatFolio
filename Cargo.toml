@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MPL-2.0"
 repository = "https://github.com/shixiaogaoya/ChatFolio"
 rust-version = "1.88"
 
@@ -28,17 +28,8 @@ expect_used = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 
-[profile.dev.package.pbkdf2]
-opt-level = 3
+[profile.dev]
+opt-level = 1
 
-[profile.dev.package.sha2]
-opt-level = 3
-
-[profile.dev.package.hmac]
-opt-level = 3
-
-[profile.dev.package.aes]
-opt-level = 3
-
-[profile.dev.package.cbc]
-opt-level = 3
+[profile.dev.package."*"]
+opt-level = 2
