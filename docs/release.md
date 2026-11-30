@@ -42,7 +42,7 @@ npx tauri signer generate -w "$HOME\memotrace-release-signing.key"
 | `MEMOTRACE_UPDATER_PUBKEY` | 正式签名发版必填 | 与私钥配对的 Base64 minisign 公钥，供构建期叠加注入 `plugins.updater.pubkey` 与编译期环境变量 |
 
 > [!NOTE]
-> 未配置上述 Secrets 时，可通过 `workflow_dispatch` + `dry_run: true` 跑通无签名演练打包（仍完整验证 LGPL FFmpeg、NSIS、Portable ZIP、脱敏与 `SHA256SUMS.txt`），但不会开启 `createUpdaterArtifacts` 或生成 `latest.json`。**若只配置了其中一个 Secret，或触发正式 `v*.*.*` tag 发版时缺少任意必填签名 Secret，工作流会主动失败阻断**，避免误发无签名 Release。
+> 未配置上述 Secrets 时，可通过 `workflow_dispatch` + `dry_run: true` 跑通无签名演练打包（仍完整验证 LGPL FFmpeg、NSIS、Portable ZIP、脱敏与 `SHA256SUMS.txt`），也可通过预发布 tag（如 `v0.1.0-rc.1` 或手动指定 `prerelease: true` + `dry_run: false`）在 Releases 页创建带完整安装包的 **Pre-release**（不生成 `latest.json`，不占用 `/releases/latest`）。**若只配置了其中一个 Secret，或发布正式版（非预发布、非 `dry_run`）缺少任意必填签名 Secret，工作流会主动失败阻断**，避免误发无签名正式 Release。
 
 ## 4. 发版前本地核验（版本号与红线）
 
@@ -68,28 +68,26 @@ cargo test --workspace
 cargo run -p memotrace-cli -- doctor
 ```
 
-## 5. 演练（`dry_run`）与正式发布流程
+## 5. 演练（`dry_run`）、预发布与正式发布流程
 
-### 第一步：Actions 手动演练（`dry_run = true`）
+### 第一步：Actions 手动演练或预发布预览（`dry_run` / `v*.*.*-rc.*`）
 
-1. 在 GitHub 仓库打开 `Actions → Release Windows → Run workflow`。
-2. 保持 `dry_run` 为 `true` 并触发运行。
-3. 核对日志中全部步骤绿灯通过（特别是 `Fetch and verify LGPL FFmpeg sidecar` 与 `Verify release bundle integrity and privacy`）。
-4. 下载上传的 Workflow Artifact，在干净 Windows 10/11 实机抽检：
+1. **无 Release 演练（`dry_run = true`）**：在 GitHub 仓库打开 `Actions → Release Windows → Run workflow`，保持 `dry_run` 为 `true` 并触发运行，核对全部步骤绿灯后下载 Workflow Artifact 抽检：
    - NSIS 安装版可正常安装至当前用户目录并启动，留空 `ffmpeg_path` 时设置页显示 `内置 LGPL sidecar`；
    - Portable ZIP 解压后根目录包含 7 项必需文件，双击 `MemoTrace.exe` 后设置页显示 `便携版（数据隔离于程序目录）`，配置落盘在程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%`；
    - 核对便携版下点击更新不会触发自动覆写。
+2. **挂出 Pre-release 供验收**：若希望直接在 Releases 页分发预览包，可推送 `v0.1.0-rc.1` 类预发布 tag（或在 `Run workflow` 将 `dry_run` 设为 `false`、`release_tag` 填 `v0.1.0-rc.1` 并勾选 `prerelease`）。工作流会自动上传安装包、Portable ZIP 与 `SHA256SUMS.txt` 到 **Pre-release**（支持同 tag 重跑幂等覆写资产，不生成 `latest.json`）。
 
-### 第二步：正式打 tag 创建 Draft Release
+### 第二步：正式打 tag 创建签名 Draft Release
 
-演练无误后，创建并推送对应 SemVer tag（需人工明确确认后再推送）：
+演练与预发布验收无误且已配置 3 项 minisign Secrets 后，创建并推送正式 SemVer tag（需人工明确确认后再推送）：
 
 ```powershell
 git tag -a v0.1.0 -m "MemoTrace v0.1.0"
 git push origin v0.1.0
 ```
 
-`Release Windows` 工作流会自动执行完整构建、LGPL 校验、签名生成、产物脱敏与哈希核验，并创建一个 **Draft（草稿）** GitHub Release（绝不未经复核直接公开）。
+`Release Windows` 工作流会自动执行完整构建、LGPL 校验、签名生成、产物脱敏与哈希核验，并创建（或同 tag 幂等覆写）一个 **Draft（草稿）** GitHub Release（绝不未经复核直接公开）。也可通过 `Run workflow`（`dry_run = false`、`prerelease = false`）手动生成同名 Draft Release。
 
 ### 第三步：维护者人工复核后点击 Publish
 

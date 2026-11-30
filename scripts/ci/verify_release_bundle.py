@@ -136,7 +136,12 @@ def _check_forbidden_path_parts(parts: Sequence[str], location: str, violations:
                 violations.append(f"{location}: [forbidden-ext] 禁止包含敏感扩展名 `{ext}`（{part}）")
 
 
-def verify_repo(repo_root: Path, *, tag: str | None = None) -> tuple[list[str], str | None]:
+def verify_repo(
+    repo_root: Path,
+    *,
+    tag: str | None = None,
+    allow_prerelease_tag: bool = False,
+) -> tuple[list[str], str | None]:
     """执行 `--repo-only` 全部检查，返回 `(violations, resolved_version)`。"""
     violations: list[str] = []
     versions: dict[str, str] = {}
@@ -221,10 +226,21 @@ def verify_repo(repo_root: Path, *, tag: str | None = None) -> tuple[list[str], 
 
     if tag:
         expected = tag.strip().lstrip("v")
-        if resolved_version and expected != resolved_version:
+        if not SEMVER_RE.match(expected):
             violations.append(
-                f"tag-mismatch: [version] 发布 tag `{tag}` 与仓库版本 `{resolved_version}` 不一致"
+                f"tag-mismatch: [version] 发布 tag `{tag}` 不是合法 SemVer 格式"
             )
+        elif resolved_version:
+            exact_match = expected == resolved_version
+            prerelease_match = (
+                allow_prerelease_tag
+                and "-" not in resolved_version
+                and expected.startswith(f"{resolved_version}-")
+            )
+            if not (exact_match or prerelease_match):
+                violations.append(
+                    f"tag-mismatch: [version] 发布 tag `{tag}` 与仓库版本 `{resolved_version}` 不一致"
+                )
 
     # 2. 必需公开合规与发版文档存在且无敏感泄露
     required_docs = (
@@ -440,8 +456,13 @@ def verify_dist_dir(
     *,
     tag: str | None = None,
     require_updater: bool = False,
+    allow_prerelease_tag: bool = False,
 ) -> list[str]:
-    violations, resolved_version = verify_repo(repo_root, tag=tag)
+    violations, resolved_version = verify_repo(
+        repo_root,
+        tag=tag,
+        allow_prerelease_tag=allow_prerelease_tag,
+    )
     if not dist_dir.is_dir():
         violations.append(f"{dist_dir}: [missing-dist] 发布目录不存在")
         return violations
@@ -478,7 +499,10 @@ def verify_dist_dir(
             _verify_portable_zip(zpath, violations)
 
     _verify_sha256sums(dist_dir, violations)
-    expected_version = tag.strip().lstrip("v") if tag else resolved_version
+    if allow_prerelease_tag and resolved_version:
+        expected_version = resolved_version
+    else:
+        expected_version = tag.strip().lstrip("v") if tag else resolved_version
     _verify_latest_json(
         dist_dir,
         expected_version=expected_version,
@@ -509,6 +533,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--tag", default=None, help="可选：发布 Git tag（如 v0.1.0）")
     parser.add_argument(
+        "--allow-prerelease-tag",
+        action="store_true",
+        help="允许合法预发布 tag（如 v0.1.0-rc.1）匹配正式仓库版本（如 0.1.0）",
+    )
+    parser.add_argument(
         "--require-updater",
         action="store_true",
         help="在 --dist-dir 模式下强制要求存在合法 latest.json",
@@ -530,10 +559,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.dist_dir.resolve(),
             tag=args.tag,
             require_updater=args.require_updater,
+            allow_prerelease_tag=args.allow_prerelease_tag,
         )
         mode = f"dist-dir ({args.dist_dir})"
     else:
-        violations, _ver = verify_repo(repo_root, tag=args.tag)
+        violations, _ver = verify_repo(
+            repo_root,
+            tag=args.tag,
+            allow_prerelease_tag=args.allow_prerelease_tag,
+        )
         mode = "repo-only"
 
     if violations:
