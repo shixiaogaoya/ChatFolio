@@ -385,6 +385,63 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             self.assertNotEqual(0, code4)
             self.assertIn("missing-target", err4)
 
+    def test_prerelease_tag_matching_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_minimal_repo(root, version="0.1.0")
+            dist = _build_valid_dist(root, version="0.1.0", include_updater=False)
+
+            # 1) 默认模式严格拒绝带预发布后缀的 tag
+            code_strict, _o1, err_strict = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only", "--tag", "v0.1.0-rc.1"]
+            )
+            self.assertNotEqual(0, code_strict)
+            self.assertIn("tag-mismatch", err_strict)
+
+            # 2) 开启 --allow-prerelease-tag 后，v0.1.0-rc.1 在 --repo-only 与 --dist-dir 下均通过
+            code_pre_repo, _o2, err_pre_repo = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(root),
+                    "--repo-only",
+                    "--tag",
+                    "v0.1.0-rc.1",
+                    "--allow-prerelease-tag",
+                ],
+            )
+            self.assertEqual(0, code_pre_repo, msg=err_pre_repo)
+
+            code_pre_dist, _o3, err_pre_dist = _run_main(
+                verifier,
+                [
+                    "--repo-root",
+                    str(root),
+                    "--dist-dir",
+                    str(dist),
+                    "--tag",
+                    "v0.1.0-rc.1",
+                    "--allow-prerelease-tag",
+                ],
+            )
+            self.assertEqual(0, code_pre_dist, msg=err_pre_dist)
+
+            # 3) 即使开启 --allow-prerelease-tag，跨主版本或非 SemVer 连字符后缀仍被拒绝
+            for bad_tag in ("v0.2.0-rc.1", "v0.1.0rc1"):
+                code_bad, _o4, err_bad = _run_main(
+                    verifier,
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--repo-only",
+                        "--tag",
+                        bad_tag,
+                        "--allow-prerelease-tag",
+                    ],
+                )
+                self.assertNotEqual(0, code_bad, msg=f"bad_tag={bad_tag}")
+                self.assertIn("tag-mismatch", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()
