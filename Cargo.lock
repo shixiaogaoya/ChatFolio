@@ -552,7 +552,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chatfolio-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chatfolio-core-crypto",
  "chatfolio-core-db",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "chatfolio-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "chatfolio-core-crypto",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "chatfolio-core-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "cbc",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "chatfolio-core-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quick-xml 0.37.5",
  "rusqlite",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "chatfolio-core-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chatfolio-core-db",
  "chatfolio-core-media",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "chatfolio-core-key"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chatfolio-core-crypto",
  "goblin",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "chatfolio-core-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "cbc",
