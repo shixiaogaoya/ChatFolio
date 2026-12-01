@@ -100,6 +100,7 @@ git push origin v0.1.0
 在 GitHub Releases 草稿页逐项核对后再点击 **Publish release**：
 
 - [ ] 资产包含 NSIS `.exe`、`.exe.sig`、Portable `.zip`、`latest.json` 与 `SHA256SUMS.txt`；
+- [ ] 发布说明注明 ChatFolio 自有代码采用 MPL-2.0，并提供与安装版和便携版构建提交对应、接收者可访问的 **Source code** 下载入口。
 - [ ] 本地下载 `SHA256SUMS.txt` 抽检关键文件哈希一致；
 - [ ] `latest.json` 中 `version`、`platforms.windows-x86_64.url`（HTTPS）与签名字段正确，且无任何隐私文本；
 - [ ] 发布说明清晰列出已知限制与真机实测范围，提醒用户仅限本人合法权限数据使用。

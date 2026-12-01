@@ -6,10 +6,11 @@
 
 ## 1. ChatFolio（语册）主项目
 
-- **许可证**：MIT License（完整文本见 [LICENSE](./LICENSE)）
+- **自有代码许可证**：MPL-2.0（完整文本见 [LICENSE](./LICENSE)）
 - **版权声明**：
   - `Copyright (c) 2026 ChatFolio Contributors`
-- **说明**：本项目基于 Tauri v2 + Rust + React 从零独立实现，仅用于用户本地只读备份、浏览与离线导出本人拥有合法权限的微信 PC 4.x 聊天记录。感谢原 `LC044/WeChatMsg` 项目（SiYuan）在早期理念与格式探索上的启发。
+- **对应源码**：从 [GitHub Releases](https://github.com/shixiaogaoya/ChatFolio/releases) 打开与你下载的二进制相同版本的发行页，获取该版本的 **Source code**。
+- **项目沿革**：见 [NOTICE.md](./NOTICE.md)。
 
 ---
 

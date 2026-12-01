@@ -7,7 +7,7 @@
 <p align="center">
   <strong>在 Windows 上只读备份微信 PC 4.x 聊天记录，离线浏览、检索并装订归档。</strong>
   <br>
-  基于 Tauri v2 + Rust 从零独立实现 · 核心层零联网 · 源目录严格只读 · MIT 开源
+  基于 Tauri v2 + Rust · 核心层零联网 · 源目录严格只读 · MPL-2.0
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
   <a href="https://github.com/shixiaogaoya/ChatFolio/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/shixiaogaoya/ChatFolio/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-2563EB?style=flat-square" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Rust-C96442?style=flat-square" alt="Tauri v2 + Rust">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MPL--2.0-64748B?style=flat-square" alt="Mozilla Public License 2.0"></a>
 </p>
 
 <p align="center">
@@ -189,8 +189,16 @@ npm run tauri dev
   </picture>
 </a>
 
-## 免责声明、许可与致谢
+## 使用说明、开源许可与致谢
 
-- **合规使用声明**：ChatFolio（语册）仅作为用户个人数据的本地离线备份与格式整理工具，请仅处理你本人拥有合法访问权限的聊天记录与媒体文件，切勿用于任何未经授权的数据采集或隐私侵犯用途。
-- **开源许可**：本项目采用 [MIT 许可证](LICENSE) 开源；静态编入的 Skype SILK v3 SDK 遵循 BSD-3-Clause，随包分发的裁剪版 FFmpeg 遵循 LGPL-2.1-or-later，详见证明文档 [NOTICE.md](NOTICE.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- **社区致谢**：感谢原留痕项目 [`LC044/WeChatMsg`](https://github.com/LC044/WeChatMsg)（SiYuan）在早期理念与探索上的启发，以及所有公开分享微信 PC 4.x 存储与媒体格式研究资料的社区贡献者。
+### 使用说明
+
+请仅处理你有权访问和备份的聊天记录与媒体文件，并妥善保管解密副本与导出文件。分享导出内容前，请留意其中涉及他人的个人信息。软件按现状提供，担保与责任条款见 [LICENSE](LICENSE)。
+
+### 开源许可
+
+ChatFolio 自有代码采用 [Mozilla Public License 2.0（MPL-2.0）](LICENSE)。第三方代码、资源与随包组件适用各自的许可，详见 [第三方组件声明](THIRD_PARTY_NOTICES.md)。
+
+### 项目沿革与致谢
+
+旧版 [MemoTrace](https://github.com/shixiaogaoya/MemoTrace) 源自 [WeChatMsg（留痕）](https://github.com/LC044/WeChatMsg)。ChatFolio 延续这一项目方向，以 Tauri v2、Rust 和 React 重新实现面向微信 PC 4.x 的本地聊天归档工具。感谢原作者 SiYuan、各代项目的贡献者，以及公开分享微信存储和媒体格式研究资料的社区成员。更多说明见 [NOTICE.md](NOTICE.md)。
