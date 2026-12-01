@@ -75,7 +75,7 @@ jobs:
             else
               rust_re='^(Cargo\.(toml|lock)|crates/|src-tauri/|\.github/workflows/ci\.yml|scripts/ci/)'
               frontend_re='^(src/|public/|package(-lock)?\.json|index\.html|vite\.config\.ts|tsconfig.*\.json|components\.json|\.github/workflows/ci\.yml)'
-              bundle_extra_re='^(LICENSE|THIRD_PARTY_NOTICES\.md)$'
+              bundle_extra_re='^(LICENSE|THIRD_PARTY_NOTICES\.md|docs/release-notes/)'
               if printf '%s\n' "$files" | grep -Eq "$rust_re"; then
                 run_rust=true
               fi
@@ -451,6 +451,16 @@ jobs:
             if (-not $destSig) {
               throw "已启用签名更新器，但未找到 NSIS 安装包签名文件 (*.exe.sig)"
             }
+            $updaterFullNotes = Join-Path $env:RUNNER_TEMP "updater-release-notes.md"
+            $updaterSummaryNotes = Join-Path $env:RUNNER_TEMP "updater-summary-notes.txt"
+            & python -B scripts/ci/generate_release_notes.py `
+              --tag "v$version" `
+              --repo "${{ github.repository }}" `
+              --signature-status "signed" `
+              --out $updaterFullNotes `
+              --updater-notes-out $updaterSummaryNotes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
             $baseUrl = "https://github.com/${{ github.repository }}/releases/download/v$version"
             $metaArgs += @(
               "--signed",
@@ -458,6 +468,7 @@ jobs:
               "--sig-file", $destSig,
               "--version", $version,
               "--download-base-url", $baseUrl,
+              "--notes-file", $updaterSummaryNotes,
               "--require-updater"
             )
           }

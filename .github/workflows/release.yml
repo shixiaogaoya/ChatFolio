@@ -18,6 +18,10 @@ on:
         description: "标记为 Pre-release（当 tag 含 -rc/-beta 等后缀时自动开启）"
         type: boolean
         default: false
+      draft:
+        description: "创建为草稿（Draft）供人工复核后再发布；默认关闭（正式版直接自动发布）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -33,6 +37,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Resolve and validate release metadata
         id: meta
@@ -89,6 +95,13 @@ jobs:
           if [[ "$tag_has_prerelease" == "true" || "$dispatch_prerelease" == "true" ]]; then
             is_prerelease="true"
           fi
+          is_draft="false"
+          if [[ "$event_name" == "workflow_dispatch" ]]; then
+            raw_draft="${{ inputs.draft }}"
+            if [[ "${raw_draft,,}" == "true" ]]; then
+              is_draft="true"
+            fi
+          fi
           should_publish="false"
           if [[ "$dry_run" != "true" ]]; then
             should_publish="true"
@@ -106,6 +119,7 @@ jobs:
             echo "is_tag=${is_tag}"
             echo "dry_run=${dry_run}"
             echo "is_prerelease=${is_prerelease}"
+            echo "is_draft=${is_draft}"
             echo "should_publish_release=${should_publish}"
           } >> "$GITHUB_OUTPUT"
 
@@ -196,6 +210,7 @@ jobs:
           tag="${{ steps.meta.outputs.tag_name }}"
           is_tag="${{ steps.meta.outputs.is_tag }}"
           is_prerelease="${{ steps.meta.outputs.is_prerelease }}"
+          is_draft="${{ steps.meta.outputs.is_draft }}"
           sig_status="${{ steps.verify.outputs.signature_status }}"
           publish_dir="${{ steps.verify.outputs.publish_dir }}"
           mapfile -t files < <(find "$publish_dir" -maxdepth 1 -type f | sort)
@@ -203,6 +218,19 @@ jobs:
             echo "ERROR: 发布目录为空，没有可上传的 Release 资产：${publish_dir}" >&2
             exit 1
           fi
+
+          notes_file="${{ runner.temp }}/release-notes.md"
+          notes_args=(
+            -B scripts/ci/generate_release_notes.py
+            --tag "$tag"
+            --repo "${{ github.repository }}"
+            --signature-status "$sig_status"
+            --out "$notes_file"
+          )
+          if [[ "$is_prerelease" == "true" ]]; then
+            notes_args+=(--prerelease)
+          fi
+          python3 "${notes_args[@]}"
 
           if [[ "$is_prerelease" == "true" ]]; then
             title="ChatFolio ${tag} (Pre-release)"
@@ -212,20 +240,27 @@ jobs:
 
           if gh release view "$tag" --json id >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
-            edit_args=(release edit "$tag" --title "$title")
+            edit_args=(release edit "$tag" --title "$title" --notes-file "$notes_file")
+            if [[ "$is_tag" != "true" ]]; then
+              edit_args+=(--target "${{ github.sha }}")
+            fi
             if [[ "$is_prerelease" == "true" ]]; then
               edit_args+=(--prerelease)
+            elif [[ "$is_draft" != "true" ]]; then
+              current_is_draft=$(gh release view "$tag" --json isDraft -q .isDraft)
+              if [[ "$current_is_draft" == "true" ]]; then
+                edit_args+=(--draft=false)
+              fi
             fi
             gh "${edit_args[@]}"
           else
-            create_args=(release create "$tag" "${files[@]}" --title "$title" --generate-notes)
+            create_args=(release create "$tag" "${files[@]}" --title "$title" --notes-file "$notes_file")
             if [[ "$is_tag" != "true" ]]; then
               create_args+=(--target "${{ github.sha }}")
             fi
             if [[ "$is_prerelease" == "true" ]]; then
-              pre_notes="预发布预览构建（签名状态：${sig_status}，仅供实机体验与验收；不占用 /releases/latest 正式更新端点）。"
-              create_args+=(--prerelease --notes "$pre_notes")
-            else
+              create_args+=(--prerelease)
+            elif [[ "$is_draft" == "true" ]]; then
               create_args+=(--draft)
             fi
             gh "${create_args[@]}"

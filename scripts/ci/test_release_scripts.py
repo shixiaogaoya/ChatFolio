@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_portable_zip as portable_builder  # noqa: E402
 import generate_release_metadata as meta_gen  # noqa: E402
+import generate_release_notes as notes_gen  # noqa: E402
 import prepare_release_config as cfg_prep  # noqa: E402
 import verify_release_bundle as verifier  # noqa: E402
 import wait_ci_bundle as ci_waiter  # noqa: E402
@@ -869,6 +870,9 @@ class WorkflowStructureTests(unittest.TestCase):
             "cargo nextest run --workspace",
             "fetch_ffmpeg.py --verify-lgpl",
             "npx tauri build --bundles nsis",
+            "generate_release_notes.py",
+            "--notes-file",
+            "docs/release-notes/",
             "retention-days: 30",
             "chatfolio-windows-${{ github.sha }}",
             "github.event_name == 'push' && github.ref == 'refs/heads/main'",
@@ -882,25 +886,156 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertNotIn("pull_request", bundle_section)
         self.assertIn('RUSTFLAGS: "-C linker=lld-link"', bundle_section)
 
-        # release.yml: Ubuntu runner、actions:read、仅等 CI + 下载 + 复验 + 发布，不编译也不含 FFmpeg 下载
+        # release.yml: Ubuntu runner、actions:read、仅等 CI + 下载 + 复验 + 自动生成说明与发布
         for required in (
             "runs-on: ubuntu-latest",
             "actions: read",
             "contents: write",
+            "fetch-depth: 0",
             "dry_run:",
             "release_tag:",
             "prerelease:",
+            "draft:",
             "wait_ci_bundle.py",
             "actions/download-artifact@v8",
             "run-id: ${{ steps.wait_ci.outputs.ci_run_id }}",
             "verify_release_bundle.py",
             "--require-signed --require-updater",
+            "generate_release_notes.py",
+            "--notes-file",
+            "--draft=false",
             "chatfolio-windows-${{ github.sha }}",
         ):
             self.assertIn(required, rel_text, msg=f"release.yml 缺少关键配置：{required}")
 
         for forbidden in ("tauri build", "cargo clippy", "cargo test", "fetch_ffmpeg.py"):
             self.assertNotIn(forbidden, rel_text, msg=f"release.yml 不应包含编译或 FFmpeg 拉取步骤：{forbidden}")
+
+
+class GenerateReleaseNotesTests(unittest.TestCase):
+    def test_prefers_manual_notes_and_appends_standard_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes_dir = root / "docs" / "release-notes"
+            notes_dir.mkdir(parents=True, exist_ok=True)
+            (notes_dir / "v0.1.0.md").write_text(
+                "# ChatFolio v0.1.0\n\n## 核心功能\n\n- 支持 [本地浏览](docs/architecture.md) 与归档。\n",
+                encoding="utf-8",
+            )
+            out_md = root / "out" / "release.md"
+            out_summary = root / "out" / "updater.txt"
+
+            code, _, err = _run_main(
+                notes_gen,
+                [
+                    "--tag",
+                    "v0.1.0",
+                    "--repo",
+                    "shixiaogaoya/ChatFolio",
+                    "--repo-root",
+                    str(root),
+                    "--notes-dir",
+                    str(notes_dir),
+                    "--prev-tag",
+                    "v0.1.0-rc.2",
+                    "--signature-status",
+                    "signed",
+                    "--out",
+                    str(out_md),
+                    "--updater-notes-out",
+                    str(out_summary),
+                ],
+            )
+            self.assertEqual(code, 0, msg=err)
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("## 核心功能", md_text)
+            self.assertNotIn("# ChatFolio v0.1.0\n", md_text)
+            self.assertIn("MPL-2.0", md_text)
+            self.assertIn("Source code (zip)", md_text)
+            self.assertIn("SHA256SUMS.txt", md_text)
+            self.assertIn("https://github.com/shixiaogaoya/ChatFolio/compare/v0.1.0-rc.2...v0.1.0", md_text)
+
+            summary_text = out_summary.read_text(encoding="utf-8").strip()
+            self.assertIn("ChatFolio v0.1.0 更新内容：", summary_text)
+            self.assertIn("支持 本地浏览 与归档。", summary_text)
+            self.assertNotIn("docs/architecture.md", summary_text)
+            self.assertLessEqual(len(summary_text), notes_gen.DEFAULT_MAX_UPDATER_CHARS)
+
+    def test_auto_groups_commits_and_filters_noise_when_manual_notes_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commits_file = root / "commits.txt"
+            commits_file.write_text(
+                "\n".join(
+                    [
+                        "1111111\tMerge branch 'origin/main'",
+                        "2222222\t[ImgBot] Optimize images",
+                        "3333333\tfeat(viewer): 新增图片灯箱缩放",
+                        "4444444\tfix(export): 修复时间区间过滤",
+                        "5555555\tperf(ci): 精简加密依赖优化",
+                        "6666666\tdocs(readme): 更新使用说明",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            out_md = root / "release.md"
+            code, _, err = _run_main(
+                notes_gen,
+                [
+                    "--tag",
+                    "v0.2.0-rc.1",
+                    "--repo",
+                    "shixiaogaoya/ChatFolio",
+                    "--repo-root",
+                    str(root),
+                    "--commits-file",
+                    str(commits_file),
+                    "--prerelease",
+                    "--signature-status",
+                    "unsigned",
+                    "--out",
+                    str(out_md),
+                ],
+            )
+            self.assertEqual(code, 0, msg=err)
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("预发布体验版本", md_text)
+            self.assertIn("签名状态：`unsigned`", md_text)
+            self.assertIn("### ✨ 新功能", md_text)
+            self.assertIn("### 🐛 问题修复", md_text)
+            self.assertIn("### ⚡ 性能与优化", md_text)
+            self.assertIn("### 📝 文档与工程", md_text)
+            self.assertNotIn("Merge branch", md_text)
+            self.assertNotIn("ImgBot", md_text)
+
+    def test_rejects_private_key_or_real_wxid_in_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes_dir = root / "docs" / "release-notes"
+            notes_dir.mkdir(parents=True, exist_ok=True)
+            (notes_dir / "v0.1.0.md").write_text(
+                "测试泄露 wxid_k9m2p4q8r1s5\n",
+                encoding="utf-8",
+            )
+            out_md = root / "release.md"
+            code, _, err = _run_main(
+                notes_gen,
+                [
+                    "--tag",
+                    "v0.1.0",
+                    "--repo",
+                    "shixiaogaoya/ChatFolio",
+                    "--repo-root",
+                    str(root),
+                    "--notes-dir",
+                    str(notes_dir),
+                    "--out",
+                    str(out_md),
+                ],
+            )
+            self.assertNotEqual(code, 0)
+            self.assertIn("wxid", err)
+            self.assertFalse(out_md.exists())
 
 
 if __name__ == "__main__":

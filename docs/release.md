@@ -84,23 +84,24 @@ cargo run -p chatfolio-cli -- doctor
    - 核对便携版下点击更新不会触发自动覆写。
 3. **挂出 Pre-release 供验收**：待对应提交的 `ci.yml` 完成后，对同一提交推送 `v0.1.0-rc.1` 类预发布 tag（或在 `Run workflow` 将 `dry_run` 设为 `false`、`release_tag` 填 `v0.1.0-rc.1` 并勾选 `prerelease`）。`release.yml` 会直接下载对应 `<sha>` 的产物并上传至 **Pre-release**（支持同 tag 重跑幂等覆写资产，不发布 `latest.json`）。
 
-### 第二步：正式打 tag 秒级复验并创建 Draft Release
+### 第二步：准备版本说明并触发自动发布
 
-演练与预发布验收无误且已在对应 `main` 提交的 `bundle-windows` 生成已签名产物（`signature_status = "signed"`）后，对已通过 CI 的同一提交创建并推送正式 SemVer tag（需人工明确确认后再推送，tag 版本须与仓库包版本一致）：
+1. **编写发布说明（推荐）**：在发版前于 `docs/release-notes/<tag>.md`（例如 [v0.1.0.md](./release-notes/v0.1.0.md)）编写本次更新内容；若未提供该文件，`scripts/ci/generate_release_notes.py` 会自动按 `feat` / `fix` / `perf` / `docs` 分组汇总上一个 tag 至今的提交记录。无论是否手写主体，脚本都会自动追加下载形态对比、`MPL-2.0` 与本页 **Source code** 指引、使用边界与 `Full Changelog`，并在构建期同步写入 `latest.json` 更新弹窗摘要。
+2. **正式打 tag 自动发布**：演练与预发布验收无误且对应 `main` 提交的 `bundle-windows` 已产出已签名产物（`signature_status = "signed"`）后，对同一提交创建并推送正式 SemVer tag（需人工明确确认后再推送，tag 版本须与仓库包版本一致）：
 
 ```powershell
 git tag -a v0.1.0 -m "ChatFolio v0.1.0"
 git push origin v0.1.0
 ```
 
-`Release Windows` 工作流会校验 tag 与包版本一致、等待/确认 `ci.yml` 的 `rust-windows` 与 `bundle-windows` 为 `success`、下载 `chatfolio-windows-<sha>` 并二次复验 `SHA256SUMS.txt`、隐私与签名元数据（发现 `unsigned` 立即阻断），随后在 1–2 分钟内创建（或同 tag 幂等覆写）一个 **Draft（草稿）** GitHub Release。也可通过 `Run workflow`（`dry_run = false`、`prerelease = false`）手动生成同名 Draft Release。
+`Release Windows` 工作流会校验 tag 与包版本一致、等待/确认 `ci.yml` 的 `rust-windows` 与 `bundle-windows` 为 `success`、下载 `chatfolio-windows-<sha>` 并二次复验 `SHA256SUMS.txt`、隐私与签名元数据（发现 `unsigned` 立即阻断），随后在 1–2 分钟内**自动生成中文发布说明并直接正式发布**（同 tag 重跑支持幂等覆写资产与更新说明）。
+- 如需先挂出 **Draft（草稿）** 供人工复核，可通过 GitHub 页面 `Actions → Release Windows → Run workflow` 将 `dry_run` 设为 `false` 并勾选 `draft: true`；复核完毕后手动发布，或对同一 tag 再次运行 `draft: false` 即可自动转正发布。
 
-### 第三步：维护者人工复核后点击 Publish
+### 第三步：发布后抽检清单
 
-在 GitHub Releases 草稿页逐项核对后再点击 **Publish release**：
+正式 Release 发布后建议顺手抽检以下项目：
 
-- [ ] 资产包含 NSIS `.exe`、`.exe.sig`、Portable `.zip`、`latest.json` 与 `SHA256SUMS.txt`；
-- [ ] 发布说明注明 ChatFolio 自有代码采用 MPL-2.0，并提供与安装版和便携版构建提交对应、接收者可访问的 **Source code** 下载入口。
+- [ ] 资产包含 NSIS `.exe`、`.exe.sig`、Portable `.zip`、`latest.json`、`SHA256SUMS.txt` 与对应 `Source code`；
+- [ ] 发布说明主体、`MPL-2.0` 许可及 **Source code** 提示、使用边界与 `Full Changelog` 完整显示且无任何隐私文本；
 - [ ] 本地下载 `SHA256SUMS.txt` 抽检关键文件哈希一致；
-- [ ] `latest.json` 中 `version`、`platforms.windows-x86_64.url`（HTTPS）与签名字段正确，且无任何隐私文本；
-- [ ] 发布说明清晰列出已知限制与真机实测范围，提醒用户仅限本人合法权限数据使用。
+- [ ] `latest.json` 中 `version`、`notes`、`platforms.windows-x86_64.url`（HTTPS）与签名字段正确。
