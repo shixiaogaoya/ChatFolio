@@ -1,8 +1,8 @@
 //! 导出媒体资产去重存储（`assets/<sha256>.<ext>`）、路径重叠校验与懒解码调度。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,13 +13,17 @@ use chatfolio_core_media::{
     V2ImageKeySpec, WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat,
     decode_silk_bytes_to_wav_bytes, decode_wxam_bytes_to_file, decrypt_emoticon_bytes,
     decrypt_v1_xor_bytes, decrypt_v2_bytes, detect_plaintext_image_format,
-    find_kvcomm_statistic_files, resolve_and_verify_emoticon_key, resolve_and_verify_v2_key,
+    effective_wxam_output_format, find_kvcomm_statistic_files,
+    resolve_and_verify_emoticon_key_with_fallback, resolve_and_verify_v2_key,
     verify_emoticon_key_with_sample, verify_v2_key_with_sample,
 };
 use sha2::{Digest, Sha256};
 
 use crate::error::ExportError;
-use crate::model::{ExportAccountSource, ExportMediaRef, MediaExportOptions};
+use crate::model::{
+    ExportAccountSource, ExportForwardedItem, ExportMediaRef, ExportMediaStatus,
+    ExportMessageKind, MediaExportOptions,
+};
 
 static ASSET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_WARNINGS: usize = 64;
@@ -75,6 +79,21 @@ pub fn validate_export_output_dir(
     Ok(norm_out)
 }
 
+/// 单资产写入预算判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreAssetOutcome {
+    /// 成功落盘或命中同内容哈希去重（去重命中不重复扣减总预算）。
+    Stored { rel_path: String, deduplicated: bool },
+    /// 单个文件大小超出 `max_single_file_bytes` 阈值。
+    ExceededSingleFileLimit { byte_len: u64, limit: u64 },
+    /// 新增写入后累计媒体体积将超出 `max_total_media_bytes` 总预算。
+    ExceededTotalBudget {
+        byte_len: u64,
+        current_bytes: u64,
+        budget: u64,
+    },
+}
+
 /// 跨账号、跨会话按内容 `SHA-256` 去重的离线导出媒体资产存储（`<output_dir>/assets/<sha256>.<ext>`）。
 #[derive(Debug, Clone)]
 pub struct ExportAssetStore {
@@ -83,19 +102,41 @@ pub struct ExportAssetStore {
     assets_written: usize,
     assets_deduplicated: usize,
     asset_bytes: u64,
+    max_single_file_bytes: Option<u64>,
+    max_total_media_bytes: Option<u64>,
+    budget_skipped_count: usize,
 }
 
 impl ExportAssetStore {
-    /// 创建绑定到 `<output_dir>/assets/` 的内容寻址媒体存储（按需惰性创建目录）。
+    /// 创建绑定到 `<output_dir>/assets/` 的内容寻址媒体存储（按需惰性创建目录，不限制体积）。
     #[must_use]
     pub fn new(output_dir: &Path) -> Self {
+        Self::with_limits(output_dir, None, None)
+    }
+
+    /// 创建带单文件阈值与总资产体积预算的 [`ExportAssetStore`]。
+    #[must_use]
+    pub fn with_limits(
+        output_dir: &Path,
+        max_single_file_bytes: Option<u64>,
+        max_total_media_bytes: Option<u64>,
+    ) -> Self {
         Self {
             assets_dir: output_dir.join("assets"),
             hash_index: HashMap::new(),
             assets_written: 0,
             assets_deduplicated: 0,
             asset_bytes: 0,
+            max_single_file_bytes,
+            max_total_media_bytes,
+            budget_skipped_count: 0,
         }
+    }
+
+    /// 返回因超出单文件阈值或总预算而被跳过的媒体条目数。
+    #[must_use]
+    pub const fn budget_skipped_count(&self) -> usize {
+        self.budget_skipped_count
     }
 
     /// 返回 `<output_dir>/assets/` 目录路径。
@@ -122,31 +163,68 @@ impl ExportAssetStore {
         self.asset_bytes
     }
 
-    /// 计算输入字节的小写 `SHA-256` 摘要。
-    #[must_use]
-    pub fn sha256_hex(bytes: &[u8]) -> String {
+    /// 计算字节数组的小写 `SHA-256` 摘要。
+    fn format_sha256_digest(digest: &[u8]) -> String {
         const LUT: &[u8; 16] = b"0123456789abcdef";
-        let digest = Sha256::digest(bytes);
         let mut out = String::with_capacity(64);
-        for &b in &digest {
+        for &b in digest {
             out.push(char::from(LUT[usize::from(b >> 4)]));
             out.push(char::from(LUT[usize::from(b & 0x0F)]));
         }
         out
     }
 
-    /// 按内容 `SHA-256` 去重并原子写入 `assets/<sha256>.<ext>`，返回 `(相对路径, 是否命中去重)`。
-    pub fn store_bytes(&mut self, bytes: &[u8], ext: &str) -> Result<(String, bool), ExportError> {
+    /// 计算输入字节的小写 `SHA-256` 摘要。
+    #[must_use]
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        Self::format_sha256_digest(&digest)
+    }
+
+    fn streaming_sha256_file(path: &Path) -> Result<String, ExportError> {
+        let mut file = File::open(path)
+            .map_err(|err| ExportError::io(format!("流式读取待导出资产 {}", path.display()), &err))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|err| {
+                ExportError::io(format!("流式计算待导出资产哈希 {}", path.display()), &err)
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(Self::format_sha256_digest(&hasher.finalize()))
+    }
+
+    /// 按内容 `SHA-256` 去重并校验体积预算后原子写入 `assets/<sha256>.<ext>`。
+    pub fn store_bytes_checked(
+        &mut self,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<StoreAssetOutcome, ExportError> {
         if bytes.is_empty() {
             return Err(ExportError::InvalidArgument(
                 "不允许写入空媒体字节流".to_owned(),
             ));
         }
 
+        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if let Some(limit) = self.max_single_file_bytes
+            && byte_len > limit
+        {
+            self.budget_skipped_count += 1;
+            return Ok(StoreAssetOutcome::ExceededSingleFileLimit { byte_len, limit });
+        }
+
         let hash = Self::sha256_hex(bytes);
         if let Some(existing) = self.hash_index.get(&hash) {
             self.assets_deduplicated += 1;
-            return Ok((existing.clone(), true));
+            return Ok(StoreAssetOutcome::Stored {
+                rel_path: existing.clone(),
+                deduplicated: true,
+            });
         }
 
         let clean_ext = sanitize_ext(ext);
@@ -157,30 +235,143 @@ impl ExportAssetStore {
         if fs::metadata(&target).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
             self.hash_index.insert(hash, rel_path.clone());
             self.assets_deduplicated += 1;
-            return Ok((rel_path, true));
+            return Ok(StoreAssetOutcome::Stored {
+                rel_path,
+                deduplicated: true,
+            });
+        }
+
+        if let Some(budget) = self.max_total_media_bytes
+            && self.asset_bytes.saturating_add(byte_len) > budget
+        {
+            self.budget_skipped_count += 1;
+            return Ok(StoreAssetOutcome::ExceededTotalBudget {
+                byte_len,
+                current_bytes: self.asset_bytes,
+                budget,
+            });
         }
 
         write_bytes_atomic(&target, bytes)?;
         self.hash_index.insert(hash, rel_path.clone());
         self.assets_written += 1;
-        self.asset_bytes = self
-            .asset_bytes
-            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        Ok((rel_path, false))
+        self.asset_bytes = self.asset_bytes.saturating_add(byte_len);
+        Ok(StoreAssetOutcome::Stored {
+            rel_path,
+            deduplicated: false,
+        })
     }
 
-    /// 读取本地已解码文件并按内容 `SHA-256` 去重写入 `assets/`。
+    /// 流式读取本地文件按内容 `SHA-256` 去重并校验体积预算后原子写入 `assets/`。
+    pub fn store_file_checked(
+        &mut self,
+        path: &Path,
+        ext_override: Option<&str>,
+    ) -> Result<StoreAssetOutcome, ExportError> {
+        let meta = fs::metadata(path)
+            .map_err(|err| ExportError::io(format!("读取待导出资产元信息 {}", path.display()), &err))?;
+        let byte_len = meta.len();
+        if byte_len == 0 {
+            return Err(ExportError::InvalidArgument(
+                "不允许写入空媒体字节流".to_owned(),
+            ));
+        }
+        if let Some(limit) = self.max_single_file_bytes
+            && byte_len > limit
+        {
+            self.budget_skipped_count += 1;
+            return Ok(StoreAssetOutcome::ExceededSingleFileLimit { byte_len, limit });
+        }
+
+        let hash = Self::streaming_sha256_file(path)?;
+        if let Some(existing) = self.hash_index.get(&hash) {
+            self.assets_deduplicated += 1;
+            return Ok(StoreAssetOutcome::Stored {
+                rel_path: existing.clone(),
+                deduplicated: true,
+            });
+        }
+
+        let ext = ext_override
+            .or_else(|| path.extension().and_then(|s| s.to_str()))
+            .unwrap_or("bin");
+        let clean_ext = sanitize_ext(ext);
+        let file_name = format!("{hash}.{clean_ext}");
+        let rel_path = format!("assets/{file_name}");
+        let target = self.assets_dir.join(&file_name);
+
+        if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            self.hash_index.insert(hash, rel_path.clone());
+            self.assets_deduplicated += 1;
+            return Ok(StoreAssetOutcome::Stored {
+                rel_path,
+                deduplicated: true,
+            });
+        }
+
+        if let Some(budget) = self.max_total_media_bytes
+            && self.asset_bytes.saturating_add(byte_len) > budget
+        {
+            self.budget_skipped_count += 1;
+            return Ok(StoreAssetOutcome::ExceededTotalBudget {
+                byte_len,
+                current_bytes: self.asset_bytes,
+                budget,
+            });
+        }
+
+        copy_file_streaming_atomic(path, &target)?;
+        self.hash_index.insert(hash, rel_path.clone());
+        self.assets_written += 1;
+        self.asset_bytes = self.asset_bytes.saturating_add(byte_len);
+        Ok(StoreAssetOutcome::Stored {
+            rel_path,
+            deduplicated: false,
+        })
+    }
+
+    /// 按内容 `SHA-256` 去重并原子写入 `assets/<sha256>.<ext>`，返回 `(相对路径, 是否命中去重)`。
+    pub fn store_bytes(&mut self, bytes: &[u8], ext: &str) -> Result<(String, bool), ExportError> {
+        match self.store_bytes_checked(bytes, ext)? {
+            StoreAssetOutcome::Stored {
+                rel_path,
+                deduplicated,
+            } => Ok((rel_path, deduplicated)),
+            StoreAssetOutcome::ExceededSingleFileLimit { byte_len, limit } => Err(
+                ExportError::InvalidArgument(format!("单资产体积 {byte_len} 超过上限 {limit}")),
+            ),
+            StoreAssetOutcome::ExceededTotalBudget {
+                byte_len,
+                current_bytes,
+                budget,
+            } => Err(ExportError::InvalidArgument(format!(
+                "新增资产 {byte_len} 加上已写入 {current_bytes} 将超出总预算 {budget}"
+            ))),
+        }
+    }
+
+    /// 读取本地文件并按内容 `SHA-256` 去重写入 `assets/`。
     pub fn store_file(
         &mut self,
         path: &Path,
         ext_override: Option<&str>,
     ) -> Result<(String, bool), ExportError> {
-        let bytes = fs::read(path)
-            .map_err(|err| ExportError::io(format!("读取待导出资产 {}", path.display()), &err))?;
-        let ext = ext_override
-            .or_else(|| path.extension().and_then(|s| s.to_str()))
-            .unwrap_or("bin");
-        self.store_bytes(&bytes, ext)
+        match self.store_file_checked(path, ext_override)? {
+            StoreAssetOutcome::Stored {
+                rel_path,
+                deduplicated,
+            } => Ok((rel_path, deduplicated)),
+            StoreAssetOutcome::ExceededSingleFileLimit { byte_len, limit } => Err(
+                ExportError::InvalidArgument(format!("单资产体积 {byte_len} 超过上限 {limit}")),
+            ),
+            StoreAssetOutcome::ExceededTotalBudget {
+                byte_len,
+                current_bytes,
+                budget,
+            } => Err(ExportError::InvalidArgument(format!(
+                "新增资产 {byte_len} 加上已写入 {current_bytes} 将超出总预算 {budget}"
+            ))),
+        }
     }
 }
 
@@ -270,8 +461,15 @@ impl<'a> AccountMediaResolver<'a> {
         let resolved = match self.source.db.read_head_image(sender_id) {
             Ok(Some(entry)) if !entry.bytes.is_empty() => {
                 if let Some(fmt) = detect_plaintext_image_format(&entry.bytes) {
-                    match store.store_bytes(&entry.bytes, fmt.extension()) {
-                        Ok((rel, _)) => Some(rel),
+                    match store.store_bytes_checked(&entry.bytes, fmt.extension()) {
+                        Ok(StoreAssetOutcome::Stored { rel_path, .. }) => Some(rel_path),
+                        Ok(skipped) => {
+                            self.push_warning(format!(
+                                "跳过头像资产（{sender_id}）：{}",
+                                format_budget_skip_reason(&skipped)
+                            ));
+                            None
+                        }
                         Err(err) => {
                             self.push_warning(format!("写入头像资产失败（{sender_id}）：{err}"));
                             None
@@ -353,22 +551,132 @@ impl<'a> AccountMediaResolver<'a> {
                 )
             }
             ParsedContent::Video { md5, .. } => {
-                if !options.include_images {
-                    return Some(ExportMediaRef::skipped("已关闭图片/缩略图导出"));
+                if !options.include_images && !options.include_videos {
+                    return Some(ExportMediaRef::skipped("已关闭视频与缩略图导出"));
                 }
-                self.resolve_video_thumbnail(store, md5.as_deref())
+                self.resolve_video_media(store, md5.as_deref(), Some(rich.record.timestamp), options)
+            }
+            ParsedContent::File { file_name, md5, .. } => {
+                if !options.include_files {
+                    return Some(ExportMediaRef::skipped("已关闭文件附件导出"));
+                }
+                self.resolve_file_attachment(
+                    store,
+                    md5.as_deref(),
+                    Some(file_name.as_str()),
+                    Some(rich.record.timestamp),
+                )
             }
             _ => return None,
         };
 
         match media_ref.status {
-            crate::model::ExportMediaStatus::Decoded => self.decoded_media += 1,
-            crate::model::ExportMediaStatus::FallbackThumbnail => self.fallback_media += 1,
-            crate::model::ExportMediaStatus::Missing => self.missing_media += 1,
-            crate::model::ExportMediaStatus::Skipped => {}
+            ExportMediaStatus::Decoded => self.decoded_media += 1,
+            ExportMediaStatus::FallbackThumbnail => self.fallback_media += 1,
+            ExportMediaStatus::Missing => self.missing_media += 1,
+            ExportMediaStatus::Skipped => {}
         }
 
         Some(media_ref)
+    }
+
+    /// 递归解析并导出合并转发子条目关联的本地媒体或文件附件，并诚实累计解码/降级/缺失计数。
+    pub fn resolve_forwarded_items_media(
+        &mut self,
+        store: &mut ExportAssetStore,
+        session_id: &str,
+        timestamp: i64,
+        items: &mut [ExportForwardedItem],
+        options: MediaExportOptions,
+    ) {
+        self.resolve_forwarded_items_recursive(store, session_id, timestamp, items, options, 0);
+    }
+
+    fn resolve_forwarded_items_recursive(
+        &mut self,
+        store: &mut ExportAssetStore,
+        session_id: &str,
+        timestamp: i64,
+        items: &mut [ExportForwardedItem],
+        options: MediaExportOptions,
+        depth: usize,
+    ) {
+        const MAX_FORWARD_MEDIA_DEPTH: usize = 8;
+        if depth >= MAX_FORWARD_MEDIA_DEPTH {
+            return;
+        }
+        for item in items {
+            let resolved = self.resolve_single_forwarded_item(store, session_id, timestamp, item, options);
+            if let Some(media_ref) = resolved {
+                match media_ref.status {
+                    ExportMediaStatus::Decoded => self.decoded_media += 1,
+                    ExportMediaStatus::FallbackThumbnail => self.fallback_media += 1,
+                    ExportMediaStatus::Missing => self.missing_media += 1,
+                    ExportMediaStatus::Skipped => {}
+                }
+                item.media = Some(media_ref);
+            }
+            if !item.children.is_empty() {
+                self.resolve_forwarded_items_recursive(
+                    store,
+                    session_id,
+                    timestamp,
+                    &mut item.children,
+                    options,
+                    depth + 1,
+                );
+            }
+        }
+    }
+
+    fn resolve_single_forwarded_item(
+        &mut self,
+        store: &mut ExportAssetStore,
+        session_id: &str,
+        timestamp: i64,
+        item: &ExportForwardedItem,
+        options: MediaExportOptions,
+    ) -> Option<ExportMediaRef> {
+        let md5_or_thumb = item.media_md5.as_deref().or(item.thumb_md5.as_deref());
+        match item.kind {
+            ExportMessageKind::Image => {
+                let md5 = md5_or_thumb?;
+                if !options.include_images {
+                    return Some(ExportMediaRef::skipped("已关闭图片导出"));
+                }
+                Some(self.resolve_image(store, session_id, Some(md5), None, Some(timestamp)))
+            }
+            ExportMessageKind::Emoji => {
+                let md5 = item.media_md5.as_deref()?;
+                if !options.include_emojis {
+                    return Some(ExportMediaRef::skipped("已关闭本地表情导出"));
+                }
+                Some(self.resolve_emoji(store, session_id, Some(md5), None, Some(timestamp)))
+            }
+            ExportMessageKind::Video => {
+                let md5 = item.media_md5.as_deref()?;
+                if !options.include_images && !options.include_videos {
+                    return Some(ExportMediaRef::skipped("已关闭视频与缩略图导出"));
+                }
+                Some(self.resolve_video_media(store, Some(md5), Some(timestamp), options))
+            }
+            ExportMessageKind::File => {
+                let name = item.summary.trim();
+                if item.media_md5.is_none() && name.is_empty() {
+                    return None;
+                }
+                if !options.include_files {
+                    return Some(ExportMediaRef::skipped("已关闭文件附件导出"));
+                }
+                Some(self.resolve_file_attachment(
+                    store,
+                    item.media_md5.as_deref(),
+                    (!name.is_empty()).then_some(name),
+                    Some(timestamp),
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn resolve_image(
@@ -435,30 +743,159 @@ impl<'a> AccountMediaResolver<'a> {
         ExportMediaRef::missing("本地未找到该表情的离线缓存文件（纯离线只读，不请求微信 CDN）")
     }
 
-    fn resolve_video_thumbnail(
+    fn resolve_video_media(
         &mut self,
         store: &mut ExportAssetStore,
         md5: Option<&str>,
+        timestamp: Option<i64>,
+        options: MediaExportOptions,
     ) -> ExportMediaRef {
-        let Some(clean_md5) = normalize_optional_hex(md5) else {
-            return ExportMediaRef::missing("视频消息缺少 MD5，未找到本地缩略图");
-        };
-        let thumb_path = match self.source.db.probe_local_thumbnail_by_md5(&clean_md5) {
-            Ok(p) => p,
+        let clean_md5 = normalize_optional_hex(md5);
+        let (video_opt, mut thumb_opt) = match self
+            .source
+            .db
+            .probe_local_video_candidates(clean_md5.as_deref(), timestamp)
+        {
+            Ok(pair) => pair,
             Err(err) => {
-                self.push_warning(format!("探测视频缩略图失败（{clean_md5}）：{err}"));
-                None
+                self.push_warning(format!("探测本地视频候选失败：{err}"));
+                (None, None)
             }
         };
-        if let Some(path) = thumb_path {
-            return self.decode_fallback_thumbnail_file(
-                store,
-                &path,
-                false,
-                "视频文件不直接内嵌播放，已附带本地缩略图".to_owned(),
-            );
+
+        let mut skipped_reason: Option<String> = None;
+        if options.include_videos
+            && let Some(video_path) = video_opt
+        {
+            let ext = video_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mp4");
+            let mime = infer_video_mime(ext).to_owned();
+            match store.store_file_checked(&video_path, Some(ext)) {
+                Ok(StoreAssetOutcome::Stored { rel_path, .. }) => {
+                    let poster = if options.include_images {
+                        self.resolve_video_poster_path(store, clean_md5.as_deref(), thumb_opt.as_deref())
+                    } else {
+                        None
+                    };
+                    return ExportMediaRef::decoded(rel_path, mime).with_poster(poster);
+                }
+                Ok(skipped) => {
+                    let reason = format_budget_skip_reason(&skipped);
+                    self.push_warning(reason.clone());
+                    skipped_reason = Some(reason);
+                }
+                Err(err) => {
+                    self.push_warning(format!("写入视频资产失败（{}）：{err}", video_path.display()));
+                }
+            }
         }
-        ExportMediaRef::missing("本地未找到该视频的缩略图或媒体文件")
+
+        if !options.include_images {
+            if let Some(reason) = skipped_reason {
+                return ExportMediaRef::skipped(reason);
+            }
+            return ExportMediaRef::missing("未在本地找到该视频文件（已关闭缩略图导出）");
+        }
+
+        if thumb_opt.is_none()
+            && let Some(md5_hex) = clean_md5.as_deref()
+        {
+            match self.source.db.probe_local_thumbnail_by_md5(md5_hex) {
+                Ok(p) => thumb_opt = p,
+                Err(err) => {
+                    self.push_warning(format!("探测视频缩略图失败（{md5_hex}）：{err}"));
+                }
+            }
+        }
+
+        if let Some(path) = thumb_opt {
+            let reason = if let Some(budget_reason) = skipped_reason {
+                format!("{budget_reason}，已回退展示缩略图")
+            } else if options.include_videos {
+                "本地未找到视频源文件或读取失败，已回退展示缩略图".to_owned()
+            } else {
+                "视频文件不直接内嵌播放，已附带本地缩略图".to_owned()
+            };
+            return self.decode_fallback_thumbnail_file(store, &path, false, reason);
+        }
+        if let Some(reason) = skipped_reason {
+            return ExportMediaRef::skipped(reason);
+        }
+        ExportMediaRef::missing("本地未找到该视频的媒体文件与缩略图")
+    }
+
+    fn resolve_video_poster_path(
+        &mut self,
+        store: &mut ExportAssetStore,
+        clean_md5: Option<&str>,
+        initial_thumb: Option<&Path>,
+    ) -> Option<String> {
+        let mut owned_thumb: Option<PathBuf> = initial_thumb.map(Path::to_path_buf);
+        if owned_thumb.is_none()
+            && let Some(md5_hex) = clean_md5
+            && let Ok(probed) = self.source.db.probe_local_thumbnail_by_md5(md5_hex)
+        {
+            owned_thumb = probed;
+        }
+        let thumb_path = owned_thumb?;
+        let poster_ref = self.decode_fallback_thumbnail_file(
+            store,
+            &thumb_path,
+            false,
+            "视频封面缩略图".to_owned(),
+        );
+        poster_ref.asset_path
+    }
+
+    fn resolve_file_attachment(
+        &mut self,
+        store: &mut ExportAssetStore,
+        md5: Option<&str>,
+        file_name: Option<&str>,
+        timestamp: Option<i64>,
+    ) -> ExportMediaRef {
+        let probed = match self
+            .source
+            .db
+            .probe_local_file_attachment(md5, file_name, timestamp)
+        {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                return ExportMediaRef::missing("本地未找到该文件附件（绝不联网下载）");
+            }
+            Err(err) => {
+                let reason = format!("探测本地文件附件失败：{err}");
+                self.push_warning(reason.clone());
+                return ExportMediaRef::missing(reason);
+            }
+        };
+
+        let ext = probed
+            .extension()
+            .and_then(|s| s.to_str())
+            .or_else(|| {
+                file_name
+                    .and_then(|n| Path::new(n).extension())
+                    .and_then(|s| s.to_str())
+            })
+            .unwrap_or("bin");
+        let mime = infer_attachment_mime(ext).to_owned();
+
+        match store.store_file_checked(&probed, Some(ext)) {
+            Ok(StoreAssetOutcome::Stored { rel_path, .. }) => ExportMediaRef::decoded(rel_path, mime),
+            Ok(skipped) => {
+                let reason = format_budget_skip_reason(&skipped);
+                self.push_warning(reason.clone());
+                ExportMediaRef::skipped(reason)
+            }
+            Err(err) => {
+                let reason = format!("写入文件附件资产失败（{}）：{err}", probed.display());
+                self.push_warning(reason.clone());
+                ExportMediaRef::missing(reason)
+            }
+        }
     }
 
     fn resolve_voice(
@@ -485,8 +922,15 @@ impl<'a> AccountMediaResolver<'a> {
 
         let raw_hash = AccountMediaCache::sha256_hex(&silk_bytes);
         if let Some(hit) = self.source.media_cache.lookup_cached(&raw_hash, "wav") {
-            return match store.store_file(&hit, Some("wav")) {
-                Ok((rel, _)) => ExportMediaRef::decoded(rel, "audio/wav"),
+            return match store.store_file_checked(&hit, Some("wav")) {
+                Ok(StoreAssetOutcome::Stored { rel_path, .. }) => {
+                    ExportMediaRef::decoded(rel_path, "audio/wav")
+                }
+                Ok(skipped) => {
+                    let reason = format_budget_skip_reason(&skipped);
+                    self.push_warning(reason.clone());
+                    ExportMediaRef::skipped(reason)
+                }
                 Err(err) => {
                     let reason = format!("写入语音 WAV 资产失败：{err}");
                     self.push_warning(reason.clone());
@@ -507,8 +951,15 @@ impl<'a> AccountMediaResolver<'a> {
         };
 
         match wav_bytes_res {
-            Ok(wav_bytes) => match store.store_bytes(&wav_bytes, "wav") {
-                Ok((rel, _)) => ExportMediaRef::decoded(rel, "audio/wav"),
+            Ok(wav_bytes) => match store.store_bytes_checked(&wav_bytes, "wav") {
+                Ok(StoreAssetOutcome::Stored { rel_path, .. }) => {
+                    ExportMediaRef::decoded(rel_path, "audio/wav")
+                }
+                Ok(skipped) => {
+                    let reason = format_budget_skip_reason(&skipped);
+                    self.push_warning(reason.clone());
+                    ExportMediaRef::skipped(reason)
+                }
                 Err(err) => {
                     let reason = format!("写入语音 WAV 资产失败：{err}");
                     self.push_warning(reason.clone());
@@ -697,14 +1148,27 @@ impl<'a> AccountMediaResolver<'a> {
             }
         };
 
-        let wxam_opts = WxamDecodeOptions {
-            ffmpeg_path: self.source.ffmpeg_path.clone(),
-            thumbnail_path: fallback_thumb.map(Path::to_path_buf),
-            output_format: WxamOutputFormat::Jpeg,
+        let wxam_opts = if is_emoji {
+            WxamDecodeOptions::for_emoji(
+                self.source.ffmpeg_path.clone(),
+                fallback_thumb.map(Path::to_path_buf),
+            )
+        } else {
+            WxamDecodeOptions {
+                ffmpeg_path: self.source.ffmpeg_path.clone(),
+                thumbnail_path: fallback_thumb.map(Path::to_path_buf),
+                output_format: WxamOutputFormat::Jpeg,
+                animated_output_format: None,
+                max_frames: None,
+            }
         };
 
         match self.decode_and_store_image_bytes(store, &raw, is_emoji, &wxam_opts) {
             Ok((rel, mime)) => ExportMediaRef::decoded(rel, mime),
+            Err(DecodeOrFallback::Skipped(reason)) => {
+                self.push_warning(reason.clone());
+                ExportMediaRef::skipped(reason)
+            }
             Err(DecodeOrFallback::Fallback {
                 thumbnail_path,
                 reason,
@@ -748,10 +1212,20 @@ impl<'a> AccountMediaResolver<'a> {
             ffmpeg_path: self.source.ffmpeg_path.clone(),
             thumbnail_path: None,
             output_format: WxamOutputFormat::Jpeg,
+            animated_output_format: if is_emoji {
+                Some(WxamOutputFormat::Gif)
+            } else {
+                None
+            },
+            max_frames: if is_emoji { Some(300) } else { None },
         };
 
         match self.decode_and_store_image_bytes(store, &raw, is_emoji, &no_recurse_opts) {
             Ok((rel, mime)) => ExportMediaRef::fallback(Some(rel), Some(mime), reason),
+            Err(DecodeOrFallback::Skipped(skip_reason)) => {
+                self.push_warning(skip_reason.clone());
+                ExportMediaRef::skipped(skip_reason)
+            }
             Err(_) => ExportMediaRef::fallback(None, None, reason),
         }
     }
@@ -767,10 +1241,7 @@ impl<'a> AccountMediaResolver<'a> {
         if let Some((cached_path, ext)) =
             lookup_cached_image_path(&self.source.media_cache, &raw_hash, wxam_opts)
         {
-            let (rel, _) = store
-                .store_file(&cached_path, Some(ext))
-                .map_err(|err| DecodeOrFallback::Error(err.to_string()))?;
-            return Ok((rel, mime_for_ext(ext).to_owned()));
+            return store_file_for_export(store, &cached_path, ext);
         }
 
         let v2_key = if raw.starts_with(V2_HEADER_PREFIX) {
@@ -811,10 +1282,7 @@ impl<'a> AccountMediaResolver<'a> {
                         .extension()
                         .and_then(|s| s.to_str())
                         .unwrap_or("jpg");
-                    let (rel, _) = store
-                        .store_file(path, Some(ext))
-                        .map_err(|err| DecodeOrFallback::Error(err.to_string()))?;
-                    Ok((rel, mime_for_ext(ext).to_owned()))
+                    store_file_for_export(store, path, ext)
                 }
                 Ok(DecodeOutcome::FallbackThumbnail {
                     thumbnail_path,
@@ -871,7 +1339,8 @@ impl<'a> AccountMediaResolver<'a> {
         }
         let wxid = self.source.wxid.clone();
         let kvcomm = self.resolve_kvcomm_dir().map(Path::to_path_buf);
-        if let Ok(verified) = resolve_and_verify_emoticon_key(kvcomm.as_deref(), Some(&wxid), sample)
+        if let Ok((verified, _src)) =
+            resolve_and_verify_emoticon_key_with_fallback(kvcomm.as_deref(), Some(&wxid), None, sample)
         {
             self.verified_emoticon_key = Some(verified.clone());
             return Some(verified);
@@ -963,11 +1432,7 @@ fn decode_in_memory_and_store(
         && let Some(fmt) = detect_plaintext_image_format(raw)
         && fmt != DetectedImageFormat::Wxam
     {
-        let ext = fmt.extension();
-        let (rel, _) = store
-            .store_bytes(raw, ext)
-            .map_err(|err| DecodeOrFallback::Error(err.to_string()))?;
-        return Ok((rel, mime_for_ext(ext).to_owned()));
+        return store_bytes_for_export(store, raw, fmt.extension());
     }
 
     let (plain, fallback_ext): (Vec<u8>, Option<&'static str>) =
@@ -1008,10 +1473,7 @@ fn decode_in_memory_and_store(
         .map(DetectedImageFormat::extension)
         .or(fallback_ext)
         .ok_or_else(|| DecodeOrFallback::Error("解密后媒体未命中有效图像魔数头".to_owned()))?;
-    let (rel, _) = store
-        .store_bytes(&plain, ext)
-        .map_err(|err| DecodeOrFallback::Error(err.to_string()))?;
-    Ok((rel, mime_for_ext(ext).to_owned()))
+    store_bytes_for_export(store, &plain, ext)
 }
 
 enum DecodeOrFallback {
@@ -1019,7 +1481,71 @@ enum DecodeOrFallback {
         thumbnail_path: Option<String>,
         reason: String,
     },
+    Skipped(String),
     Error(String),
+}
+
+fn store_file_for_export(
+    store: &mut ExportAssetStore,
+    path: &Path,
+    ext: &str,
+) -> Result<(String, String), DecodeOrFallback> {
+    match store.store_file_checked(path, Some(ext)) {
+        Ok(StoreAssetOutcome::Stored { rel_path, .. }) => {
+            Ok((rel_path, mime_for_ext(ext).to_owned()))
+        }
+        Ok(skipped) => Err(DecodeOrFallback::Skipped(format_budget_skip_reason(&skipped))),
+        Err(err) => Err(DecodeOrFallback::Error(err.to_string())),
+    }
+}
+
+fn store_bytes_for_export(
+    store: &mut ExportAssetStore,
+    bytes: &[u8],
+    ext: &str,
+) -> Result<(String, String), DecodeOrFallback> {
+    match store.store_bytes_checked(bytes, ext) {
+        Ok(StoreAssetOutcome::Stored { rel_path, .. }) => {
+            Ok((rel_path, mime_for_ext(ext).to_owned()))
+        }
+        Ok(skipped) => Err(DecodeOrFallback::Skipped(format_budget_skip_reason(&skipped))),
+        Err(err) => Err(DecodeOrFallback::Error(err.to_string())),
+    }
+}
+
+fn format_budget_skip_reason(outcome: &StoreAssetOutcome) -> String {
+    match outcome {
+        StoreAssetOutcome::Stored { .. } => String::new(),
+        StoreAssetOutcome::ExceededSingleFileLimit { byte_len, limit } => format!(
+            "单文件体积 {} 超过上限 {}，已跳过导出写入",
+            format_bytes_human(*byte_len),
+            format_bytes_human(*limit)
+        ),
+        StoreAssetOutcome::ExceededTotalBudget {
+            byte_len,
+            current_bytes,
+            budget,
+        } => format!(
+            "新增媒体 {} 加上已导出 {} 将超出总媒体预算 {}，已跳过导出写入",
+            format_bytes_human(*byte_len),
+            format_bytes_human(*current_bytes),
+            format_bytes_human(*budget)
+        ),
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    #[expect(clippy::cast_precision_loss, reason = "预算告警展示字节规模无需精确小数")]
+    let b = bytes as f64;
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn decode_wxam_into_store(
@@ -1027,7 +1553,8 @@ fn decode_wxam_into_store(
     wxam_bytes: &[u8],
     wxam_opts: &WxamDecodeOptions,
 ) -> Result<(String, String), DecodeOrFallback> {
-    let ext = wxam_opts.output_format.extension();
+    let effective_fmt = effective_wxam_output_format(wxam_bytes, wxam_opts);
+    let ext = effective_fmt.extension();
     let seq = ASSET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_out = store
@@ -1039,16 +1566,31 @@ fn decode_wxam_into_store(
 
     match outcome {
         DecodeOutcome::Decoded { .. } => {
-            let store_res = store.store_file(&tmp_out, Some(ext));
+            let store_res = store_file_for_export(store, &tmp_out, ext);
             let _ = fs::remove_file(&tmp_out);
-            let (rel, _) = store_res.map_err(|err| DecodeOrFallback::Error(err.to_string()))?;
-            Ok((rel, mime_for_ext(ext).to_owned()))
+            store_res
         }
         DecodeOutcome::FallbackThumbnail {
             thumbnail_path,
             reason,
         } => {
             let _ = fs::remove_file(&tmp_out);
+            if effective_fmt == WxamOutputFormat::Webp {
+                let mut gif_opts = wxam_opts.clone();
+                gif_opts.animated_output_format = Some(WxamOutputFormat::Gif);
+                let gif_seq = ASSET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_gif = store
+                    .assets_dir()
+                    .join(format!(".wxam_export_{pid}_{gif_seq}.gif"));
+                if let Ok(DecodeOutcome::Decoded { .. }) =
+                    decode_wxam_bytes_to_file(wxam_bytes, &tmp_gif, &gif_opts)
+                {
+                    let gif_res = store_file_for_export(store, &tmp_gif, "gif");
+                    let _ = fs::remove_file(&tmp_gif);
+                    return gif_res;
+                }
+                let _ = fs::remove_file(&tmp_gif);
+            }
             Err(DecodeOrFallback::Fallback {
                 thumbnail_path,
                 reason,
@@ -1062,11 +1604,16 @@ fn lookup_cached_image_path(
     raw_hash: &str,
     wxam_opts: &WxamDecodeOptions,
 ) -> Option<(PathBuf, &'static str)> {
+    if let Some(anim_ext) = wxam_opts.animated_output_format.map(WxamOutputFormat::extension)
+        && let Some(hit) = cache.lookup_cached(raw_hash, anim_ext)
+    {
+        return Some((hit, anim_ext));
+    }
     let wxam_ext = wxam_opts.output_format.extension();
     if let Some(hit) = cache.lookup_cached(raw_hash, wxam_ext) {
         return Some((hit, wxam_ext));
     }
-    for ext in ["jpg", "png", "gif", "webp", "bmp"] {
+    for ext in ["gif", "webp", "jpg", "png", "bmp"] {
         if let Some(hit) = cache.lookup_cached(raw_hash, ext) {
             return Some((hit, ext));
         }
@@ -1075,13 +1622,50 @@ fn lookup_cached_image_path(
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {
-    match ext {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+fn infer_video_mime(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        _ => "video/mp4",
+    }
+}
+
+fn infer_attachment_mime(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "mp4" | "m4v" => "video/mp4",
         _ => "application/octet-stream",
     }
 }
@@ -1413,7 +1997,7 @@ fn probe_local_voice_file(
     None
 }
 
-pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), ExportError> {
+fn open_exclusive_temp_file(target: &Path) -> Result<(PathBuf, File), ExportError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|err| ExportError::io(format!("创建导出目录 {}", parent.display()), &err))?;
@@ -1427,15 +2011,11 @@ pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), Expo
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |d| d.as_nanos());
 
-    let mut tmp_pair = None;
     for _ in 0..64_u8 {
         let seq = ASSET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.{nanos}.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(file) => {
-                tmp_pair = Some((candidate, file));
-                break;
-            }
+            Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => {
                 return Err(ExportError::io(
@@ -1446,12 +2026,65 @@ pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), Expo
         }
     }
 
-    let Some((tmp_path, mut tmp_file)) = tmp_pair else {
-        return Err(ExportError::Io {
-            context: format!("排他创建临时文件 {}", target.display()),
-            message: "重试分配唯一临时文件名次数耗尽".to_owned(),
-        });
-    };
+    Err(ExportError::Io {
+        context: format!("排他创建临时文件 {}", target.display()),
+        message: "重试分配唯一临时文件名次数耗尽".to_owned(),
+    })
+}
+
+pub(crate) fn copy_file_streaming_atomic(src: &Path, target: &Path) -> Result<(), ExportError> {
+    let mut reader = File::open(src)
+        .map_err(|err| ExportError::io(format!("只读打开待导出源文件 {}", src.display()), &err))?;
+    let (tmp_path, mut tmp_file) = open_exclusive_temp_file(target)?;
+
+    let mut buf = vec![0_u8; 65_536];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(err) = tmp_file.write_all(&buf[..n]) {
+                    drop(tmp_file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(ExportError::io(
+                        format!("写入临时文件 {}", tmp_path.display()),
+                        &err,
+                    ));
+                }
+            }
+            Err(err) => {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ExportError::io(
+                    format!("流式读取源文件 {}", src.display()),
+                    &err,
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = tmp_file.sync_all() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ExportError::io(
+            format!("同步临时文件 {}", tmp_path.display()),
+            &err,
+        ));
+    }
+    drop(tmp_file);
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ExportError::io(
+            format!("原子重命名至 {}", target.display()),
+            &err,
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), ExportError> {
+    let (tmp_path, mut tmp_file) = open_exclusive_temp_file(target)?;
 
     if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
         drop(tmp_file);

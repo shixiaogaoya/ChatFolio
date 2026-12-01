@@ -1167,3 +1167,372 @@ fn cli_export_rejects_blank_session_and_inspect_db_restores_wxid() {
         "workspace-only inspect-db must preserve self=true: {inspect_text}"
     );
 }
+
+fn build_synthetic_pe64_with_version(rdata_payload: &[u8], major: u16, minor: u16, build: u16, rev: u16) -> Vec<u8> {
+    const PE_OFFSET: u32 = 0x80;
+    const FILE_HDR_OFFSET: usize = PE_OFFSET as usize + 4;
+    const OPT_HDR_OFFSET: usize = FILE_HDR_OFFSET + 20;
+    const OPT_HDR_SIZE: u16 = 0xf0;
+    const SEC0_OFFSET: usize = OPT_HDR_OFFSET + OPT_HDR_SIZE as usize;
+    const SEC1_OFFSET: usize = SEC0_OFFSET + 40;
+    const RAW0_OFFSET: u32 = 0x400;
+
+    let mut rsrc_payload = Vec::with_capacity(80);
+    rsrc_payload.extend_from_slice(b"\x00\x00VS_VERSION_INFO\x00\x00");
+    rsrc_payload.extend_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+    rsrc_payload.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+    let ver_high = (u32::from(major) << 16) | u32::from(minor);
+    let ver_low = (u32::from(build) << 16) | u32::from(rev);
+    rsrc_payload.extend_from_slice(&ver_high.to_le_bytes());
+    rsrc_payload.extend_from_slice(&ver_low.to_le_bytes());
+    rsrc_payload.extend_from_slice(&ver_high.to_le_bytes());
+    rsrc_payload.extend_from_slice(&ver_low.to_le_bytes());
+    rsrc_payload.resize(rsrc_payload.len() + 36, 0);
+
+    let rdata_size = rdata_payload.len().max(0x40);
+    let raw1_offset_usize = RAW0_OFFSET as usize + ((rdata_size + 0x1ff) & !0x1ff);
+    let rsrc_size = rsrc_payload.len().max(0x40);
+    let mut img = vec![0_u8; raw1_offset_usize + rsrc_size];
+
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3c..0x40].copy_from_slice(&PE_OFFSET.to_le_bytes());
+    img[PE_OFFSET as usize..PE_OFFSET as usize + 4].copy_from_slice(b"PE\0\0");
+    img[FILE_HDR_OFFSET..FILE_HDR_OFFSET + 2].copy_from_slice(&0x8664_u16.to_le_bytes());
+    img[FILE_HDR_OFFSET + 2..FILE_HDR_OFFSET + 4].copy_from_slice(&2_u16.to_le_bytes());
+    img[FILE_HDR_OFFSET + 16..FILE_HDR_OFFSET + 18].copy_from_slice(&OPT_HDR_SIZE.to_le_bytes());
+    img[FILE_HDR_OFFSET + 18..FILE_HDR_OFFSET + 20].copy_from_slice(&0x2022_u16.to_le_bytes());
+    img[OPT_HDR_OFFSET..OPT_HDR_OFFSET + 2].copy_from_slice(&0x020b_u16.to_le_bytes());
+    img[OPT_HDR_OFFSET + 32..OPT_HDR_OFFSET + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 36..OPT_HDR_OFFSET + 40].copy_from_slice(&0x200_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 56..OPT_HDR_OFFSET + 60].copy_from_slice(&0x4000_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 60..OPT_HDR_OFFSET + 64].copy_from_slice(&RAW0_OFFSET.to_le_bytes());
+    img[OPT_HDR_OFFSET + 92..OPT_HDR_OFFSET + 96].copy_from_slice(&16_u32.to_le_bytes());
+
+    let rdata_len_u32 = u32::try_from(rdata_size).unwrap_or(0x40);
+    img[SEC0_OFFSET..SEC0_OFFSET + 6].copy_from_slice(b".rdata");
+    img[SEC0_OFFSET + 8..SEC0_OFFSET + 12].copy_from_slice(&rdata_len_u32.to_le_bytes());
+    img[SEC0_OFFSET + 12..SEC0_OFFSET + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+    img[SEC0_OFFSET + 16..SEC0_OFFSET + 20].copy_from_slice(&rdata_len_u32.to_le_bytes());
+    img[SEC0_OFFSET + 20..SEC0_OFFSET + 24].copy_from_slice(&RAW0_OFFSET.to_le_bytes());
+    img[SEC0_OFFSET + 36..SEC0_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+    let raw1_u32 = u32::try_from(raw1_offset_usize).unwrap_or(0x600);
+    let rsrc_len_u32 = u32::try_from(rsrc_size).unwrap_or(0x40);
+    img[SEC1_OFFSET..SEC1_OFFSET + 5].copy_from_slice(b".rsrc");
+    img[SEC1_OFFSET + 8..SEC1_OFFSET + 12].copy_from_slice(&rsrc_len_u32.to_le_bytes());
+    img[SEC1_OFFSET + 12..SEC1_OFFSET + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+    img[SEC1_OFFSET + 16..SEC1_OFFSET + 20].copy_from_slice(&rsrc_len_u32.to_le_bytes());
+    img[SEC1_OFFSET + 20..SEC1_OFFSET + 24].copy_from_slice(&raw1_u32.to_le_bytes());
+    img[SEC1_OFFSET + 36..SEC1_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+    img[RAW0_OFFSET as usize..RAW0_OFFSET as usize + rdata_payload.len()]
+        .copy_from_slice(rdata_payload);
+    img[raw1_offset_usize..raw1_offset_usize + rsrc_payload.len()].copy_from_slice(&rsrc_payload);
+    img
+}
+
+#[test]
+fn cli_doctor_json_and_rules_probe_redact_paths() {
+    let tmp = must_ok(TempDir::new(), "创建 doctor 规则测试目录");
+    let ws_dir = tmp.path().join("ws_secret_owner");
+    must_ok(fs::create_dir_all(ws_dir.join("key-rules")), "创建 key-rules 目录");
+    must_ok(
+        fs::write(
+            ws_dir.join("key-rules/01-custom.json"),
+            r#"{
+                "schema_version": 1,
+                "pack_id": "cli-test-pack",
+                "pe_rules": [{
+                    "name": "cli_test_anchor",
+                    "section_name": ".rdata",
+                    "pattern_ascii": "com.Tencent.WCDB.Config.Cipher"
+                }]
+            }"#,
+        ),
+        "写入合法规则包",
+    );
+    must_ok(
+        fs::write(ws_dir.join("key-rules/99-broken.json"), "{ not-json"),
+        "写入损坏规则包",
+    );
+
+    let pe_dir = tmp.path().join("secret_pe_holder");
+    must_ok(fs::create_dir_all(&pe_dir), "创建 PE 测试目录");
+    let pe_path = pe_dir.join("Weixin.dll");
+    let pe_bytes = build_synthetic_pe64_with_version(
+        b"com.Tencent.WCDB.Config.Cipher\0PRAGMA cipher_page_size = 4096;\0",
+        4,
+        2,
+        1,
+        18,
+    );
+    must_ok(fs::write(&pe_path, pe_bytes), "写入合成 PE");
+
+    let doc_out = run_cli(&[
+        "doctor",
+        "--workspace",
+        ws_dir.to_string_lossy().as_ref(),
+        "--weixin-dll",
+        pe_path.to_string_lossy().as_ref(),
+        "--json",
+    ]);
+    assert!(doc_out.status.success(), "{}", combined_output(&doc_out));
+    let json_text = combined_output(&doc_out);
+    assert!(json_text.contains("\"4.2.1.18\""), "{json_text}");
+    assert!(json_text.contains("\"cli-test-pack\""), "{json_text}");
+    assert!(json_text.contains("99-broken.json"), "{json_text}");
+    assert!(
+        !json_text.contains("secret_pe_holder") && !json_text.contains("ws_secret_owner"),
+        "doctor --json 绝不能回显本地目录路径: {json_text}"
+    );
+
+    let bad_rules = tmp.path().join("explicit_bad.json");
+    must_ok(
+        fs::write(&bad_rules, r#"{"schema_version":9,"pack_id":"bad"}"#),
+        "写入非法规则文件",
+    );
+    let bad_doc = run_cli(&[
+        "doctor",
+        "--rules",
+        bad_rules.to_string_lossy().as_ref(),
+        "--json",
+    ]);
+    assert!(!bad_doc.status.success());
+    assert!(combined_output(&bad_doc).contains("INVALID_RULE_PACK"));
+
+    let bad_scan = run_cli(&[
+        "scan-key",
+        "--db-storage",
+        tmp.path().to_string_lossy().as_ref(),
+        "--rules",
+        bad_rules.to_string_lossy().as_ref(),
+    ]);
+    assert!(!bad_scan.status.success());
+    assert!(combined_output(&bad_scan).contains("INVALID_RULE_PACK"));
+}
+
+#[test]
+fn cli_import_plaintext_roundtrips_inspect_db_and_rejects_encrypted_or_overlap() {
+    let tmp = must_ok(TempDir::new(), "创建 CLI 明文直导测试目录");
+    let synth_root = tmp.path().join("synth_seed");
+    let synth = must_ok(
+        chatfolio_core_db::synthetic::generate_synthetic_account(&synth_root),
+        "生成合成明文数据库目录",
+    );
+
+    let target_ws = tmp.path().join("target_ws");
+    let target_ws_s = target_ws.to_string_lossy().into_owned();
+    let import_res = run_cli(&[
+        "import-plaintext",
+        "--source",
+        synth.decrypted_db_dir.to_string_lossy().as_ref(),
+        "--workspace",
+        &target_ws_s,
+        "--account",
+        "plain_e2e_01",
+        "--wxid",
+        "wxid_synthetic_self",
+    ]);
+    assert!(
+        import_res.status.success(),
+        "{}",
+        combined_output(&import_res)
+    );
+    assert!(target_ws.join("accounts/plain_e2e_01/plaintext_import.json").is_file());
+    assert!(!target_ws.join("accounts/plain_e2e_01/vault.dpapi").exists());
+
+    let inspect_res = run_cli(&[
+        "inspect-db",
+        "--workspace",
+        &target_ws_s,
+        "--account",
+        "plain_e2e_01",
+        "--limit",
+        "5",
+    ]);
+    assert!(
+        inspect_res.status.success(),
+        "{}",
+        combined_output(&inspect_res)
+    );
+
+    let export_out = tmp.path().join("plain_export_json");
+    let export_res = run_cli(&[
+        "export",
+        "json",
+        "--workspace",
+        &target_ws_s,
+        "--account",
+        "plain_e2e_01",
+        "--out",
+        export_out.to_string_lossy().as_ref(),
+        "--no-media",
+    ]);
+    assert!(
+        export_res.status.success(),
+        "{}",
+        combined_output(&export_res)
+    );
+    assert!(export_out.join("manifest.json").is_file());
+
+    let (enc_db_storage, _, _, _, _) = setup_synthetic_encrypted_db_storage(&tmp.path().join("enc"));
+    let enc_import = run_cli(&[
+        "import-plaintext",
+        "--source",
+        enc_db_storage.to_string_lossy().as_ref(),
+        "--workspace",
+        &target_ws_s,
+        "--account",
+        "plain_enc_reject",
+    ]);
+    assert!(!enc_import.status.success());
+    assert!(combined_output(&enc_import).contains("ENCRYPTED_DB_NOT_PLAINTEXT"));
+
+    let overlap_import = run_cli(&[
+        "import-plaintext",
+        "--source",
+        target_ws.join("accounts/plain_e2e_01/db").to_string_lossy().as_ref(),
+        "--workspace",
+        &target_ws_s,
+        "--account",
+        "plain_overlap_reject",
+    ]);
+    assert!(!overlap_import.status.success());
+    assert!(combined_output(&overlap_import).contains("WORKSPACE_OVERLAP"));
+}
+
+#[test]
+fn cli_export_office_formats_csv_xlsx_docx_txt_and_contacts() {
+    let tmp = must_ok(TempDir::new(), "创建 CLI 办公导出测试目录");
+    let synth_root = tmp.path().join("synth_seed");
+    let synth = must_ok(
+        chatfolio_core_db::synthetic::generate_synthetic_account(&synth_root),
+        "生成合成账号",
+    );
+    let ws_s = synth_root.join("workspace").to_string_lossy().into_owned();
+
+    for (sub, index_name, check_zip) in [
+        ("csv", "index.csv", false),
+        ("xlsx", "index.xlsx", true),
+        ("docx", "README.txt", false),
+        ("txt", "README.txt", false),
+        ("contacts", "contacts.xlsx", true),
+    ] {
+        let out_dir = tmp.path().join(format!("out_{sub}"));
+        let res = run_cli(&[
+            "export",
+            sub,
+            "--workspace",
+            &ws_s,
+            "--account",
+            &synth.account_id,
+            "--out",
+            out_dir.to_string_lossy().as_ref(),
+        ]);
+        assert!(res.status.success(), "{sub}: {}", combined_output(&res));
+        let index_bytes = must_ok(fs::read(out_dir.join(index_name)), "读取主索引文件");
+        if sub == "csv" {
+            assert!(index_bytes.starts_with(b"\xEF\xBB\xBF"), "CSV 需包含 UTF-8 BOM");
+        }
+        if check_zip {
+            assert!(index_bytes.starts_with(b"PK\x03\x04"), "{sub} 需为 ZIP/OOXML 文件");
+        }
+    }
+    assert!(tmp.path().join("out_contacts/contacts.csv").is_file());
+
+    let overlap_res = run_cli(&[
+        "export",
+        "csv",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &synth.account_id,
+        "--out",
+        synth.decrypted_db_dir.to_string_lossy().as_ref(),
+    ]);
+    assert!(!overlap_res.status.success());
+}
+
+#[test]
+fn cli_stats_demo_and_workspace_modes_output_valid_json_and_summary() {
+    let demo_json = run_cli(&["stats", "--demo", "--json"]);
+    assert!(demo_json.status.success(), "{}", combined_output(&demo_json));
+    let json_text = String::from_utf8_lossy(&demo_json.stdout);
+    assert!(json_text.contains("\"account_id\": \"wxid_synthetic_self_0001\""));
+    assert!(json_text.contains("\"heatmap_24x7\""));
+    assert!(json_text.contains("\"word_cloud\""));
+    assert!(json_text.contains("\"media_distribution\""));
+
+    let tmp = must_ok(TempDir::new(), "创建 stats 工作区测试目录");
+    let seed = must_ok(
+        chatfolio_core_db::synthetic::generate_synthetic_account(tmp.path()),
+        "生成合成账号",
+    );
+    let ws_s = tmp.path().join("workspace").to_string_lossy().into_owned();
+    let ws_res = run_cli(&[
+        "stats",
+        "--workspace",
+        &ws_s,
+        "--account",
+        &seed.account_id,
+        "--top",
+        "5",
+        "--words",
+        "12",
+    ]);
+    assert!(ws_res.status.success(), "{}", combined_output(&ws_res));
+    let summary = combined_output(&ws_res);
+    assert!(summary.contains("[stats] 账号: wxid_synthetic_self_0001"));
+    assert!(summary.contains("总览   : 消息="));
+    assert!(summary.contains("连续性 :"));
+}
+
+#[test]
+fn cli_annual_report_demo_json_and_html_export() {
+    let tmp = must_ok(TempDir::new(), "创建 CLI 年度报告输出目录");
+    let out_s = tmp.path().join("annual_out").to_string_lossy().into_owned();
+    let res = run_cli(&["annual-report", "--demo", "--year", "2025", "--out", &out_s, "--json"]);
+    assert!(res.status.success(), "{}", combined_output(&res));
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(stdout.contains("\"mode\": \"personal\""));
+    assert!(stdout.contains("\"year\": 2025"));
+    assert!(stdout.contains("\"schedule\""));
+    assert!(stdout.contains("\"persona\""));
+    assert!(
+        tmp.path()
+            .join("annual_out")
+            .join("annual-report-2025-personal.html")
+            .is_file()
+    );
+}
+
+#[test]
+fn cli_ai_corpus_demo_exports_chatml_sharegpt_and_prompt_bundle() {
+    let tmp = must_ok(TempDir::new(), "创建 CLI AI 语料测试目录");
+
+    let preview_res = run_cli(&["ai-corpus", "--demo", "--preview", "--json"]);
+    assert!(preview_res.status.success(), "{}", combined_output(&preview_res));
+    let preview_stdout = String::from_utf8_lossy(&preview_res.stdout);
+    assert!(preview_stdout.contains("\"total_windows\""));
+    assert!(preview_stdout.contains("\"redaction_stats\""));
+
+    for (fmt, expected_file) in [
+        ("chatml", "chatml.jsonl"),
+        ("sharegpt", "sharegpt.jsonl"),
+        ("prompt", "README.md"),
+    ] {
+        let out_dir = tmp.path().join(format!("corpus_{fmt}"));
+        let res = run_cli(&[
+            "ai-corpus",
+            "--demo",
+            "--format",
+            fmt,
+            "--out",
+            out_dir.to_string_lossy().as_ref(),
+            "--json",
+        ]);
+        assert!(res.status.success(), "{fmt}: {}", combined_output(&res));
+        assert!(out_dir.join(expected_file).is_file(), "缺少 {expected_file}");
+        assert!(out_dir.join("manifest.json").is_file());
+    }
+}

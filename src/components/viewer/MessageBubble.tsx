@@ -5,23 +5,23 @@ import {
   Info,
   Layers,
   Loader2,
-  Pause,
-  Play,
   Quote as QuoteIcon,
-  Volume2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { MessageCardView } from "@/components/viewer/MessageCardView";
 import type { DetailModalMode } from "@/components/viewer/MessageDetailModal";
 import { getDeterministicAvatarTone } from "@/components/viewer/SystemAvatarIcon";
+import { VoiceMessageBubble } from "@/components/viewer/VoiceMessageBubble";
 import {
-  formatDurationMs,
+  collectForwardedPreviewItems,
   formatMessageTime,
   getAvatarInitials,
-  getViewerMessageKey,
+  getMessageLightboxId,
   useLazyAvatar,
+  type LightboxMediaItem,
   type ViewerMediaLoader,
+  type VoicePlaybackRate,
   type VoicePlaybackState,
 } from "@/components/viewer/viewerUtils";
 import { renderWechatTextWithEmoticons } from "@/components/viewer/wechatEmoticons";
@@ -43,7 +43,13 @@ export interface MessageBubbleProps {
   accountGeneration: number;
   voiceState: VoicePlaybackState;
   onToggleVoice: (message: ViewerMessageDto) => void;
+  onSeekVoice: (message: ViewerMessageDto, timeSec: number) => void;
+  onChangeVoiceRate: (rate: VoicePlaybackRate) => void;
+  onToggleVoiceAutoPlay: () => void;
+  onSaveVoiceWav: (message: ViewerMessageDto) => void;
   onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
+  onOpenLightboxItem?: (itemId: string) => void;
+  onPlayVideo?: (message: ViewerMessageDto) => void;
   onAccountBusy?: (err: AppError) => void;
 }
 
@@ -51,21 +57,95 @@ function assertNever(value: never): never {
   throw new Error(`Unhandled ViewerMessageContentDto type: ${JSON.stringify(value)}`);
 }
 
+function ForwardedInlineThumb({
+  item,
+  mediaLoader,
+  onClick,
+  onAccountBusy,
+}: {
+  item: LightboxMediaItem;
+  mediaLoader: ViewerMediaLoader;
+  onClick: () => void;
+  onAccountBusy?: (err: AppError) => void;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [poolKey, setPoolKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void mediaLoader
+      .loadImageUrl({
+        md5: item.md5,
+        localFileStem: item.localFileStem,
+        thumbMd5: item.thumbMd5,
+        recordDataId: item.recordDataId,
+        timestamp: item.timestamp,
+        sessionId: item.sessionId,
+        kind: item.kind,
+        variant: "thumb",
+        isStale: () => cancelled,
+      })
+      .then((res) => {
+        if (!cancelled && res) {
+          setUrl(res.url);
+          setPoolKey(res.poolKey);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          const parsed = parseAppError(err);
+          if (parsed.code === "ACCOUNT_BUSY") {
+            onAccountBusy?.(parsed);
+          }
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item, mediaLoader, onAccountBusy]);
+
+  useEffect(() => {
+    if (!poolKey || !url) {
+      return;
+    }
+    mediaLoader.retainImage(poolKey);
+    return () => mediaLoader.releaseImage(poolKey);
+  }, [poolKey, url, mediaLoader]);
+
+  if (!url) {
+    return null;
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      title="点击查看大图"
+      className="h-12 w-12 overflow-hidden rounded border bg-muted/40 transition hover:border-primary/60"
+    >
+      <img src={url} alt={item.title} className="h-full w-full object-cover" />
+    </button>
+  );
+}
+
 function LazyImageOrEmojiBody({
   message,
   mediaLoader,
   onOpenDetail,
+  onOpenLightboxItem,
   onAccountBusy,
 }: {
   message: ViewerMessageDto;
   mediaLoader: ViewerMediaLoader;
   onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
+  onOpenLightboxItem?: (itemId: string) => void;
   onAccountBusy?: (err: AppError) => void;
 }) {
   const content = message.content;
-  if (content.type !== "image" && content.type !== "emoji") {
-    return null;
-  }
+  const isImageOrEmoji = content.type === "image" || content.type === "emoji";
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(false);
@@ -76,11 +156,11 @@ function LazyImageOrEmojiBody({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [imageLoadFailed, setImageLoadFailed] = useState(false);
 
-  const md5 = content.md5;
+  const md5 = isImageOrEmoji ? content.md5 : null;
   const localFileStem =
     content.type === "image" ? (content.local_file_stem ?? null) : null;
-  const hasMediaKey = Boolean(md5 || localFileStem);
-  const kind = content.type;
+  const hasMediaKey = isImageOrEmoji && Boolean(md5 || localFileStem);
+  const kind: "image" | "emoji" = content.type === "emoji" ? "emoji" : "image";
 
   useEffect(() => {
     setInView(false);
@@ -117,10 +197,10 @@ function LazyImageOrEmojiBody({
   }, [hasMediaKey, message.shard, message.local_id, message.server_id]);
 
   useEffect(() => {
-    if (!inView || !hasMediaKey) {
+    if (!isImageOrEmoji || !inView || !hasMediaKey) {
       return;
     }
-    if (kind === "emoji" && !content.local_cache_key && !md5) {
+    if (content.type === "emoji" && !content.local_cache_key && !md5) {
       return;
     }
     let cancelled = false;
@@ -166,6 +246,7 @@ function LazyImageOrEmojiBody({
       cancelled = true;
     };
   }, [
+    isImageOrEmoji,
     inView,
     hasMediaKey,
     md5,
@@ -188,7 +269,11 @@ function LazyImageOrEmojiBody({
     };
   }, [poolKey, imageUrl, mediaLoader]);
 
-  if (kind === "emoji") {
+  if (!isImageOrEmoji) {
+    return null;
+  }
+
+  if (content.type === "emoji") {
     const hasDecodedImage = Boolean(imageUrl) && !imageLoadFailed;
     const isFallbackThumbnail =
       hasDecodedImage && resolved?.status === "fallback_thumbnail";
@@ -220,48 +305,78 @@ function LazyImageOrEmojiBody({
 
     const fallbackTooltip =
       resolved?.fallback_reason || "原图无法解码，已降级展示本地缩略图";
+    const openEmojiLightbox = () => {
+      if (onOpenLightboxItem) {
+        onOpenLightboxItem(getMessageLightboxId(message));
+      } else {
+        onOpenDetail(message, "image");
+      }
+    };
 
     return (
-      <div
-        ref={containerRef}
-        className="relative flex h-28 w-28 items-center justify-center overflow-hidden rounded-lg border bg-card/80 p-2"
-        title={isFallbackThumbnail ? fallbackTooltip : undefined}
-      >
-        {hasDecodedImage && imageUrl ? (
-          <>
-            <img
-              src={imageUrl}
-              alt={content.card.title || "本地表情"}
-              className="max-h-24 max-w-24 object-contain"
-              onError={() => setImageLoadFailed(true)}
-            />
-            {isFallbackThumbnail && (
-              <span
-                className="absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded bg-amber-600/90 px-1 py-0.5 text-[9px] font-medium leading-none text-white shadow-xs"
-                title={fallbackTooltip}
-              >
-                <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-                <span>缩略图降级</span>
-              </span>
-            )}
-          </>
-        ) : (
-          <div className="flex flex-col items-center gap-1 text-[11px] text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            <span>加载表情</span>
+      <div ref={containerRef} className="space-y-1">
+        <button
+          type="button"
+          onClick={openEmojiLightbox}
+          disabled={!hasDecodedImage || !imageUrl}
+          className="relative flex h-28 w-28 cursor-pointer items-center justify-center overflow-hidden rounded-lg border bg-card/80 p-2 transition hover:border-primary/50 disabled:cursor-default"
+          title={
+            isFallbackThumbnail
+              ? fallbackTooltip
+              : hasDecodedImage
+                ? "查看大图 / 动图"
+                : undefined
+          }
+        >
+          {hasDecodedImage && imageUrl ? (
+            <>
+              <img
+                src={imageUrl}
+                alt={content.caption || content.card.title || "本地表情"}
+                className="max-h-24 max-w-24 object-contain"
+                onError={() => setImageLoadFailed(true)}
+              />
+              {isFallbackThumbnail && (
+                <span
+                  className="absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded bg-amber-600/90 px-1 py-0.5 text-[9px] font-medium leading-none text-white shadow-xs"
+                  title={fallbackTooltip}
+                >
+                  <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                  <span>缩略图降级</span>
+                </span>
+              )}
+            </>
+          ) : (
+            <div className="flex flex-col items-center gap-1 text-[11px] text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>加载表情</span>
+            </div>
+          )}
+        </button>
+        {content.caption && (
+          <div className="max-w-28 truncate text-center text-[11px] text-muted-foreground">
+            {content.caption}
           </div>
         )}
       </div>
     );
   }
 
+  const openMainImage = () => {
+    if (onOpenLightboxItem) {
+      onOpenLightboxItem(getMessageLightboxId(message));
+    } else {
+      onOpenDetail(message, "image");
+    }
+  };
+
   return (
     <div ref={containerRef} className="space-y-1">
       <button
         type="button"
-        onClick={() => onOpenDetail(message, "image")}
+        onClick={openMainImage}
         className="group relative flex min-h-[136px] w-56 cursor-pointer items-center justify-center overflow-hidden rounded-lg border bg-card/90 text-left shadow-xs transition hover:border-primary/50 sm:w-64"
-        title="查看原图"
+        title="查看大图"
       >
         {!hasMediaKey ? (
           <div className="flex flex-col items-center gap-1.5 p-4 text-center text-xs text-muted-foreground">
@@ -314,10 +429,15 @@ export function MessageBubble({
   accountGeneration,
   voiceState,
   onToggleVoice,
+  onSeekVoice,
+  onChangeVoiceRate,
+  onToggleVoiceAutoPlay,
+  onSaveVoiceWav,
   onOpenDetail,
+  onOpenLightboxItem,
+  onPlayVideo,
   onAccountBusy,
 }: MessageBubbleProps) {
-  const msgKey = getViewerMessageKey(message);
   const { targetRef: avatarRef, avatarUrl } = useLazyAvatar({
     username: message.sender_id,
     enabled: message.content.type !== "system" && Boolean(message.sender_id),
@@ -401,70 +521,38 @@ export function MessageBubble({
             message={message}
             mediaLoader={mediaLoader}
             onOpenDetail={onOpenDetail}
+            onOpenLightboxItem={onOpenLightboxItem}
             onAccountBusy={onAccountBusy}
           />
         );
 
       case "voice": {
-        const isCurrent = voiceState.activeKey === msgKey;
-        const isLoading = voiceState.loadingKey === msgKey;
-        const isPlaying = isCurrent && voiceState.isPlaying;
-        const hasError = voiceState.errorKey === msgKey;
-        const durationSec = Math.max(
-          1,
-          Math.round((c.length_ms ?? 1000) / 1000),
-        );
-        const widthClass =
-          durationSec >= 15 ? "w-56" : durationSec >= 6 ? "w-44" : "w-36";
-
         return (
-          <div className="space-y-1">
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={() => onToggleVoice(message)}
-              className={cn(
-                "flex max-w-full cursor-pointer items-center justify-between gap-3 rounded-2xl border px-3 py-2 text-xs shadow-xs transition",
-                widthClass,
-                isPlaying
-                  ? "border-primary bg-primary/10 text-foreground"
-                  : message.is_self
-                    ? "[background-color:var(--bubble-self)] [color:var(--bubble-self-foreground)] [border-color:var(--bubble-self-border)] hover:brightness-95 rounded-tr-xs"
-                    : "bg-card text-card-foreground hover:bg-accent/60 rounded-tl-xs",
-              )}
-              title="点击本地解码播放"
-            >
-              <span className="flex items-center gap-2">
-                {isLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : isPlaying ? (
-                  <Pause className="h-4 w-4" />
-                ) : (
-                  <Play className="h-4 w-4" />
-                )}
-                <Volume2
-                  className={cn("h-3.5 w-3.5", isPlaying && "animate-pulse")}
-                />
-                <span>{isPlaying ? "播放中" : "语音"}</span>
-              </span>
-              <span className="font-mono font-medium">
-                {formatDurationMs(c.length_ms)}
-              </span>
-            </button>
-            {hasError && voiceState.errorMessage && (
-              <div className="max-w-64 text-[11px] text-destructive">
-                {voiceState.errorMessage}
-              </div>
-            )}
-          </div>
+          <VoiceMessageBubble
+            message={message}
+            voiceState={voiceState}
+            onToggleVoice={onToggleVoice}
+            onSeekVoice={onSeekVoice}
+            onChangeVoiceRate={onChangeVoiceRate}
+            onToggleVoiceAutoPlay={onToggleVoiceAutoPlay}
+            onSaveVoiceWav={onSaveVoiceWav}
+          />
         );
       }
 
-      case "merged_forward":
+      case "merged_forward": {
+        const previewEntries = collectForwardedPreviewItems(message, c.items).slice(0, 3);
         return (
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             onClick={() => onOpenDetail(message, "merged_forward")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onOpenDetail(message, "merged_forward");
+              }
+            }}
             className="w-full max-w-[300px] cursor-pointer rounded-xl border bg-card p-3 text-left text-card-foreground shadow-xs transition hover:border-primary/50"
           >
             <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/60">
@@ -491,11 +579,31 @@ export function MessageBubble({
               ))}
               {c.items.length === 0 && <div>（空聊天记录）</div>}
             </div>
+            {previewEntries.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {previewEntries.map(({ lightboxItem }) => (
+                  <ForwardedInlineThumb
+                    key={lightboxItem.id}
+                    item={lightboxItem}
+                    mediaLoader={mediaLoader}
+                    onClick={() => {
+                      if (onOpenLightboxItem) {
+                        onOpenLightboxItem(lightboxItem.id);
+                      } else {
+                        onOpenDetail(message, "merged_forward");
+                      }
+                    }}
+                    onAccountBusy={onAccountBusy}
+                  />
+                ))}
+              </div>
+            )}
             <div className="mt-2 border-t border-border/60 pt-1.5 text-[11px] text-primary">
               共 {c.items.length} 条记录
             </div>
-          </button>
+          </div>
         );
+      }
 
       case "video":
       case "file":
@@ -509,6 +617,12 @@ export function MessageBubble({
           <MessageCardView
             content={c}
             isSelf={message.is_self}
+            timestamp={message.timestamp}
+            onPlayVideo={
+              c.type === "video" && onPlayVideo
+                ? () => onPlayVideo(message)
+                : undefined
+            }
             onAccountBusy={onAccountBusy}
           />
         );

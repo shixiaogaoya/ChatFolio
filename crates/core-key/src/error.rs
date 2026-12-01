@@ -70,6 +70,8 @@ pub enum KeyError {
     Crypto(CryptoError),
     /// JSON 解析或序列化错误。
     Json { context: String, detail: String },
+    /// JSON 扫 Key 规则包结构非法或超出安全边界。
+    InvalidRulePack { path: String, detail: String },
     /// 文件系统或进程 I/O 错误。
     Io { context: String, message: String },
 }
@@ -113,6 +115,7 @@ impl KeyError {
             Self::UnsupportedPlatform { .. } => "UNSUPPORTED_PLATFORM",
             Self::Crypto(_) => "CRYPTO_ERROR",
             Self::Json { .. } => "JSON_ERROR",
+            Self::InvalidRulePack { .. } => "INVALID_RULE_PACK",
             Self::Io { .. } => "IO_ERROR",
         }
     }
@@ -169,6 +172,9 @@ impl fmt::Display for KeyError {
             }
             Self::Crypto(err) => write!(f, "[CRYPTO_ERROR] {err}"),
             Self::Json { context, detail } => write!(f, "[JSON_ERROR] {context}：{detail}"),
+            Self::InvalidRulePack { path, detail } => {
+                write!(f, "[INVALID_RULE_PACK] 规则包 {path} 无效：{detail}")
+            }
             Self::Io { context, message } => write!(f, "[IO_ERROR] {context}：{message}"),
         }
     }

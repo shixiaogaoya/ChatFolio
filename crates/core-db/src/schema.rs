@@ -42,6 +42,7 @@ pub struct AccountDbInventory {
     pub media_shards: Vec<(String, PathBuf)>,
     pub head_image_db: Option<PathBuf>,
     pub hardlink_db: Option<PathBuf>,
+    pub emoticon_db: Option<PathBuf>,
     pub missing_auxiliary: Vec<String>,
     pub msg_table_count: usize,
     pub name2id_shard_count: usize,
@@ -108,6 +109,7 @@ pub(crate) struct ShardPaths {
     pub media_shards: Vec<(String, PathBuf)>,
     pub head_image_db: Option<PathBuf>,
     pub hardlink_db: Option<PathBuf>,
+    pub emoticon_db: Option<PathBuf>,
 }
 
 impl ShardPaths {
@@ -119,6 +121,7 @@ impl ShardPaths {
             media_shards: inventory.media_shards.clone(),
             head_image_db: inventory.head_image_db.clone(),
             hardlink_db: inventory.hardlink_db.clone(),
+            emoticon_db: inventory.emoticon_db.clone(),
         }
     }
 
@@ -128,6 +131,7 @@ impl ShardPaths {
             || self.session_db.as_deref() == Some(path)
             || self.head_image_db.as_deref() == Some(path)
             || self.hardlink_db.as_deref() == Some(path)
+            || self.emoticon_db.as_deref() == Some(path)
             || self.message_shards.iter().any(|(_, p)| p == path)
             || self.media_shards.iter().any(|(_, p)| p == path)
     }
@@ -162,6 +166,7 @@ pub(crate) fn scan_shard_paths(db_dir: &Path) -> Result<ShardPaths, DbError> {
     let mut media_shards: Vec<(String, PathBuf)> = Vec::new();
     let mut head_image_db: Option<PathBuf> = None;
     let mut hardlink_db: Option<PathBuf> = None;
+    let mut emoticon_db: Option<PathBuf> = None;
     let mut seen_paths = BTreeSet::new();
 
     for path in db_files {
@@ -188,6 +193,8 @@ pub(crate) fn scan_shard_paths(db_dir: &Path) -> Result<ShardPaths, DbError> {
             head_image_db = Some(path);
         } else if lower == "hardlink.db" {
             hardlink_db = Some(path);
+        } else if lower == "emoticon.db" {
+            emoticon_db = Some(path);
         }
     }
 
@@ -201,6 +208,7 @@ pub(crate) fn scan_shard_paths(db_dir: &Path) -> Result<ShardPaths, DbError> {
         media_shards,
         head_image_db,
         hardlink_db,
+        emoticon_db,
     })
 }
 
@@ -227,6 +235,7 @@ pub fn scan_account_db_dir(db_dir: &Path) -> Result<AccountDbInventory, DbError>
         media_shards: paths.media_shards,
         head_image_db: paths.head_image_db,
         hardlink_db: paths.hardlink_db,
+        emoticon_db: paths.emoticon_db,
         missing_auxiliary,
         msg_table_count,
         name2id_shard_count,

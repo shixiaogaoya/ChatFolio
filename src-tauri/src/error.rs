@@ -447,6 +447,9 @@ const fn key_error_hint(err: &KeyError) -> &'static str {
             "当前运行平台不支持此 Windows 专属能力，请在 Windows 10/11 环境下运行。"
         }
         KeyError::Crypto(inner) => crypto_error_hint(inner),
+        KeyError::InvalidRulePack { .. } => {
+            "外置扫 Key JSON 规则包格式或安全校验未通过，请确认符合 schema_version=1 且非符号链接/越界偏移。"
+        }
         KeyError::Json { .. } => "JSON 数据格式非法，请检查密钥 JSON 或配置文件内容。",
         KeyError::Io { .. } => "本地文件读写失败，请检查目录访问权限、文件占用状态及磁盘空间。",
     }

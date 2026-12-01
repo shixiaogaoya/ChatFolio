@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chatfolio_core_crypto::{PBKDF2_ROUNDS, RESERVE_SIZE, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
-use chatfolio_core_db::{ContactInfo, MAX_FORWARD_DEPTH, ZSTD_MAGIC};
+use chatfolio_core_db::{AnnualReportData, ChatStatsReport, ContactInfo, MAX_FORWARD_DEPTH, ZSTD_MAGIC};
 use chatfolio_core_export::ExportFormat;
 use chatfolio_core_key::{
     DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, MIN_PROCESS_READ_ACCESS, ScanControl,
@@ -17,12 +17,22 @@ use chatfolio_core_media::{
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+use crate::ai_analysis::{
+    self, AiAnalysisConfigDto, AiAnalysisPreviewDto, AiAnalysisResultDto, AiAnalysisState,
+    AiConnectionTestDto, PrepareAiAnalysisPreviewInput, RunAiAnalysisInput,
+    SaveAiAnalysisConfigInput,
+};
+use crate::analytics::{
+    self, AnnualReportExportReportDto, AnnualReportQueryInput, ChatStatsQueryInput,
+    ExportAnnualReportHtmlInput,
+};
 use crate::config::{self, GlobalConfig};
 use crate::error::AppError;
 use crate::export::{
-    self, ExportSessionItemDto, ExportState, ExportableAccountDto, HtmlExportReportDto,
-    JsonExportReportDto, MarkdownExportReportDto, RunHtmlExportInput, RunJsonExportInput,
-    RunMarkdownExportInput,
+    self, AiCorpusExportReportDto, AiCorpusPreviewDto, ExportSessionItemDto, ExportState,
+    ExportableAccountDto, HtmlExportReportDto, JsonExportReportDto, MarkdownExportReportDto,
+    OfficeExportReportDto, PreviewAiCorpusInput, RunAiCorpusExportInput, RunHtmlExportInput,
+    RunJsonExportInput, RunMarkdownExportInput, RunOfficeExportInput,
 };
 use crate::ffmpeg::{self, FfmpegSource};
 use crate::fts::{
@@ -33,6 +43,7 @@ use crate::fts::{
 use crate::portable::{self, RuntimeMode};
 use crate::setup::{
     self, DecryptRunSummaryDto, ExternalProviderItem, ImportManualKeyInput,
+    ImportPlaintextDbDirInput, ImportPlaintextDbResultDto, KeyRulesDiagnosticsDto,
     RunExternalProviderInput, RunInitialDecryptInput, ScanAccountKeyInput, ScanProgressDto,
     SetupAccountItem, SetupErrorDto, VaultSummaryDto,
 };
@@ -45,9 +56,11 @@ use crate::updater::{
     UpdaterState, UpdaterStatusDto,
 };
 use crate::viewer::{
-    self, AttachmentMetaDto, GetSessionMessagesInput, ResolveViewerImageInput,
-    ResolveViewerVoiceInput, ResolvedMediaDto, ViewerAccountContextDto, ViewerMessagePageDto,
-    ViewerSessionDto, ViewerState,
+    self, AttachmentActionResult, AttachmentMetaDto, GetSessionMessagesInput,
+    ResolveViewerAttachmentInput, ResolveViewerImageInput, ResolveViewerVideoInput,
+    ResolveViewerVoiceInput, ResolvedAttachmentDto, ResolvedMediaDto, ResolvedVideoDto,
+    SaveCachedMediaInput, SaveCachedMediaResult, SaveViewerAttachmentInput,
+    ViewerAccountContextDto, ViewerMessagePageDto, ViewerSessionDto, ViewerState,
 };
 
 /// 管理正在运行中的只读扫 Key 取消句柄，避免重复并发扫描并支持协作式中止。
@@ -369,6 +382,30 @@ pub async fn inspect_account_vault(
     .await
 }
 
+/// 探测工作区/安装目录外置扫 Key 规则包与只读微信 `4.x+` 版本/PE 特征适配情况（严格脱敏）。
+#[tauri::command]
+pub async fn get_key_rules_diagnostics(
+    pe_path_override: Option<String>,
+) -> Result<KeyRulesDiagnosticsDto, SetupErrorDto> {
+    run_blocking_setup(move || setup::get_key_rules_diagnostics(pe_path_override.as_deref())).await
+}
+
+/// 将外部已解密明文 `SQLite` 目录以只读校验后流式导入工作区（受账号排他锁保护）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn import_plaintext_db_dir(
+    viewer_state: tauri::State<'_, ViewerState>,
+    fts_state: tauri::State<'_, FtsState>,
+    input: ImportPlaintextDbDirInput,
+) -> Result<ImportPlaintextDbResultDto, SetupErrorDto> {
+    let viewer = viewer_state.inner().clone();
+    let fts = fts_state.inner().clone();
+    run_blocking_setup(move || {
+        setup::import_plaintext_db_dir_with_viewer_and_fts(&input, &viewer, &fts)
+    })
+    .await
+}
+
 /// 基于 `vault.dpapi` 复验执行首次（或全量）并行增量解密并原子激活当前账号；
 /// 执行前先获取目标账号 `FtsDecryptGuard` 与 `AccountWriteGuard` 排空在途只读/检索请求并释放句柄。
 #[tauri::command]
@@ -517,6 +554,168 @@ pub async fn read_cached_media(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+/// 将账号 `media-cache/` 内已解码缓存媒体安全另存为受控外部本地路径（含受保护目录红线拦截）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn save_cached_media_as(
+    window: tauri::WebviewWindow,
+    viewer_state: tauri::State<'_, ViewerState>,
+    mut input: SaveCachedMediaInput,
+) -> Result<SaveCachedMediaResult, AppError> {
+    let explicit_dest = input
+        .destination_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let target_dest = if let Some(dest) = explicit_dest {
+        dest
+    } else {
+        let suggested = input
+            .suggested_file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&input.cache_key);
+        let lower_ext = Path::new(suggested)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                Path::new(&input.cache_key)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_ascii_lowercase);
+        let is_wav = lower_ext.as_deref() == Some("wav");
+        let dialog_title = if is_wav {
+            "另存为 WAV 语音"
+        } else {
+            "另存为媒体文件"
+        };
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_parent(&window)
+            .set_title(dialog_title)
+            .set_file_name(suggested);
+        if let Some(ext) = lower_ext.as_deref() {
+            let filter_label = if is_wav { "WAV 音频" } else { "媒体文件" };
+            dialog = dialog.add_filter(filter_label, &[ext]);
+        }
+        let Some(picked) = dialog.save_file().await else {
+            return Ok(SaveCachedMediaResult {
+                saved: false,
+                cancelled: true,
+                saved_path: None,
+                byte_len: 0,
+            });
+        };
+        picked.path().to_string_lossy().into_owned()
+    };
+
+    input.destination_path = Some(target_dest);
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::save_cached_media_to_path(&viewer, &input)).await
+}
+
+/// 按需探测本地视频原文件并签发一次性受控流令牌（或回退本地缩略图解码）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn resolve_viewer_video(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ResolveViewerVideoInput,
+) -> Result<ResolvedVideoDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::resolve_viewer_video(&viewer, &input)).await
+}
+
+/// 探测只读源目录内的文件附件元信息与可执行扩展名拦截状态（绝不泄露盘符绝对路径）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn resolve_viewer_attachment(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ResolveViewerAttachmentInput,
+) -> Result<ResolvedAttachmentDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::resolve_viewer_attachment(&viewer, &input)).await
+}
+
+/// 在系统文件管理器中定位显示本地文件附件（不直接执行）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn reveal_viewer_attachment(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ResolveViewerAttachmentInput,
+) -> Result<AttachmentActionResult, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::reveal_viewer_attachment(&viewer, &input)).await
+}
+
+/// 经危险可执行扩展名黑名单二次校验后，使用系统默认程序安全打开只读文件附件。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn open_viewer_attachment(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ResolveViewerAttachmentInput,
+) -> Result<AttachmentActionResult, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::open_viewer_attachment(&viewer, &input)).await
+}
+
+/// 将只读源目录内的文件附件流式原子另存到受控外部本地路径（含受保护目录红线拦截）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn save_viewer_attachment_as(
+    window: tauri::WebviewWindow,
+    viewer_state: tauri::State<'_, ViewerState>,
+    mut input: SaveViewerAttachmentInput,
+) -> Result<SaveCachedMediaResult, AppError> {
+    let explicit_dest = input
+        .destination_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let target_dest = if let Some(dest) = explicit_dest {
+        dest
+    } else {
+        let suggested = input
+            .suggested_file_name
+            .as_deref()
+            .or(input.file_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment.bin");
+        let lower_ext = Path::new(suggested)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_parent(&window)
+            .set_title("另存文件附件副本")
+            .set_file_name(suggested);
+        if let Some(ext) = lower_ext.as_deref() {
+            dialog = dialog.add_filter("附件文件", &[ext]);
+        }
+        let Some(picked) = dialog.save_file().await else {
+            return Ok(SaveCachedMediaResult {
+                saved: false,
+                cancelled: true,
+                saved_path: None,
+                byte_len: 0,
+            });
+        };
+        picked.path().to_string_lossy().into_owned()
+    };
+
+    input.destination_path = Some(target_dest);
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || viewer::save_viewer_attachment_to_path(&viewer, &input)).await
+}
+
 // ---------------------------------------------------------------------------
 // add-fts-search 5 个独立 fts.db 全文检索与锚点上下文 IPC 命令
 // ---------------------------------------------------------------------------
@@ -581,6 +780,39 @@ pub async fn get_session_messages_around(
 ) -> Result<ViewerMessageAroundDto, AppError> {
     let viewer = viewer_state.inner().clone();
     run_blocking_setup(move || fts::get_session_messages_around(&viewer, &input)).await
+}
+
+/// 纯离线只读计算指定账号（或当前激活账号）的聊天统计与数据洞察报告。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_chat_stats(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: Option<ChatStatsQueryInput>,
+) -> Result<ChatStatsReport, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || analytics::get_chat_stats(&viewer, input)).await
+}
+
+/// 纯离线只读生成个人或双人年度报告数据。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_annual_report(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: Option<AnnualReportQueryInput>,
+) -> Result<AnnualReportData, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || analytics::get_annual_report(&viewer, input)).await
+}
+
+/// 将个人或双人年度报告导出为可离线双击浏览的单文件 `file://` HTML。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn export_annual_report_html(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ExportAnnualReportHtmlInput,
+) -> Result<AnnualReportExportReportDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || analytics::export_annual_report_html(&viewer, input)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +938,49 @@ pub async fn run_json_export(
         .await
 }
 
+/// 在 `ExportState` 全局互斥保护下执行离线办公导出（CSV / XLSX / DOCX / TXT / 联系人名录）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_office_export(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, ExportState>,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: RunOfficeExportInput,
+) -> Result<OfficeExportReportDto, AppError> {
+    let export_state = state.inner().clone();
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || export::run_office_export(&app_handle, &export_state, &viewer, &input))
+        .await
+}
+
+/// 在只读账号守卫保护下生成离线 AI 语料脱敏预览与上下文 Token 估算。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn preview_ai_corpus(
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: PreviewAiCorpusInput,
+) -> Result<AiCorpusPreviewDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || export::preview_ai_corpus(&viewer, &input)).await
+}
+
+/// 在 `ExportState` 全局互斥保护下执行离线 AI 语料导出并推送 `"export:progress"` 事件。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_ai_corpus_export(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, ExportState>,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: RunAiCorpusExportInput,
+) -> Result<AiCorpusExportReportDto, AppError> {
+    let export_state = state.inner().clone();
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || {
+        export::run_ai_corpus_export(&app_handle, &export_state, &viewer, &input)
+    })
+    .await
+}
+
 /// 协作式中止当前运行中的离线导出任务；若当前无任务则返回 `false`。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
@@ -759,6 +1034,67 @@ pub async fn download_and_install_update(
 #[allow(clippy::needless_pass_by_value)]
 pub fn cancel_update_download(state: tauri::State<'_, UpdaterState>) -> Result<bool, AppError> {
     Ok(updater::cancel_update_download(state.inner()))
+}
+
+// ---------------------------------------------------------------------------
+// add-ai-analysis 6 个桌面宿主 AI 对话分析 IPC 命令（默认关闭 + 强制脱敏预览确认）
+// ---------------------------------------------------------------------------
+
+/// 只读返回脱敏 AI 分析配置（绝不回传 API Key 明文且零网络请求）。
+#[tauri::command]
+pub async fn get_ai_analysis_config() -> Result<AiAnalysisConfigDto, AppError> {
+    run_blocking_setup(ai_analysis::get_ai_analysis_config).await
+}
+
+/// 保存 AI 分析配置并按需通过 DPAPI 加密持久化 BYOK API Key。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn save_ai_analysis_config(
+    state: tauri::State<'_, AiAnalysisState>,
+    input: SaveAiAnalysisConfigInput,
+) -> Result<AiAnalysisConfigDto, AppError> {
+    let ai_state = state.inner().clone();
+    run_blocking_setup(move || ai_analysis::save_ai_analysis_config(&ai_state, &input)).await
+}
+
+/// 探测 AI 模型端点连通性；未启用时立即拦截并返回 `AI_ANALYSIS_DISABLED`。
+#[tauri::command]
+pub async fn test_ai_connection() -> Result<AiConnectionTestDto, AppError> {
+    ai_analysis::test_ai_connection().await
+}
+
+/// 在 `ViewerState` 只读守卫保护下生成零网络发送前脱敏预览与 `preview_hash`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn prepare_ai_analysis_preview(
+    state: tauri::State<'_, AiAnalysisState>,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: PrepareAiAnalysisPreviewInput,
+) -> Result<AiAnalysisPreviewDto, AppError> {
+    let ai_state = state.inner().clone();
+    let viewer = viewer_state.inner().clone();
+    run_blocking_setup(move || {
+        ai_analysis::prepare_ai_analysis_preview(&ai_state, &viewer, &input)
+    })
+    .await
+}
+
+/// 校验开启状态与 `confirmed_preview_hash` 后发起本机或 BYOK AI 对话分析请求。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn run_ai_analysis(
+    state: tauri::State<'_, AiAnalysisState>,
+    input: RunAiAnalysisInput,
+) -> Result<AiAnalysisResultDto, AppError> {
+    let ai_state = state.inner().clone();
+    ai_analysis::run_ai_analysis(&ai_state, &input).await
+}
+
+/// 协作式中止运行中的 AI 对话分析请求。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn cancel_ai_analysis(state: tauri::State<'_, AiAnalysisState>) -> Result<bool, AppError> {
+    Ok(ai_analysis::cancel_ai_analysis(state.inner()))
 }
 
 #[cfg(test)]

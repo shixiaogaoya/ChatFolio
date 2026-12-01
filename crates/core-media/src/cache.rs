@@ -268,24 +268,27 @@ impl AccountMediaCache {
         let hash = Self::sha256_hex(raw);
 
         if raw.starts_with(WXAM_HEADER_PREFIX) {
-            let wxam_ext = wxam_options.output_format.extension();
-            if let Some(hit) = self.lookup_cached(&hash, wxam_ext) {
-                return Ok(DecodeOutcome::Decoded {
-                    kind: MediaKind::WxamHevcImage,
-                    output_path: hit.to_string_lossy().into_owned(),
-                });
-            }
-            let target = self.cached_path_for_hash(&hash, wxam_ext);
-            return decode_wxam_bytes_to_file(raw, &target, wxam_options);
+            return self.decode_wxam_cached_with_fallback(&hash, raw, wxam_options);
         }
 
         let (kind, plain, ext) = if raw.starts_with(V2_HEADER_PREFIX) {
-            for candidate_ext in ["jpg", "png", "gif", "webp", "bmp"] {
-                if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
-                    return Ok(DecodeOutcome::Decoded {
-                        kind: MediaKind::V2AesImage,
-                        output_path: hit.to_string_lossy().into_owned(),
-                    });
+            if wxam_options.animated_output_format.is_some() {
+                for candidate_ext in ["webp", "gif", "jpg", "png", "bmp"] {
+                    if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
+                        return Ok(DecodeOutcome::Decoded {
+                            kind: MediaKind::V2AesImage,
+                            output_path: hit.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+            } else {
+                for candidate_ext in ["jpg", "png", "gif", "webp", "bmp"] {
+                    if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
+                        return Ok(DecodeOutcome::Decoded {
+                            kind: MediaKind::V2AesImage,
+                            output_path: hit.to_string_lossy().into_owned(),
+                        });
+                    }
                 }
             }
             let key = v2_key.ok_or_else(|| {
@@ -296,12 +299,23 @@ impl AccountMediaCache {
             let ext = fmt.map_or("bin", DetectedImageFormat::extension);
             (MediaKind::V2AesImage, plain, ext)
         } else {
-            for candidate_ext in ["jpg", "png", "gif", "webp", "bmp"] {
-                if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
-                    return Ok(DecodeOutcome::Decoded {
-                        kind: MediaKind::LegacyXorImage,
-                        output_path: hit.to_string_lossy().into_owned(),
-                    });
+            if wxam_options.animated_output_format.is_some() {
+                for candidate_ext in ["webp", "gif", "jpg", "png", "bmp"] {
+                    if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
+                        return Ok(DecodeOutcome::Decoded {
+                            kind: MediaKind::LegacyXorImage,
+                            output_path: hit.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+            } else {
+                for candidate_ext in ["jpg", "png", "gif", "webp", "bmp"] {
+                    if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
+                        return Ok(DecodeOutcome::Decoded {
+                            kind: MediaKind::LegacyXorImage,
+                            output_path: hit.to_string_lossy().into_owned(),
+                        });
+                    }
                 }
             }
             let (plain, probe) = decrypt_v1_xor_bytes(raw)?;
@@ -309,15 +323,7 @@ impl AccountMediaCache {
         };
 
         if plain.starts_with(WXAM_HEADER_PREFIX) {
-            let wxam_ext = wxam_options.output_format.extension();
-            if let Some(hit) = self.lookup_cached(&hash, wxam_ext) {
-                return Ok(DecodeOutcome::Decoded {
-                    kind: MediaKind::WxamHevcImage,
-                    output_path: hit.to_string_lossy().into_owned(),
-                });
-            }
-            let target = self.cached_path_for_hash(&hash, wxam_ext);
-            return decode_wxam_bytes_to_file(&plain, &target, wxam_options);
+            return self.decode_wxam_cached_with_fallback(&hash, &plain, wxam_options);
         }
 
         let target = self.cached_path_for_hash(&hash, ext);
@@ -347,8 +353,18 @@ impl AccountMediaCache {
         let hash = Self::sha256_hex(raw);
 
         if raw.starts_with(WXAM_HEADER_PREFIX) {
-            let wxam_ext = wxam_options.output_format.extension();
+            let effective_fmt =
+                crate::wxam::effective_wxam_output_format(raw, wxam_options);
+            let wxam_ext = effective_fmt.extension();
             if let Some(hit) = self.lookup_cached(&hash, wxam_ext) {
+                return Ok(DecodeOutcome::Decoded {
+                    kind: MediaKind::WxamHevcImage,
+                    output_path: hit.to_string_lossy().into_owned(),
+                });
+            }
+            if effective_fmt == crate::wxam::WxamOutputFormat::Webp
+                && let Some(hit) = self.lookup_cached(&hash, "gif")
+            {
                 return Ok(DecodeOutcome::Decoded {
                     kind: MediaKind::WxamHevcImage,
                     output_path: hit.to_string_lossy().into_owned(),
@@ -360,7 +376,12 @@ impl AccountMediaCache {
             } else {
                 MediaKind::LegacyXorImage
             };
-            for candidate_ext in ["jpg", "png", "gif", "webp", "bmp"] {
+            let order: &[&str] = if wxam_options.animated_output_format.is_some() {
+                &["webp", "gif", "jpg", "png", "bmp"]
+            } else {
+                &["jpg", "png", "gif", "webp", "bmp"]
+            };
+            for candidate_ext in order {
                 if let Some(hit) = self.lookup_cached(&hash, candidate_ext) {
                     return Ok(DecodeOutcome::Decoded {
                         kind: hit_kind,
@@ -382,8 +403,7 @@ impl AccountMediaCache {
         }
 
         if raw.starts_with(WXAM_HEADER_PREFIX) {
-            let target = self.cached_path_for_hash(&hash, wxam_options.output_format.extension());
-            return decode_wxam_bytes_to_file(raw, &target, wxam_options);
+            return self.decode_wxam_cached_with_fallback(&hash, raw, wxam_options);
         }
 
         if raw.starts_with(V2_HEADER_PREFIX) {
@@ -433,15 +453,7 @@ impl AccountMediaCache {
         wxam_options: &WxamDecodeOptions,
     ) -> Result<DecodeOutcome, MediaError> {
         if plain.starts_with(WXAM_HEADER_PREFIX) {
-            let wxam_ext = wxam_options.output_format.extension();
-            if let Some(hit) = self.lookup_cached(hash, wxam_ext) {
-                return Ok(DecodeOutcome::Decoded {
-                    kind: MediaKind::WxamHevcImage,
-                    output_path: hit.to_string_lossy().into_owned(),
-                });
-            }
-            let target = self.cached_path_for_hash(hash, wxam_ext);
-            return decode_wxam_bytes_to_file(plain, &target, wxam_options);
+            return self.decode_wxam_cached_with_fallback(hash, plain, wxam_options);
         }
 
         let Some(fmt) = detect_plaintext_image_format(plain) else {
@@ -458,6 +470,45 @@ impl AccountMediaCache {
             kind,
             output_path: target.to_string_lossy().into_owned(),
         })
+    }
+
+    fn decode_wxam_cached_with_fallback(
+        &self,
+        hash: &str,
+        wxam_bytes: &[u8],
+        wxam_options: &WxamDecodeOptions,
+    ) -> Result<DecodeOutcome, MediaError> {
+        let effective_fmt = crate::wxam::effective_wxam_output_format(wxam_bytes, wxam_options);
+        let wxam_ext = effective_fmt.extension();
+        if let Some(hit) = self.lookup_cached(hash, wxam_ext) {
+            return Ok(DecodeOutcome::Decoded {
+                kind: MediaKind::WxamHevcImage,
+                output_path: hit.to_string_lossy().into_owned(),
+            });
+        }
+        if effective_fmt == crate::wxam::WxamOutputFormat::Webp
+            && let Some(hit) = self.lookup_cached(hash, "gif")
+        {
+            return Ok(DecodeOutcome::Decoded {
+                kind: MediaKind::WxamHevcImage,
+                output_path: hit.to_string_lossy().into_owned(),
+            });
+        }
+
+        let target = self.cached_path_for_hash(hash, wxam_ext);
+        let outcome = decode_wxam_bytes_to_file(wxam_bytes, &target, wxam_options)?;
+        if effective_fmt == crate::wxam::WxamOutputFormat::Webp
+            && matches!(outcome, DecodeOutcome::FallbackThumbnail { .. })
+        {
+            let mut gif_opts = wxam_options.clone();
+            gif_opts.animated_output_format = Some(crate::wxam::WxamOutputFormat::Gif);
+            let gif_target = self.cached_path_for_hash(hash, "gif");
+            let gif_outcome = decode_wxam_bytes_to_file(wxam_bytes, &gif_target, &gif_opts)?;
+            if matches!(gif_outcome, DecodeOutcome::Decoded { .. }) {
+                return Ok(gif_outcome);
+            }
+        }
+        Ok(outcome)
     }
 
     /// 严格校验白名单缓存键并从当前账号 `media-cache/` 只读读取字节与对应 MIME 类型。
@@ -704,10 +755,9 @@ fn is_audio_ext(ext: &str) -> bool {
 
 fn is_temp_file(path: &Path) -> bool {
     lowercase_extension(path).as_deref() == Some("tmp")
-        || path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(".tmp"))
+        || path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+            name.eq_ignore_ascii_case(".tmp") || name.starts_with(".wxam_")
+        })
 }
 
 fn matches_clean_scope(path: &Path, scope: MediaCacheCleanScope) -> bool {

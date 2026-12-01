@@ -26,6 +26,8 @@ pub enum WxamOutputFormat {
     #[default]
     Jpeg,
     Png,
+    Gif,
+    Webp,
 }
 
 impl WxamOutputFormat {
@@ -35,7 +37,15 @@ impl WxamOutputFormat {
         match self {
             Self::Jpeg => "jpg",
             Self::Png => "png",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
         }
+    }
+
+    /// 返回当前格式是否支持多帧动画编码输出。
+    #[must_use]
+    pub const fn is_animated_capable(self) -> bool {
+        matches!(self, Self::Gif | Self::Webp)
     }
 }
 
@@ -46,8 +56,12 @@ pub struct WxamDecodeOptions {
     pub ffmpeg_path: Option<PathBuf>,
     /// 无法解帧时回退的既有缩略图路径。
     pub thumbnail_path: Option<PathBuf>,
-    /// 目标导出图像格式（默认 JPEG）。
+    /// 静态目标导出图像格式（默认 JPEG）。
     pub output_format: WxamOutputFormat,
+    /// 检测到多帧 `HEVC` 码流时使用的动图输出格式（`None` 表示始终只解单帧）。
+    pub animated_output_format: Option<WxamOutputFormat>,
+    /// 动图解帧最大输出帧数上限（防止超长异常码流耗尽资源）。
+    pub max_frames: Option<u32>,
 }
 
 impl WxamDecodeOptions {
@@ -58,7 +72,93 @@ impl WxamDecodeOptions {
             ffmpeg_path: None,
             thumbnail_path,
             output_format: WxamOutputFormat::Jpeg,
+            animated_output_format: None,
+            max_frames: None,
         }
+    }
+
+    /// 构造适用于自定义表情的解码配置（单帧输出 PNG、多帧自动解码为上限 300 帧 GIF）。
+    #[must_use]
+    pub fn for_emoji(ffmpeg_path: Option<PathBuf>, thumbnail_path: Option<PathBuf>) -> Self {
+        Self {
+            ffmpeg_path,
+            thumbnail_path,
+            output_format: WxamOutputFormat::Png,
+            animated_output_format: Some(WxamOutputFormat::Gif),
+            max_frames: Some(300),
+        }
+    }
+}
+
+/// 统计 `HEVC` Annex-B 裸流中的有效编码帧数量。
+///
+/// 按 `VCL` 切片 NALU（`nal_type` `0..=9` 与 `16..=21`）且 `first_slice_segment_in_pic_flag == 1`
+/// 计数；若检测到 `VCL` 切片但标志位缺失，按至少 1 帧处理。
+#[must_use]
+pub fn count_hevc_annex_b_frames(hevc_stream: &[u8]) -> usize {
+    let mut pic_starts = 0_usize;
+    let mut any_vcl = 0_usize;
+    let mut idx = 0_usize;
+
+    while idx + 6 <= hevc_stream.len() {
+        let sc_len = if idx + 4 < hevc_stream.len()
+            && hevc_stream[idx] == 0x00
+            && hevc_stream[idx + 1] == 0x00
+            && hevc_stream[idx + 2] == 0x00
+            && hevc_stream[idx + 3] == 0x01
+        {
+            4
+        } else if hevc_stream[idx] == 0x00
+            && hevc_stream[idx + 1] == 0x00
+            && hevc_stream[idx + 2] == 0x01
+        {
+            3
+        } else {
+            idx += 1;
+            continue;
+        };
+
+        let hdr_pos = idx + sc_len;
+        if hdr_pos + 3 <= hevc_stream.len()
+            && is_valid_hevc_nal_header(hevc_stream[hdr_pos], hevc_stream[hdr_pos + 1])
+        {
+            let nal_type = (hevc_stream[hdr_pos] >> 1) & 0x3F;
+            if matches!(nal_type, 0..=9 | 16..=21) {
+                any_vcl = any_vcl.saturating_add(1);
+                if (hevc_stream[hdr_pos + 2] & 0x80) != 0 {
+                    pic_starts = pic_starts.saturating_add(1);
+                }
+            }
+        }
+        idx += sc_len;
+    }
+
+    if pic_starts > 0 {
+        pic_starts
+    } else {
+        usize::from(any_vcl > 0)
+    }
+}
+
+/// 判断 `WxAM`（`wxgf`）容器内部是否包含多帧 `HEVC` 动画码流。
+#[must_use]
+pub fn is_wxam_animated(wxam_bytes: &[u8]) -> bool {
+    extract_wxam_hevc_annex_b(wxam_bytes).is_ok_and(|stream| count_hevc_annex_b_frames(stream) > 1)
+}
+
+/// 根据 `WxAM` 实际帧数与配置选项计算最终输出格式：
+/// 仅当输入为多帧且配置了 `animated_output_format` 时采用动图格式，否则返回静态 `output_format`。
+#[must_use]
+pub fn effective_wxam_output_format(
+    wxam_bytes: &[u8],
+    options: &WxamDecodeOptions,
+) -> WxamOutputFormat {
+    if let Some(anim_fmt) = options.animated_output_format
+        && is_wxam_animated(wxam_bytes)
+    {
+        anim_fmt
+    } else {
+        options.output_format
     }
 }
 
@@ -207,6 +307,16 @@ pub(crate) fn decode_wxam_bytes_to_file_with_timeout(
         ));
     }
 
+    let is_animated = options.animated_output_format.is_some()
+        && count_hevc_annex_b_frames(hevc_stream) > 1;
+    let target_fmt = if is_animated {
+        options
+            .animated_output_format
+            .unwrap_or(options.output_format)
+    } else {
+        options.output_format
+    };
+
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|err| MediaError::io(format!("创建输出目录 {}", parent.display()), &err))?;
@@ -214,10 +324,7 @@ pub(crate) fn decode_wxam_bytes_to_file_with_timeout(
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_hevc = parent.join(format!(".wxam_{pid}_{seq}.hevc"));
-    let tmp_out = parent.join(format!(
-        ".wxam_{pid}_{seq}.{}",
-        options.output_format.extension()
-    ));
+    let tmp_out = parent.join(format!(".wxam_{pid}_{seq}.{}", target_fmt.extension()));
 
     if let Err(err) = fs::write(&tmp_hevc, hevc_stream) {
         let _ = fs::remove_file(&tmp_hevc);
@@ -227,7 +334,15 @@ pub(crate) fn decode_wxam_bytes_to_file_with_timeout(
         ));
     }
 
-    let run_result = run_ffmpeg_with_timeout(ffmpeg_path, &tmp_hevc, &tmp_out, timeout);
+    let run_result = run_wxam_ffmpeg(
+        ffmpeg_path,
+        &tmp_hevc,
+        &tmp_out,
+        timeout,
+        target_fmt,
+        is_animated,
+        options.max_frames,
+    );
     let _ = fs::remove_file(&tmp_hevc);
 
     let (status, stderr_msg) = match run_result {
@@ -251,12 +366,22 @@ pub(crate) fn decode_wxam_bytes_to_file_with_timeout(
         }
     };
 
+    finalize_wxam_ffmpeg_output(output, &tmp_out, status, &stderr_msg, options)
+}
+
+fn finalize_wxam_ffmpeg_output(
+    output: &Path,
+    tmp_out: &Path,
+    status: std::process::ExitStatus,
+    stderr_msg: &str,
+    options: &WxamDecodeOptions,
+) -> Result<DecodeOutcome, MediaError> {
     if !status.success() {
-        let _ = fs::remove_file(&tmp_out);
+        let _ = fs::remove_file(tmp_out);
         let detail = if stderr_msg.is_empty() {
             format!("退出码 {:?}", status.code())
         } else {
-            stderr_msg
+            stderr_msg.to_owned()
         };
         return Ok(fallback_outcome(
             options,
@@ -264,17 +389,17 @@ pub(crate) fn decode_wxam_bytes_to_file_with_timeout(
         ));
     }
 
-    let out_len = fs::metadata(&tmp_out).map_or(0, |m| m.len());
+    let out_len = fs::metadata(tmp_out).map_or(0, |m| m.len());
     if out_len == 0 {
-        let _ = fs::remove_file(&tmp_out);
+        let _ = fs::remove_file(tmp_out);
         return Ok(fallback_outcome(
             options,
             "ffmpeg 未产出有效图像帧，已回退缩略图".to_owned(),
         ));
     }
 
-    if let Err(err) = fs::rename(&tmp_out, output) {
-        let _ = fs::remove_file(&tmp_out);
+    if let Err(err) = fs::rename(tmp_out, output) {
+        let _ = fs::remove_file(tmp_out);
         return Err(MediaError::io(
             format!("原子落盘 WxAM 解帧产物 {}", output.display()),
             &err,
@@ -295,11 +420,69 @@ enum FfmpegRunOutcome {
     TimedOut,
 }
 
+fn run_wxam_ffmpeg(
+    ffmpeg_path: &Path,
+    tmp_hevc: &Path,
+    tmp_out: &Path,
+    timeout: Duration,
+    target_fmt: WxamOutputFormat,
+    is_animated: bool,
+    max_frames: Option<u32>,
+) -> std::io::Result<FfmpegRunOutcome> {
+    if is_animated && target_fmt == WxamOutputFormat::Gif {
+        let palette_res = run_ffmpeg_with_timeout(
+            ffmpeg_path,
+            tmp_hevc,
+            tmp_out,
+            timeout,
+            target_fmt,
+            true,
+            max_frames,
+            true,
+        )?;
+        match palette_res {
+            FfmpegRunOutcome::Exited { status, stderr } => {
+                if status.success() {
+                    return Ok(FfmpegRunOutcome::Exited { status, stderr });
+                }
+                let _ = fs::remove_file(tmp_out);
+                return run_ffmpeg_with_timeout(
+                    ffmpeg_path,
+                    tmp_hevc,
+                    tmp_out,
+                    timeout,
+                    target_fmt,
+                    true,
+                    max_frames,
+                    false,
+                );
+            }
+            FfmpegRunOutcome::TimedOut => return Ok(FfmpegRunOutcome::TimedOut),
+        }
+    }
+
+    run_ffmpeg_with_timeout(
+        ffmpeg_path,
+        tmp_hevc,
+        tmp_out,
+        timeout,
+        target_fmt,
+        is_animated,
+        max_frames,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_ffmpeg_with_timeout(
     ffmpeg_path: &Path,
     tmp_hevc: &Path,
     tmp_out: &Path,
     timeout: Duration,
+    target_fmt: WxamOutputFormat,
+    is_animated: bool,
+    max_frames: Option<u32>,
+    use_gif_palette: bool,
 ) -> std::io::Result<FfmpegRunOutcome> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.arg("-y")
@@ -308,10 +491,24 @@ fn run_ffmpeg_with_timeout(
         .arg("-f")
         .arg("hevc")
         .arg("-i")
-        .arg(tmp_hevc)
-        .arg("-frames:v")
-        .arg("1")
-        .arg(tmp_out)
+        .arg(tmp_hevc);
+
+    if is_animated {
+        if use_gif_palette && target_fmt == WxamOutputFormat::Gif {
+            cmd.arg("-vf")
+                .arg("split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse");
+        }
+        if matches!(target_fmt, WxamOutputFormat::Gif | WxamOutputFormat::Webp) {
+            cmd.arg("-loop").arg("0");
+        }
+        if let Some(limit) = max_frames.filter(|&n| n > 0) {
+            cmd.arg("-frames:v").arg(limit.to_string());
+        }
+    } else {
+        cmd.arg("-frames:v").arg("1");
+    }
+
+    cmd.arg(tmp_out)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

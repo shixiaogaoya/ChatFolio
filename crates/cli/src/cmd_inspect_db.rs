@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use chatfolio_core_db::synthetic::generate_synthetic_account;
 use chatfolio_core_db::{
     AccountBinding, AccountDb, DiscoverConfig, ParsedContent, RichMessageRecord,
-    discover_accounts, open_offline_source,
+    discover_accounts, open_offline_source, read_plaintext_import_metadata,
 };
 use chatfolio_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
 
@@ -131,6 +131,11 @@ fn execute(args: &InspectDbArgs) -> Result<(), String> {
         return print_account_inspection(&db, args.session.as_deref(), limit);
     }
 
+    let db = open_workspace_inspect_db(args)?;
+    print_account_inspection(&db, args.session.as_deref(), limit)
+}
+
+fn open_workspace_inspect_db(args: &InspectDbArgs) -> Result<AccountDb, String> {
     let Some(workspace) = args.workspace.as_deref() else {
         return Err("缺少 --workspace".to_owned());
     };
@@ -144,16 +149,25 @@ fn execute(args: &InspectDbArgs) -> Result<(), String> {
     let vault_meta = read_vault_metadata_and_v2_key(workspace, account_id)
         .ok()
         .map(|(meta, _)| meta);
+    let plaintext_meta = read_plaintext_import_metadata(workspace, account_id)
+        .ok()
+        .flatten();
     let resolved_wxid = vault_meta
         .as_ref()
         .map(|m| m.wxid.trim())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            plaintext_meta
+                .as_ref()
+                .map(|m| m.wxid.trim())
+                .filter(|s| !s.is_empty())
+        })
         .map_or_else(
             || extract_wxid_from_account_id(account_id),
             ToOwned::to_owned,
         );
 
-    let db = match args.source.as_deref() {
+    match args.source.as_deref() {
         Some(src) if is_direct_account_dir(src) => AccountDb::open(AccountBinding {
             account_id: account_id.to_owned(),
             wxid: resolved_wxid.clone(),
@@ -170,22 +184,33 @@ fn execute(args: &InspectDbArgs) -> Result<(), String> {
             AccountDb::open(binding)
         }
         None => {
-            let inferred_source = vault_meta.as_ref().and_then(|meta| {
-                let p = Path::new(meta.db_storage_dir.trim());
-                if p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("db_storage"))
-                    && let Some(parent) = p.parent()
-                    && !parent
-                        .file_name()
+            let inferred_source = vault_meta
+                .as_ref()
+                .and_then(|meta| {
+                    let p = Path::new(meta.db_storage_dir.trim());
+                    if p.file_name()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("xwechat_files"))
-                    && parent.is_dir()
-                {
-                    return Some(parent.to_path_buf());
-                }
-                None
-            });
+                        .is_some_and(|n| n.eq_ignore_ascii_case("db_storage"))
+                        && let Some(parent) = p.parent()
+                        && !parent
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("xwechat_files"))
+                        && parent.is_dir()
+                    {
+                        return Some(parent.to_path_buf());
+                    }
+                    None
+                })
+                .or_else(|| {
+                    plaintext_meta
+                        .as_ref()
+                        .and_then(|meta| meta.source_account_dir.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_dir())
+                });
             AccountDb::open(AccountBinding {
                 account_id: account_id.to_owned(),
                 wxid: resolved_wxid.clone(),
@@ -195,9 +220,7 @@ fn execute(args: &InspectDbArgs) -> Result<(), String> {
             })
         }
     }
-    .map_err(|err| format!("只读打开账号库失败: {err}"))?;
-
-    print_account_inspection(&db, args.session.as_deref(), limit)
+    .map_err(|err| format!("只读打开账号库失败: {err}"))
 }
 
 fn extract_wxid_from_account_id(account_id: &str) -> String {
@@ -454,8 +477,14 @@ fn describe_parsed_content(content: &ParsedContent) -> String {
         ParsedContent::Voice {
             length_ms,
             voice_format,
+            transcript,
             ..
-        } => format!("Voice(length_ms={length_ms:?}, fmt={voice_format:?})"),
+        } => match transcript.as_deref() {
+            Some(t) if !t.is_empty() => format!(
+                "Voice(length_ms={length_ms:?}, fmt={voice_format:?}, transcript={t})"
+            ),
+            _ => format!("Voice(length_ms={length_ms:?}, fmt={voice_format:?})"),
+        },
         ParsedContent::Video {
             md5,
             play_length_sec,

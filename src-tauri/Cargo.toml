@@ -20,11 +20,15 @@ chatfolio-core-db = { path = "../crates/core-db" }
 chatfolio-core-export = { path = "../crates/core-export" }
 chatfolio-core-key = { path = "../crates/core-key" }
 chatfolio-core-media = { path = "../crates/core-media" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rfd = "0.15"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tauri = { version = "2", features = [] }
 tauri-plugin-updater = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
 zeroize = "1.8"
 
 [dev-dependencies]

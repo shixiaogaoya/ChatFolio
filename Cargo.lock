@@ -559,13 +559,17 @@ dependencies = [
  "chatfolio-core-export",
  "chatfolio-core-key",
  "chatfolio-core-media",
+ "reqwest",
  "rfd",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
  "tempfile",
+ "tokio",
  "zeroize",
 ]
 
@@ -623,6 +627,8 @@ version = "0.1.0"
 dependencies = [
  "chatfolio-core-db",
  "chatfolio-core-media",
+ "crc32fast",
+ "flate2",
  "rusqlite",
  "serde",
  "serde_json",

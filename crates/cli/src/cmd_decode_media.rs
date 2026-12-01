@@ -121,7 +121,13 @@ fn parse_args(args: &[String]) -> Result<DecodeMediaArgs, String> {
                 out.wxam_format = match val.to_ascii_lowercase().as_str() {
                     "jpg" | "jpeg" => WxamOutputFormat::Jpeg,
                     "png" => WxamOutputFormat::Png,
-                    _ => return Err(format!("不支持的 --wxam-format 值 `{val}`（仅支持 jpg/png）")),
+                    "gif" => WxamOutputFormat::Gif,
+                    "webp" => WxamOutputFormat::Webp,
+                    _ => {
+                        return Err(format!(
+                            "不支持的 --wxam-format 值 `{val}`（仅支持 jpg/png/gif/webp）"
+                        ));
+                    }
                 };
             }
             "--out" => out.out_path = Some(PathBuf::from(parse_flag_value(args, &mut idx, "--out")?)),
@@ -332,7 +338,13 @@ fn run_image_decode(args: &DecodeMediaArgs, image_path: &Path) -> Result<(), Str
     let wxam_options = WxamDecodeOptions {
         ffmpeg_path: args.ffmpeg_path.clone(),
         thumbnail_path: args.thumb_path.clone(),
-        output_format: args.wxam_format,
+        output_format: if args.wxam_format.is_animated_capable() {
+            WxamOutputFormat::Png
+        } else {
+            args.wxam_format
+        },
+        animated_output_format: args.wxam_format.is_animated_capable().then_some(args.wxam_format),
+        max_frames: None,
     };
 
     if !image_path.is_file() {
@@ -908,7 +920,7 @@ pub fn print_help() {
     println!("  --sample <v2_sample_dat> 可选 V2 先验校验样本文件");
     println!("  --ffmpeg <ffmpeg_path>   可选本机 ffmpeg 可执行路径（用于 WxAM 解帧）");
     println!("  --thumb <thumb_path>     可选缩略图路径（WxAM 降级时回传）");
-    println!("  --wxam-format <jpg|png>  WxAM 目标输出格式（默认 jpg）");
+    println!("  --wxam-format <jpg|png|gif|webp>  WxAM 目标输出格式（默认 jpg；动图支持 gif/webp）");
     println!("语音转码模式:");
     println!("  --silk-file <path>       将本地 SILK v3 文件转为 24kHz 单声道 WAV");
     println!("  --voice-db <path>        读取 media_*.db 目录或文件内嵌 SILK BLOB 并转 WAV");

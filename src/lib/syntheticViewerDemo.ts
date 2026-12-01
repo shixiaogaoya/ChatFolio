@@ -4,12 +4,19 @@
  */
 import type {
   AppError,
+  AttachmentActionResult,
   AttachmentMetaDto,
   ContactInfo,
   GetSessionMessagesInput,
+  ResolvedAttachmentDto,
   ResolvedMediaDto,
+  ResolvedVideoDto,
+  ResolveViewerAttachmentInput,
   ResolveViewerImageInput,
+  ResolveViewerVideoInput,
   ResolveViewerVoiceInput,
+  SaveCachedMediaResult,
+  SaveViewerAttachmentInput,
   ViewerAccountContextDto,
   ViewerMessageDto,
   ViewerMessagePageDto,
@@ -746,6 +753,8 @@ function buildPeer01Messages(): ViewerMessageDto[] {
         length_ms: 1400,
         voice_format: 4,
         client_msg_id: "synth_voice_01",
+        transcript:
+          "明早十点同步一下离线语音转文字和倍速连播的验收进度。",
       },
     },
     {
@@ -790,6 +799,7 @@ function buildPeer01Messages(): ViewerMessageDto[] {
         local_cache_key: SYNTH_CACHE_KEYS.EMOJI_CACHED,
         width: 112,
         height: 112,
+        caption: "微笑贴纸（emoticon.db）",
         card: {
           category: "emoji",
           title: "合成微笑贴纸",
@@ -954,9 +964,14 @@ function buildPeer01Messages(): ViewerMessageDto[] {
                   {
                     sender_name: "林安",
                     timestamp_label: "14:10",
-                    data_type: 3,
+                    data_type: 2,
                     kind: "image",
-                    summary: "[图片] 架构草图缩略图（此层已达深度截断边界）",
+                    summary: "[图片] 架构草图缩略图（点击可直接在灯箱预览）",
+                    media_md5: SYNTH_MD5.IMAGE_NORMAL,
+                    thumb_md5: SYNTH_MD5.IMAGE_NORMAL,
+                    data_id: "synth_rec_img_01",
+                    file_size: 4096,
+                    media_ext: "png",
                     children: [],
                   },
                 ],
@@ -1359,8 +1374,10 @@ export function getSyntheticViewerAccountContext(): ViewerAccountContextDto {
     has_contact_db: true,
     has_head_image_db: true,
     has_hardlink_db: true,
+    has_emoticon_db: true,
     has_media_shards: true,
     has_v2_media_key: true,
+    has_emoticon_key: true,
     has_ffmpeg_configured: false,
     ffmpeg_source: "none",
   };
@@ -1479,7 +1496,11 @@ export function resolveSyntheticViewerImage(
     };
   }
 
-  if (input.md5 === SYNTH_MD5.IMAGE_NORMAL) {
+  if (
+    input.md5 === SYNTH_MD5.IMAGE_NORMAL ||
+    input.thumb_md5 === SYNTH_MD5.IMAGE_NORMAL ||
+    input.record_data_id === "synth_rec_img_01"
+  ) {
     return {
       status: "decoded",
       cache_key:
@@ -1540,4 +1561,110 @@ export function getSyntheticCachedMediaBytes(cacheKey: string): ArrayBuffer {
     } satisfies AppError;
   }
   return entry.bytes.slice().buffer;
+}
+
+const SYNTH_DANGEROUS_EXTS = new Set([
+  "exe",
+  "msi",
+  "bat",
+  "cmd",
+  "ps1",
+  "vbs",
+  "js",
+  "lnk",
+]);
+
+export function resolveSyntheticViewerVideo(
+  input: ResolveViewerVideoInput,
+): ResolvedVideoDto {
+  if (input.md5 === SYNTH_MD5.VIDEO_LOCAL) {
+    return {
+      status: "fallback_thumbnail",
+      stream_url: null,
+      mime_type: null,
+      file_size: 14_820_000,
+      thumb_cache_key: SYNTH_CACHE_KEYS.IMAGE_WXAM_THUMB,
+      thumb_mime_type: "image/png",
+      reason:
+        "纯浏览器预览模式无本地盘符视频流，已展示合成视频缩略图；桌面版可通过 chatfolio-media:// Range 流式播放与拖动进度条。",
+    };
+  }
+  return {
+    status: "not_found",
+    stream_url: null,
+    mime_type: null,
+    file_size: null,
+    thumb_cache_key: null,
+    thumb_mime_type: null,
+    reason: "本地未找到该视频文件与缩略图（纯离线只读，不请求远端视频）。",
+  };
+}
+
+export function resolveSyntheticViewerAttachment(
+  input: ResolveViewerAttachmentInput,
+): ResolvedAttachmentDto {
+  const matched =
+    input.md5 && SYNTH_ATTACHMENTS[input.md5]
+      ? SYNTH_ATTACHMENTS[input.md5]
+      : null;
+  const displayName =
+    input.file_name?.trim() || matched?.file_name || "ChatFolio_合成附件.pdf";
+  const ext = displayName.includes(".")
+    ? displayName.split(".").pop()?.toLowerCase() ?? null
+    : null;
+  const blocked = !ext || SYNTH_DANGEROUS_EXTS.has(ext);
+  return {
+    exists_locally: Boolean(matched || input.file_name),
+    file_name: displayName,
+    relative_path: matched?.relative_path ?? `msg/file/2026-11/${displayName}`,
+    file_size: matched?.file_size ?? 24_576,
+    extension: ext,
+    can_direct_open: !blocked,
+    open_block_reason: blocked
+      ? `安全拦截：可执行或未知扩展名 \`.${ext ?? "none"}\` 禁止直接打开。`
+      : null,
+  };
+}
+
+export function revealSyntheticViewerAttachment(
+  input: ResolveViewerAttachmentInput,
+): AttachmentActionResult {
+  const name = input.file_name?.trim() || "合成附件";
+  return {
+    ok: true,
+    message: `浏览器预览模式模拟：将在系统资源管理器选中 ${name}（桌面端实际拉起 explorer.exe /select）。`,
+  };
+}
+
+export function openSyntheticViewerAttachment(
+  input: ResolveViewerAttachmentInput,
+): AttachmentActionResult {
+  const resolved = resolveSyntheticViewerAttachment(input);
+  if (!resolved.can_direct_open) {
+    throw {
+      code: "INVALID_ARGUMENT",
+      message:
+        resolved.open_block_reason ?? "安全拦截：禁止直接打开高风险可执行文件。",
+      hint: "请改用资源管理器定位或另存副本查看。",
+    } satisfies AppError;
+  }
+  return {
+    ok: true,
+    message: `浏览器预览模式模拟：已由系统默认程序打开 ${resolved.file_name}。`,
+  };
+}
+
+export function saveSyntheticViewerAttachmentAs(
+  input: SaveViewerAttachmentInput,
+): SaveCachedMediaResult {
+  const fileName =
+    input.suggested_file_name?.trim() ||
+    input.file_name?.trim() ||
+    "ChatFolio_合成附件.pdf";
+  return {
+    saved: true,
+    cancelled: false,
+    saved_path: fileName,
+    byte_len: 20_480,
+  };
 }

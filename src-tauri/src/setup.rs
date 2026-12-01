@@ -7,17 +7,21 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use chatfolio_core_crypto::{
-    DbDecryptOutcome, DecryptAccountOptions, KeyHex, KeyMode, KeySet, OfflineV2MediaKey,
-    decrypt_account,
+    DbDecryptOutcome, DecryptAccountOptions, KeyHex, KeyMode, KeySet, OfflineEmoticonKey,
+    OfflineV2MediaKey, decrypt_account,
 };
 use chatfolio_core_db::{
-    DiscoverConfig, SourceKind, discover_accounts, read_account_self_identity,
+    DiscoverConfig, PlaintextImportMetadata, PlaintextImportOptions, SourceKind, discover_accounts,
+    import_plaintext_db_dir as core_import_plaintext_db_dir, read_account_self_identity,
+    read_plaintext_import_metadata,
 };
 use chatfolio_core_key::{
-    AccountSourceKind, ExternalKeyProvider, KeyError, KeyProvider, KeyRequest,
-    ReadOnlyMemoryScanner, ScanControl, ScanProgress, VaultMetadata, VerifiedKeySetReport,
-    discover_providers, list_vault_accounts, load_and_verify_vault, save_verified_vault,
-    validate_account_id, vault_file_path, verify_keyset_against_db_storage,
+    AccountSourceKind, ExternalKeyProvider, KEY_RULES_DIR_NAME, KeyError, KeyProvider,
+    KeyRequest, LoadedRulePackSummary, ReadOnlyMemoryScanner, ScanControl, ScanProgress,
+    VaultMetadata, VerifiedKeySetReport, WechatRuntimeDiagnostics, discover_providers,
+    list_vault_accounts, load_and_verify_vault, load_effective_scan_rules,
+    probe_wechat_runtime_diagnostics, save_verified_vault, validate_account_id, vault_file_path,
+    verify_keyset_against_db_storage,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -108,6 +112,8 @@ pub struct ImportManualKeyInput {
     pub key_mode: String,
     pub offline_v2_key_hex: Option<String>,
     pub offline_v2_xor_hex: Option<String>,
+    #[serde(default)]
+    pub offline_emoticon_key_hex: Option<String>,
 }
 
 impl Drop for ImportManualKeyInput {
@@ -118,6 +124,9 @@ impl Drop for ImportManualKeyInput {
         }
         if let Some(ref mut v2_xor) = self.offline_v2_xor_hex {
             v2_xor.zeroize();
+        }
+        if let Some(ref mut em_key) = self.offline_emoticon_key_hex {
+            em_key.zeroize();
         }
     }
 }
@@ -140,6 +149,10 @@ impl fmt::Debug for ImportManualKeyInput {
             .field(
                 "offline_v2_xor_hex",
                 &self.offline_v2_xor_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "offline_emoticon_key_hex",
+                &self.offline_emoticon_key_hex.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
     }
@@ -166,6 +179,8 @@ pub struct VaultSummaryDto {
     pub per_db_key_count: usize,
     pub has_v2_media_key: bool,
     pub v2_media_fingerprint: Option<String>,
+    pub has_emoticon_key: bool,
+    pub emoticon_key_fingerprint: Option<String>,
     pub verified_dbs: Vec<String>,
     pub anchor_db: Option<String>,
     pub saved_at_unix: u64,
@@ -200,6 +215,41 @@ pub struct DecryptRunSummaryDto {
     pub wal_dbs_merged: usize,
     pub wal_frames_applied: usize,
     pub entries: Vec<DecryptEntryDto>,
+}
+
+/// 规则包加载情况与微信 `4.x+` 运行时脱敏联合诊断 DTO（不含本地绝对路径/PID/密钥）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyRulesDiagnosticsDto {
+    pub packs: Vec<LoadedRulePackSummary>,
+    pub warnings: Vec<String>,
+    pub runtime: WechatRuntimeDiagnostics,
+    pub workspace_rules_dir_exists: bool,
+}
+
+/// 外部已解密明文 `SQLite` 目录直导请求参数。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportPlaintextDbDirInput {
+    pub source_db_dir: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub wxid: Option<String>,
+    #[serde(default)]
+    pub source_account_dir: Option<String>,
+    #[serde(default)]
+    pub force_overwrite: bool,
+}
+
+/// 外部明文 `SQLite` 目录直导完成汇总 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportPlaintextDbResultDto {
+    pub account_id: String,
+    pub wxid: String,
+    pub target_db_dir: String,
+    pub metadata_path: String,
+    pub imported_db_count: usize,
+    pub imported_files: Vec<String>,
+    pub imported_at_unix: u64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -450,6 +500,14 @@ fn discover_setup_accounts_in_workspace_inner(
         }
     }
 
+    collect_plaintext_import_setup_items(
+        workspace_dir,
+        active_account_id,
+        viewer,
+        &mut seen_account_ids,
+        &mut items,
+    );
+
     items.sort_by(|a, b| {
         b.is_active
             .cmp(&a.is_active)
@@ -458,6 +516,288 @@ fn discover_setup_accounts_in_workspace_inner(
     });
 
     Ok(items)
+}
+
+fn collect_plaintext_import_setup_items(
+    workspace_dir: &Path,
+    active_account_id: Option<&str>,
+    viewer: Option<&ViewerState>,
+    seen_account_ids: &mut HashSet<String>,
+    items: &mut Vec<SetupAccountItem>,
+) {
+    let accounts_root = workspace_dir.join("accounts");
+    let Ok(entries) = fs::read_dir(&accounts_root) else {
+        return;
+    };
+    let mut dir_names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    dir_names.sort();
+
+    for account_id in dir_names {
+        if seen_account_ids.contains(&account_id) || validate_account_id(&account_id).is_err() {
+            continue;
+        }
+        let Ok(Some(meta)) = read_plaintext_import_metadata(workspace_dir, &account_id) else {
+            continue;
+        };
+        if seen_account_ids.insert(account_id) {
+            items.push(build_plaintext_import_setup_item(
+                meta,
+                workspace_dir,
+                active_account_id,
+                viewer,
+            ));
+        }
+    }
+}
+
+fn build_plaintext_import_setup_item(
+    meta: PlaintextImportMetadata,
+    workspace_dir: &Path,
+    active_account_id: Option<&str>,
+    viewer: Option<&ViewerState>,
+) -> SetupAccountItem {
+    let account_id = meta.account_id;
+    let wxid = if meta.wxid.trim().is_empty() {
+        extract_wxid_from_account_id(&account_id)
+    } else {
+        meta.wxid.trim().to_owned()
+    };
+    let account_ws_dir = workspace_dir.join("accounts").join(&account_id);
+    let db_dir = account_ws_dir.join("db");
+    let decrypted_db_count = count_sqlite_main_dbs(&db_dir);
+    let has_decrypted_db = decrypted_db_count > 0;
+    let source_account_dir = meta
+        .source_account_dir
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir());
+    let latest_activity_unix = compute_latest_activity_unix(None, &account_ws_dir);
+    let is_active = active_account_id == Some(account_id.as_str());
+    let identity =
+        resolve_account_identity_if_ready(&account_id, &wxid, &db_dir, has_decrypted_db, viewer);
+    let display_name = identity
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| wxid.clone());
+
+    SetupAccountItem {
+        account_id,
+        wxid,
+        display_name,
+        nick_name: identity.nick_name,
+        alias: identity.alias,
+        has_avatar: identity.has_avatar,
+        source_kind: "plaintext_import".to_owned(),
+        source_account_dir,
+        db_storage_dir: None,
+        has_source_db_storage: false,
+        has_vault: false,
+        has_decrypted_db,
+        is_active,
+        latest_activity_unix,
+        decrypted_db_count,
+    }
+}
+
+/// 当缺失 `vault.dpapi` 时，从 `plaintext_import.json` 回退解析 `wxid` 与关联只读媒体源目录。
+pub(crate) fn resolve_fallback_plaintext_identity(
+    workspace_dir: &Path,
+    account_id: &str,
+) -> (Option<String>, Option<PathBuf>, bool) {
+    let Ok(Some(meta)) = read_plaintext_import_metadata(workspace_dir, account_id) else {
+        return (None, None, false);
+    };
+    let wxid = Some(meta.wxid.trim().to_owned()).filter(|s| !s.is_empty());
+    let src_dir = meta
+        .source_account_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    (wxid, src_dir, true)
+}
+
+/// 查询当前生效的外置/内置扫 `Key` 规则包清单与脱敏微信 `4.x+` 运行时/`PE` 版本诊断。
+pub fn get_key_rules_diagnostics(
+    pe_path_override: Option<&str>,
+) -> Result<KeyRulesDiagnosticsDto, SetupErrorDto> {
+    let cfg = load_active_config()?;
+    let install_dir = current_install_dir();
+    let pe_override = pe_path_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    get_key_rules_diagnostics_in_workspace(
+        Path::new(&cfg.workspace_dir),
+        install_dir.as_deref(),
+        pe_override,
+    )
+}
+
+/// 在指定工作区和安装目录执行脱敏扫 `Key` 规则与微信运行时诊断。
+pub fn get_key_rules_diagnostics_in_workspace(
+    workspace_dir: &Path,
+    install_dir: Option<&Path>,
+    pe_path_override: Option<&Path>,
+) -> Result<KeyRulesDiagnosticsDto, SetupErrorDto> {
+    let loaded = load_effective_scan_rules(Some(workspace_dir), install_dir, None)?;
+    let runtime = probe_wechat_runtime_diagnostics(&loaded.rules, pe_path_override);
+    let workspace_rules_dir_exists = workspace_dir.join(KEY_RULES_DIR_NAME).is_dir();
+    Ok(KeyRulesDiagnosticsDto {
+        packs: loaded.packs,
+        warnings: loaded.warnings,
+        runtime,
+        workspace_rules_dir_exists,
+    })
+}
+
+/// 从外部已解密明文 `SQLite` 目录直导至工作区 `accounts/<account_id>/db/` 并落盘 `plaintext_import.json`。
+pub fn import_plaintext_db_dir_with_viewer_and_fts(
+    input: &ImportPlaintextDbDirInput,
+    viewer: &ViewerState,
+    fts: &FtsState,
+) -> Result<ImportPlaintextDbResultDto, SetupErrorDto> {
+    let paths = config::resolve_config_paths().map_err(|msg| {
+        SetupErrorDto::new(
+            "CONFIG_ERROR",
+            msg,
+            "请检查 LOCALAPPDATA 或 USERPROFILE 环境变量配置。",
+        )
+    })?;
+    import_plaintext_db_dir_with_paths_and_states(&paths, input, viewer, Some(fts))
+}
+
+/// 在指定 [`ConfigPaths`]、[`ViewerState`] 与可选 [`FtsState`] 下执行账号排他锁保护的明文库直导。
+pub fn import_plaintext_db_dir_with_paths_and_states(
+    paths: &ConfigPaths,
+    input: &ImportPlaintextDbDirInput,
+    viewer: &ViewerState,
+    fts: Option<&FtsState>,
+) -> Result<ImportPlaintextDbResultDto, SetupErrorDto> {
+    let source_raw = input.source_db_dir.trim();
+    if source_raw.is_empty() || source_raw.contains('\0') {
+        return Err(SetupErrorDto::new(
+            "INVALID_ARGUMENT",
+            "源明文数据库目录路径为空或包含非法空字符。",
+            "请选择包含已解密微信 .db 文件的本地目录。",
+        ));
+    }
+
+    let account_id = resolve_plaintext_target_account_id(input);
+    validate_account_id(&account_id)?;
+    let wxid = input
+        .wxid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(account_id.as_str())
+        .to_owned();
+
+    let cfg = config::load_global_config_with_paths(paths).map_err(|msg| {
+        SetupErrorDto::new(
+            "CONFIG_ERROR",
+            msg,
+            "请检查工作区 config.json 与 bootstrap.json 是否格式正确。",
+        )
+    })?;
+    let workspace_dir = PathBuf::from(&cfg.workspace_dir);
+    let source_account_path = input
+        .source_account_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let guards = acquire_account_exclusive_guards(&account_id, viewer, fts)?;
+    let report = core_import_plaintext_db_dir(&PlaintextImportOptions {
+        workspace_dir: &workspace_dir,
+        account_id: &account_id,
+        wxid: &wxid,
+        source_db_dir: Path::new(source_raw),
+        source_account_dir: source_account_path.as_deref(),
+        force_overwrite: input.force_overwrite,
+    })
+    .map_err(map_plaintext_import_error)?;
+
+    config::update_active_account_id_with_paths(paths, Some(account_id.clone())).map_err(
+        |msg| {
+            SetupErrorDto::new(
+                "CONFIG_ERROR",
+                msg,
+                "明文库已完成导入，但更新 config.json 中的激活账号失败。",
+            )
+        },
+    )?;
+    drop(guards);
+    viewer.invalidate_all();
+
+    Ok(ImportPlaintextDbResultDto {
+        account_id: report.account_id,
+        wxid: report.wxid,
+        target_db_dir: report.target_db_dir.to_string_lossy().into_owned(),
+        metadata_path: report.metadata_path.to_string_lossy().into_owned(),
+        imported_db_count: report.imported_db_count,
+        imported_files: report.imported_files,
+        imported_at_unix: report.imported_at_unix,
+    })
+}
+
+fn resolve_plaintext_target_account_id(input: &ImportPlaintextDbDirInput) -> String {
+    if let Some(explicit) = input
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_owned();
+    }
+    if let Some(wxid) = input
+        .wxid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && validate_account_id(wxid).is_ok()
+    {
+        return wxid.to_owned();
+    }
+    "plaintext_import".to_owned()
+}
+
+fn map_plaintext_import_error(err: chatfolio_core_db::DbError) -> SetupErrorDto {
+    let msg = err.to_string();
+    if msg.contains("[WORKSPACE_OVERLAP]") {
+        return SetupErrorDto::new(
+            "WORKSPACE_OVERLAP",
+            msg,
+            "源明文库目录必须独立于 ChatFolio 工作目录，绝不可互为父子或相同目录。",
+        );
+    }
+    if msg.contains("[ENCRYPTED_DB_NOT_PLAINTEXT]") {
+        return SetupErrorDto::new(
+            "ENCRYPTED_DB_NOT_PLAINTEXT",
+            msg,
+            "检测到目录内含未解密 SQLCipher 4 文件，请先在步骤 2 获取密钥并解密。",
+        );
+    }
+    if msg.contains("[PLAINTEXT_DB_EXISTS]") {
+        return SetupErrorDto::new(
+            "PLAINTEXT_DB_EXISTS",
+            msg,
+            "目标账号已存在本地数据库；如需覆盖更新请勾选「覆盖现有数据库」。",
+        );
+    }
+    if msg.contains("[INVALID_PLAINTEXT_DB]") {
+        return SetupErrorDto::new(
+            "INVALID_PLAINTEXT_DB",
+            msg,
+            "请确认所选目录内至少包含 contact.db / session.db / message_0.db 之一。",
+        );
+    }
+    AppError::from(err)
 }
 
 /// 扫描 `<workspace_dir>/providers/` 与安装目录 `providers/` 下外部扩展清单。
@@ -557,7 +897,12 @@ pub fn scan_account_key_in_workspace_with_control(
         input.source_account_dir.as_deref(),
     );
 
-    let scanner = ReadOnlyMemoryScanner::new();
+    let loaded = load_effective_scan_rules(
+        Some(workspace_dir),
+        current_install_dir().as_deref(),
+        None,
+    )?;
+    let scanner = ReadOnlyMemoryScanner::with_rules(loaded.rules);
     let key_set = scanner.acquire_verified_keyset_with_control(&request, control)?;
     let source_kind = if input.is_offline {
         AccountSourceKind::OfflineDirectory
@@ -640,6 +985,12 @@ pub fn import_manual_key_in_workspace(
         input.offline_v2_xor_hex.as_deref(),
     )? {
         key_set.v2_media_key = Some(v2_media_key);
+    }
+
+    if let Some(emoticon_key) =
+        parse_optional_emoticon_key(input.offline_emoticon_key_hex.as_deref())?
+    {
+        key_set.emoticon_key = Some(emoticon_key);
     }
 
     save_verified_keyset_and_summarize(
@@ -1123,6 +1474,11 @@ fn build_vault_summary_dto(
             .v2_media_key
             .as_ref()
             .map(OfflineV2MediaKey::redacted_tag),
+        has_emoticon_key: key_set.emoticon_key.is_some(),
+        emoticon_key_fingerprint: key_set
+            .emoticon_key
+            .as_ref()
+            .map(OfflineEmoticonKey::redacted_tag),
         verified_dbs: report.verified_dbs.clone(),
         anchor_db: report.anchor_db_rel_path.clone(),
         saved_at_unix: metadata.saved_at_unix,
@@ -1196,6 +1552,25 @@ fn parse_optional_v2_media_key(
     })?;
 
     Ok(Some(v2))
+}
+
+fn parse_optional_emoticon_key(
+    key_hex_opt: Option<&str>,
+) -> Result<Option<OfflineEmoticonKey>, SetupErrorDto> {
+    let Some(aes_hex) = key_hex_opt
+        .map(|s| Zeroizing::new(s.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let emoticon = OfflineEmoticonKey::from_aes_hex(&aes_hex).map_err(|_| {
+        KeyError::InvalidKeyFormat {
+            detail: "offline_emoticon_key_hex 必须为 32 位合法十六进制字符串".to_owned(),
+        }
+    })?;
+
+    Ok(Some(emoticon))
 }
 
 fn parse_v2_xor_hex(raw: &str) -> Result<u8, SetupErrorDto> {
@@ -1633,6 +2008,7 @@ mod tests {
                     key_mode: "passphrase".to_owned(),
                     offline_v2_key_hex: None,
                     offline_v2_xor_hex: None,
+                    offline_emoticon_key_hex: None,
                 },
             ),
             "wrong key must be rejected",
@@ -1655,6 +2031,7 @@ mod tests {
                     key_mode: "auto".to_owned(),
                     offline_v2_key_hex: None,
                     offline_v2_xor_hex: None,
+                    offline_emoticon_key_hex: None,
                 },
             ),
             "malformed hex must fail",
@@ -1698,6 +2075,7 @@ mod tests {
                     key_mode: "passphrase".to_owned(),
                     offline_v2_key_hex: Some(SYNTHETIC_V2_AES_HEX.to_owned()),
                     offline_v2_xor_hex: Some("0x5a".to_owned()),
+                    offline_emoticon_key_hex: Some("11223344556677889900aabbccddeeff".to_owned()),
                 },
             ),
             "valid manual import must succeed",
@@ -1707,9 +2085,17 @@ mod tests {
         assert!(summary.master_fingerprint.as_deref().is_some_and(|f| f.starts_with("fp:")));
         assert!(summary.has_v2_media_key);
         assert!(summary.v2_media_fingerprint.as_deref().is_some_and(|f| f.starts_with("fp:")));
+        assert!(summary.has_emoticon_key);
+        assert!(
+            summary
+                .emoticon_key_fingerprint
+                .as_deref()
+                .is_some_and(|f| f.starts_with("fp:"))
+        );
         assert_eq!(summary.verified_dbs, vec!["contact/contact.db".to_owned()]);
         assert_eq!(summary.anchor_db.as_deref(), Some("contact/contact.db"));
         assert!(!format!("{summary:?}").contains("001122334455"));
+        assert!(!format!("{summary:?}").contains("aabbccddeeff"));
 
         let inspected = must_ok(
             inspect_account_vault_in_workspace(&workspace, "wxid_synthetic_manual", None),
@@ -1746,6 +2132,7 @@ mod tests {
                     key_mode: "auto".to_owned(),
                     offline_v2_key_hex: Some(SYNTHETIC_V2_AES_HEX.to_owned()),
                     offline_v2_xor_hex: None,
+                    offline_emoticon_key_hex: None,
                 },
             ),
             "keyset json import must succeed",
@@ -1853,6 +2240,7 @@ mod tests {
                     key_mode: "passphrase".to_owned(),
                     offline_v2_key_hex: None,
                     offline_v2_xor_hex: None,
+                    offline_emoticon_key_hex: None,
                 },
             ),
             "import manual key",
@@ -1957,5 +2345,268 @@ mod tests {
             "read account self avatar",
         );
         assert!(avatar_bytes.starts_with(b"\x89PNG"));
+    }
+
+    fn build_synthetic_pe64_with_version(
+        rdata_payload: &[u8],
+        major: u16,
+        minor: u16,
+        build: u16,
+        rev: u16,
+    ) -> Vec<u8> {
+        const PE_OFFSET: u32 = 0x80;
+        const FILE_HDR_OFFSET: usize = PE_OFFSET as usize + 4;
+        const OPT_HDR_OFFSET: usize = FILE_HDR_OFFSET + 20;
+        const OPT_HDR_SIZE: u16 = 0xf0;
+        const SEC0_OFFSET: usize = OPT_HDR_OFFSET + OPT_HDR_SIZE as usize;
+        const SEC1_OFFSET: usize = SEC0_OFFSET + 40;
+        const RAW0_OFFSET: u32 = 0x400;
+
+        let mut rsrc_payload = Vec::with_capacity(80);
+        rsrc_payload.extend_from_slice(b"\x00\x00VS_VERSION_INFO\x00\x00");
+        rsrc_payload.extend_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+        rsrc_payload.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+        let ver_high = (u32::from(major) << 16) | u32::from(minor);
+        let ver_low = (u32::from(build) << 16) | u32::from(rev);
+        rsrc_payload.extend_from_slice(&ver_high.to_le_bytes());
+        rsrc_payload.extend_from_slice(&ver_low.to_le_bytes());
+        rsrc_payload.extend_from_slice(&ver_high.to_le_bytes());
+        rsrc_payload.extend_from_slice(&ver_low.to_le_bytes());
+        rsrc_payload.resize(rsrc_payload.len() + 36, 0);
+
+        let rdata_size = rdata_payload.len().max(0x40);
+        let raw1_offset_usize = RAW0_OFFSET as usize + ((rdata_size + 0x1ff) & !0x1ff);
+        let rsrc_size = rsrc_payload.len().max(0x40);
+        let mut img = vec![0_u8; raw1_offset_usize + rsrc_size];
+
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3c..0x40].copy_from_slice(&PE_OFFSET.to_le_bytes());
+        img[PE_OFFSET as usize..PE_OFFSET as usize + 4].copy_from_slice(b"PE\0\0");
+        img[FILE_HDR_OFFSET..FILE_HDR_OFFSET + 2].copy_from_slice(&0x8664_u16.to_le_bytes());
+        img[FILE_HDR_OFFSET + 2..FILE_HDR_OFFSET + 4].copy_from_slice(&2_u16.to_le_bytes());
+        img[FILE_HDR_OFFSET + 16..FILE_HDR_OFFSET + 18]
+            .copy_from_slice(&OPT_HDR_SIZE.to_le_bytes());
+        img[FILE_HDR_OFFSET + 18..FILE_HDR_OFFSET + 20].copy_from_slice(&0x2022_u16.to_le_bytes());
+        img[OPT_HDR_OFFSET..OPT_HDR_OFFSET + 2].copy_from_slice(&0x020b_u16.to_le_bytes());
+        img[OPT_HDR_OFFSET + 32..OPT_HDR_OFFSET + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+        img[OPT_HDR_OFFSET + 36..OPT_HDR_OFFSET + 40].copy_from_slice(&0x200_u32.to_le_bytes());
+        img[OPT_HDR_OFFSET + 56..OPT_HDR_OFFSET + 60].copy_from_slice(&0x4000_u32.to_le_bytes());
+        img[OPT_HDR_OFFSET + 60..OPT_HDR_OFFSET + 64]
+            .copy_from_slice(&RAW0_OFFSET.to_le_bytes());
+        img[OPT_HDR_OFFSET + 92..OPT_HDR_OFFSET + 96].copy_from_slice(&16_u32.to_le_bytes());
+
+        let rdata_len_u32 = u32::try_from(rdata_size).unwrap_or(0x40);
+        img[SEC0_OFFSET..SEC0_OFFSET + 6].copy_from_slice(b".rdata");
+        img[SEC0_OFFSET + 8..SEC0_OFFSET + 12].copy_from_slice(&rdata_len_u32.to_le_bytes());
+        img[SEC0_OFFSET + 12..SEC0_OFFSET + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+        img[SEC0_OFFSET + 16..SEC0_OFFSET + 20].copy_from_slice(&rdata_len_u32.to_le_bytes());
+        img[SEC0_OFFSET + 20..SEC0_OFFSET + 24].copy_from_slice(&RAW0_OFFSET.to_le_bytes());
+        img[SEC0_OFFSET + 36..SEC0_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+        let raw1_u32 = u32::try_from(raw1_offset_usize).unwrap_or(0x600);
+        let rsrc_len_u32 = u32::try_from(rsrc_size).unwrap_or(0x40);
+        img[SEC1_OFFSET..SEC1_OFFSET + 5].copy_from_slice(b".rsrc");
+        img[SEC1_OFFSET + 8..SEC1_OFFSET + 12].copy_from_slice(&rsrc_len_u32.to_le_bytes());
+        img[SEC1_OFFSET + 12..SEC1_OFFSET + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+        img[SEC1_OFFSET + 16..SEC1_OFFSET + 20].copy_from_slice(&rsrc_len_u32.to_le_bytes());
+        img[SEC1_OFFSET + 20..SEC1_OFFSET + 24].copy_from_slice(&raw1_u32.to_le_bytes());
+        img[SEC1_OFFSET + 36..SEC1_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+        img[RAW0_OFFSET as usize..RAW0_OFFSET as usize + rdata_payload.len()]
+            .copy_from_slice(rdata_payload);
+        img[raw1_offset_usize..raw1_offset_usize + rsrc_payload.len()]
+            .copy_from_slice(&rsrc_payload);
+        img
+    }
+
+    #[test]
+    fn key_rules_diagnostics_reports_workspace_packs_and_redacts_paths() {
+        let temp = must_ok(TempDir::new(), "tempdir");
+        let workspace = temp.path().join("secret_ws_holder");
+        must_ok(fs::create_dir_all(workspace.join("key-rules")), "mkdir key-rules");
+        must_ok(
+            fs::write(
+                workspace.join("key-rules/10-desktop.json"),
+                r#"{"schema_version":1,"pack_id":"desktop-custom-pack"}"#,
+            ),
+            "write valid rule pack",
+        );
+        must_ok(
+            fs::write(workspace.join("key-rules/bad.json"), "{ invalid"),
+            "write invalid rule pack",
+        );
+
+        let pe_dir = temp.path().join("secret_pe_dir");
+        must_ok(fs::create_dir_all(&pe_dir), "mkdir pe_dir");
+        let pe_path = pe_dir.join("Weixin.dll");
+        let pe_bytes = build_synthetic_pe64_with_version(
+            b"com.Tencent.WCDB.Config.Cipher\0PRAGMA cipher_page_size = 4096;\0",
+            4,
+            2,
+            1,
+            18,
+        );
+        must_ok(fs::write(&pe_path, pe_bytes), "write synthetic PE");
+
+        let dto = must_ok(
+            get_key_rules_diagnostics_in_workspace(&workspace, None, Some(&pe_path)),
+            "get_key_rules_diagnostics_in_workspace",
+        );
+        assert!(dto.workspace_rules_dir_exists);
+        assert_eq!(dto.runtime.detected_version.as_deref(), Some("4.2.1.18"));
+        assert!(dto.packs.iter().any(|p| p.pack_id == "desktop-custom-pack"));
+        assert_eq!(dto.warnings.len(), 1);
+        let json = must_ok(serde_json::to_string(&dto), "serialize diagnostics dto");
+        assert!(!json.contains("secret_ws_holder"));
+        assert!(!json.contains("secret_pe_dir"));
+    }
+
+    #[test]
+    fn import_plaintext_db_dir_roundtrips_discover_viewer_sync_and_export_without_vault() {
+        let temp = must_ok(TempDir::new(), "tempdir");
+        let paths = test_paths(&temp);
+        let cfg = must_ok(config::load_global_config_with_paths(&paths), "init config");
+        let workspace = PathBuf::from(&cfg.workspace_dir);
+
+        let seed_root = temp.path().join("seed_root");
+        let synth = must_ok(
+            chatfolio_core_db::synthetic::generate_synthetic_account(&seed_root),
+            "generate synthetic account",
+        );
+
+        let viewer = ViewerState::default();
+        let fts = FtsState::default();
+        let import_res = must_ok(
+            import_plaintext_db_dir_with_paths_and_states(
+                &paths,
+                &ImportPlaintextDbDirInput {
+                    source_db_dir: synth.decrypted_db_dir.to_string_lossy().into_owned(),
+                    account_id: Some("plain_gui_01".to_owned()),
+                    wxid: Some("wxid_synthetic_self".to_owned()),
+                    source_account_dir: None,
+                    force_overwrite: false,
+                },
+                &viewer,
+                Some(&fts),
+            ),
+            "import plaintext db dir",
+        );
+        assert_eq!(import_res.account_id, "plain_gui_01");
+        assert!(!workspace.join("accounts/plain_gui_01/vault.dpapi").exists());
+
+        let discovered = must_ok(
+            discover_setup_accounts_in_workspace_inner(
+                &workspace,
+                Some("plain_gui_01"),
+                None,
+                None,
+                false,
+                Some(&viewer),
+            ),
+            "discover plaintext account",
+        );
+        let item = discovered
+            .iter()
+            .find(|a| a.account_id == "plain_gui_01")
+            .unwrap_or_else(|| panic!("missing plaintext_import account"));
+        assert_eq!(item.source_kind, "plaintext_import");
+        assert!(!item.has_vault);
+        assert!(item.has_decrypted_db);
+
+        let ctx = must_ok(
+            crate::viewer::get_viewer_account_context_with_paths(&paths, &viewer),
+            "viewer context without vault",
+        );
+        assert_eq!(ctx.account_id, "plain_gui_01");
+        assert_eq!(ctx.wxid, "wxid_synthetic_self");
+
+        let sync_ov = must_ok(
+            crate::sync::get_sync_overview_with_paths(&paths, &viewer, &fts, Some("plain_gui_01")),
+            "sync overview without vault",
+        );
+        assert_eq!(sync_ov.source_kind, "plaintext_import");
+
+        let exportable = must_ok(
+            crate::export::list_exportable_accounts_with_paths(&paths, &viewer),
+            "list exportable accounts",
+        );
+        assert!(exportable.iter().any(|a| a.account_id == "plain_gui_01"));
+
+        let export_out = temp.path().join("plain_json_export");
+        let export_state = crate::export::ExportState::default();
+        let json_report = must_ok(
+            crate::export::run_json_export_with_paths(
+                &paths,
+                &export_state,
+                &viewer,
+                &crate::export::RunJsonExportInput {
+                    account_ids: vec!["plain_gui_01".to_owned()],
+                    session_ids: None,
+                    output_dir: export_out.to_string_lossy().into_owned(),
+                    start_timestamp: None,
+                    end_timestamp: None,
+                    media: chatfolio_core_export::MediaExportOptions::none(),
+                    cursor_path: None,
+                    cursor_out_path: None,
+                    since_timestamp: None,
+                },
+                None,
+            ),
+            "json export without vault",
+        );
+        assert!(PathBuf::from(&json_report.manifest_path).is_file());
+        assert_plaintext_import_rejects_bad_sources(&paths, &workspace, &viewer, &fts, temp.path());
+    }
+
+    fn assert_plaintext_import_rejects_bad_sources(
+        paths: &ConfigPaths,
+        workspace: &Path,
+        viewer: &ViewerState,
+        fts: &FtsState,
+        scratch_root: &Path,
+    ) {
+        let enc_db_dir = setup_encrypted_account(
+            &scratch_root.join("enc_holder"),
+            "enc_01",
+            SYNTHETIC_HEX_A,
+            false,
+            false,
+        );
+        let enc_err = must_err(
+            import_plaintext_db_dir_with_paths_and_states(
+                paths,
+                &ImportPlaintextDbDirInput {
+                    source_db_dir: enc_db_dir.to_string_lossy().into_owned(),
+                    account_id: Some("plain_enc_reject".to_owned()),
+                    wxid: None,
+                    source_account_dir: None,
+                    force_overwrite: false,
+                },
+                viewer,
+                Some(fts),
+            ),
+            "encrypted db dir must fail",
+        );
+        assert_eq!(enc_err.code, "ENCRYPTED_DB_NOT_PLAINTEXT");
+
+        let overlap_err = must_err(
+            import_plaintext_db_dir_with_paths_and_states(
+                paths,
+                &ImportPlaintextDbDirInput {
+                    source_db_dir: workspace
+                        .join("accounts/plain_gui_01/db")
+                        .to_string_lossy()
+                        .into_owned(),
+                    account_id: Some("plain_overlap_reject".to_owned()),
+                    wxid: None,
+                    source_account_dir: None,
+                    force_overwrite: false,
+                },
+                viewer,
+                Some(fts),
+            ),
+            "workspace overlap must fail",
+        );
+        assert_eq!(overlap_err.code, "WORKSPACE_OVERLAP");
     }
 }

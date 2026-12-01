@@ -15,6 +15,9 @@ pub const MASTER_KEY_BYTES: usize = 32;
 /// 16 字节离线 V2 媒体 AES 密钥长度。
 pub const V2_AES_KEY_BYTES: usize = 16;
 
+/// 16 字节离线自定义表情 AES-128-CBC 密钥长度。
+pub const EMOTICON_AES_KEY_BYTES: usize = 16;
+
 /// 数据库密钥的派生解析模式，兼容传统 `passphrase`（256,000 轮 `PBKDF2`）与微信 `4.1.10+`/`4.2` `raw_enc_key` 直解。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,7 +218,59 @@ impl fmt::Display for OfflineV2MediaKey {
     }
 }
 
-/// 统一密钥集合，兼容单主密钥、`Per-DB` 相对路径映射与离线 V2 媒体密钥。
+/// 离线自定义表情 `AES-128-CBC` 密钥（16 字节，用于无本地 `kvcomm` 时的兜底解密）。
+///
+/// 实现 `Zeroize` 与 `ZeroizeOnDrop`，`Debug` 与 `Display` 严格脱敏。
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct OfflineEmoticonKey {
+    aes_key: [u8; EMOTICON_AES_KEY_BYTES],
+    fingerprint_prefix: [u8; 4],
+}
+
+impl OfflineEmoticonKey {
+    /// 从原始 16 字节 `AES` 密钥构造，并计算 `SHA-256` 脱敏指纹。
+    #[must_use]
+    pub fn from_raw(aes_key: [u8; EMOTICON_AES_KEY_BYTES]) -> Self {
+        let digest = Sha256::digest(aes_key);
+        let fingerprint_prefix = [digest[0], digest[1], digest[2], digest[3]];
+        Self {
+            aes_key,
+            fingerprint_prefix,
+        }
+    }
+
+    /// 从 32 位十六进制 `AES` 密钥字符串构造。
+    pub fn from_aes_hex(aes_hex: &str) -> Result<Self, CryptoError> {
+        let aes_key = decode_hex_array::<EMOTICON_AES_KEY_BYTES>(aes_hex)?;
+        Ok(Self::from_raw(aes_key))
+    }
+
+    /// 返回 16 字节 `AES` 密钥引用。
+    #[must_use]
+    pub const fn aes_key(&self) -> &[u8; EMOTICON_AES_KEY_BYTES] {
+        &self.aes_key
+    }
+
+    /// 返回不可逆的 8 位十六进制脱敏指纹（`fp:xxxxxxxx`）。
+    #[must_use]
+    pub fn redacted_tag(&self) -> String {
+        format_fingerprint(self.fingerprint_prefix)
+    }
+}
+
+impl fmt::Debug for OfflineEmoticonKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OfflineEmoticonKey([REDACTED; {}])", self.redacted_tag())
+    }
+}
+
+impl fmt::Display for OfflineEmoticonKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED; {}]", self.redacted_tag())
+    }
+}
+
+/// 统一密钥集合，兼容单主密钥、`Per-DB` 相对路径映射、离线 V2 媒体密钥与离线表情包密钥。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct KeySet {
     /// 可选全局主密钥（当 `db_keys` 未精确命中时作为兜底）。
@@ -224,6 +279,8 @@ pub struct KeySet {
     pub db_keys: BTreeMap<String, KeyHex>,
     /// 可选离线 V2 媒体解密密钥。
     pub v2_media_key: Option<OfflineV2MediaKey>,
+    /// 可选离线自定义表情 `AES-128-CBC` 密钥（缺失 `kvcomm` 时兜底使用）。
+    pub emoticon_key: Option<OfflineEmoticonKey>,
 }
 
 impl KeySet {
@@ -240,6 +297,7 @@ impl KeySet {
             master_key: Some(master_key),
             db_keys: BTreeMap::new(),
             v2_media_key: None,
+            emoticon_key: None,
         }
     }
 
@@ -330,10 +388,16 @@ impl KeySet {
             None => None,
         };
 
+        let emoticon_key = match raw.emoticon_key.as_ref() {
+            Some(em) => Some(OfflineEmoticonKey::from_aes_hex(em.aes_key_hex())?),
+            None => None,
+        };
+
         Ok(Self {
             master_key,
             db_keys,
             v2_media_key,
+            emoticon_key,
         })
     }
 
@@ -356,6 +420,10 @@ impl KeySet {
                 aes_key_hex: encode_hex_zeroizing(v2.aes_key()).to_string(),
                 xor_key: v2.xor_key(),
             }),
+            emoticon_key: self
+                .emoticon_key
+                .as_ref()
+                .map(|em| encode_hex_zeroizing(em.aes_key()).to_string()),
         };
 
         for (rel_path, key) in &self.db_keys {
@@ -394,6 +462,12 @@ impl fmt::Debug for KeySet {
             .as_ref()
             .map_or_else(|| "None".to_owned(), OfflineV2MediaKey::redacted_tag);
         s.field("v2_media_key", &v2_tag);
+
+        let emoticon_tag = self
+            .emoticon_key
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), OfflineEmoticonKey::redacted_tag);
+        s.field("emoticon_key", &emoticon_tag);
         s.finish()
     }
 }
@@ -420,6 +494,8 @@ struct KeySetJsonRaw {
     db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default)]
     v2_media_key: Option<V2MediaKeyJsonRaw>,
+    #[serde(default)]
+    emoticon_key: Option<EmoticonKeyJsonRaw>,
 }
 
 impl Drop for KeySetJsonRaw {
@@ -436,6 +512,9 @@ impl Drop for KeySetJsonRaw {
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
         }
+        if let Some(ref mut em) = self.emoticon_key {
+            em.zeroize();
+        }
     }
 }
 
@@ -451,6 +530,8 @@ struct KeySetJsonSer {
     db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     v2_media_key: Option<V2MediaKeyJsonRaw>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emoticon_key: Option<String>,
 }
 
 impl Drop for KeySetJsonSer {
@@ -464,6 +545,9 @@ impl Drop for KeySetJsonSer {
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
         }
+        if let Some(ref mut em) = self.emoticon_key {
+            em.zeroize();
+        }
     }
 }
 
@@ -471,6 +555,37 @@ impl Drop for KeySetJsonSer {
 struct V2MediaKeyJsonRaw {
     aes_key_hex: String,
     xor_key: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EmoticonKeyJsonRaw {
+    Hex(String),
+    Object { aes_key_hex: String },
+}
+
+impl EmoticonKeyJsonRaw {
+    fn aes_key_hex(&self) -> &str {
+        match self {
+            Self::Hex(hex) => hex,
+            Self::Object { aes_key_hex } => aes_key_hex,
+        }
+    }
+}
+
+impl Zeroize for EmoticonKeyJsonRaw {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Hex(hex) => hex.zeroize(),
+            Self::Object { aes_key_hex } => aes_key_hex.zeroize(),
+        }
+    }
+}
+
+impl Drop for EmoticonKeyJsonRaw {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// 归一化数据库相对路径：反斜杠转正斜杠、去除前缀 `./` 与 `/`、转小写。
@@ -536,5 +651,55 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, CryptoError> {
         _ => Err(CryptoError::HexError(format!(
             "包含非法十六进制字符: 0x{byte:02x}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn must_ok<T, E: fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{ctx}: {err}"),
+        }
+    }
+
+    #[test]
+    fn offline_emoticon_key_roundtrip_and_redacted_display() {
+        let hex = "00112233445566778899aabbccddeeff";
+        let key = must_ok(OfflineEmoticonKey::from_aes_hex(hex), "合法 32 位表情密钥应解析");
+        assert_eq!(
+            key.aes_key(),
+            &[
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ]
+        );
+        let dbg = format!("{key:?}");
+        let disp = format!("{key}");
+        assert!(!dbg.contains("001122334455"));
+        assert!(!disp.contains("aabbccddeeff"));
+        assert!(dbg.contains("REDACTED"));
+        assert!(disp.starts_with("[REDACTED; fp:"));
+
+        let mut key_set = KeySet::new();
+        key_set.emoticon_key = Some(key.clone());
+        let json = must_ok(key_set.to_json_zeroizing(), "序列化含 emoticon_key 的 KeySet");
+        let parsed = must_ok(KeySet::from_json_str(&json), "反序列化 hex emoticon_key");
+        assert_eq!(parsed.emoticon_key.as_ref(), Some(&key));
+
+        let object_json = format!(r#"{{"emoticon_key":{{"aes_key_hex":"{hex}"}}}}"#);
+        let parsed_obj = must_ok(
+            KeySet::from_json_str(&object_json),
+            "反序列化对象形式 emoticon_key",
+        );
+        assert_eq!(parsed_obj.emoticon_key.as_ref(), Some(&key));
+    }
+
+    #[test]
+    fn offline_emoticon_key_rejects_bad_length() {
+        let err = OfflineEmoticonKey::from_aes_hex("00112233");
+        assert!(matches!(err, Err(CryptoError::InvalidKeyLength { .. })));
     }
 }

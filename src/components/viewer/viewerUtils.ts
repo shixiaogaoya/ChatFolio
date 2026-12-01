@@ -7,6 +7,7 @@ import {
   type ResolvedMediaDto,
   resolveViewerFfmpegSource,
   type ViewerAccountContextDto,
+  type ViewerForwardedItemDto,
   type ViewerMessageDto,
   type ViewerSessionDto,
 } from "@/lib/tauri";
@@ -162,20 +163,91 @@ export function formatSessionDisplayTitle(
   return session.title || session.session_id;
 }
 
+export const VOICE_PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
+export type VoicePlaybackRate = (typeof VOICE_PLAYBACK_RATES)[number];
+
 export interface VoicePlaybackState {
   activeKey: string | null;
+  activeCacheKey: string | null;
   loadingKey: string | null;
   isPlaying: boolean;
   currentTimeSec: number;
   durationSec: number;
+  playbackRate: VoicePlaybackRate;
+  autoPlayNext: boolean;
+  savingKey: string | null;
+  saveNotice: {
+    key: string;
+    kind: "success" | "info" | "error";
+    text: string;
+  } | null;
   errorKey: string | null;
   errorMessage: string | null;
+}
+
+export function formatVoiceTimeSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return "0:00";
+  }
+  const rounded = Math.floor(sec);
+  const mins = Math.floor(rounded / 60);
+  const remSecs = rounded % 60;
+  return `${mins}:${remSecs.toString().padStart(2, "0")}`;
+}
+
+export function getNextPlaybackRate(
+  rate: VoicePlaybackRate,
+): VoicePlaybackRate {
+  const idx = VOICE_PLAYBACK_RATES.indexOf(rate);
+  if (idx < 0) {
+    return 1;
+  }
+  return VOICE_PLAYBACK_RATES[(idx + 1) % VOICE_PLAYBACK_RATES.length];
+}
+
+export function findNextVoiceMessage(
+  messages: ViewerMessageDto[],
+  currentKey: string,
+): ViewerMessageDto | null {
+  const startIdx = messages.findIndex(
+    (item) => getViewerMessageKey(item) === currentKey,
+  );
+  if (startIdx < 0) {
+    return null;
+  }
+  for (let idx = startIdx + 1; idx < messages.length; idx += 1) {
+    if (messages[idx]?.content.type === "voice") {
+      return messages[idx];
+    }
+  }
+  return null;
+}
+
+export function buildVoiceSaveFileName(
+  message: ViewerMessageDto,
+  cacheKey: string,
+): string {
+  const d =
+    Number.isFinite(message.timestamp) && message.timestamp > 0
+      ? new Date(message.timestamp * 1000)
+      : null;
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  const stamp = d
+    ? `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+    : cacheKey.slice(0, 8);
+  const safeLocalId =
+    Number.isFinite(message.local_id) && message.local_id > 0
+      ? String(Math.trunc(message.local_id))
+      : cacheKey.slice(0, 6);
+  return `voice_${stamp}_${safeLocalId}.wav`;
 }
 
 export interface ViewerMediaLoader {
   loadImageUrl: (params: {
     md5: string | null;
     localFileStem?: string | null;
+    thumbMd5?: string | null;
+    recordDataId?: string | null;
     timestamp?: number | null;
     sessionId: string;
     kind: "image" | "emoji";
@@ -192,6 +264,147 @@ export interface ViewerMediaLoader {
   }) => Promise<string | null>;
   retainImage: (poolKey: string) => void;
   releaseImage: (poolKey: string) => void;
+}
+
+export interface LightboxMediaItem {
+  id: string;
+  kind: "image" | "emoji";
+  sessionId: string;
+  md5: string | null;
+  localFileStem: string | null;
+  thumbMd5: string | null;
+  recordDataId: string | null;
+  timestamp: number;
+  senderName: string;
+  title: string;
+  subtitle: string | null;
+  caption: string | null;
+  width: number | null;
+  height: number | null;
+  byteLength: number | null;
+  suggestedExt: string | null;
+}
+
+export function getForwardedSubMediaId(
+  msg: ViewerMessageDto,
+  pathIndices: number[],
+): string {
+  return `${getViewerMessageKey(msg)}:fwd:${pathIndices.join("-")}`;
+}
+
+export function getMessageLightboxId(msg: ViewerMessageDto): string {
+  return `${getViewerMessageKey(msg)}:main`;
+}
+
+export function collectForwardedPreviewItems(
+  msg: ViewerMessageDto,
+  items: ViewerForwardedItemDto[],
+  prefix: number[] = [],
+  out: { item: ViewerForwardedItemDto; lightboxItem: LightboxMediaItem }[] = [],
+): { item: ViewerForwardedItemDto; lightboxItem: LightboxMediaItem }[] {
+  items.forEach((item, index) => {
+    const currentPath = [...prefix, index];
+    const hasLocator = Boolean(item.media_md5 || item.thumb_md5 || item.data_id);
+    if ((item.kind === "image" || item.kind === "emoji") && hasLocator) {
+      out.push({
+        item,
+        lightboxItem: {
+          id: getForwardedSubMediaId(msg, currentPath),
+          kind: item.kind === "emoji" ? "emoji" : "image",
+          sessionId: msg.session_id,
+          md5: item.media_md5 ?? null,
+          localFileStem: null,
+          thumbMd5: item.thumb_md5 ?? null,
+          recordDataId: item.data_id ?? null,
+          timestamp: msg.timestamp,
+          senderName: item.sender_name || msg.sender_name || msg.sender_id,
+          title: item.kind === "emoji" ? "合并转发 · 表情" : "合并转发 · 图片",
+          subtitle: item.timestamp_label || formatMessageTime(msg.timestamp),
+          caption: item.summary || null,
+          width: null,
+          height: null,
+          byteLength: item.file_size ?? null,
+          suggestedExt: item.media_ext ?? null,
+        },
+      });
+    }
+    if (item.children.length > 0) {
+      collectForwardedPreviewItems(msg, item.children, currentPath, out);
+    }
+  });
+  return out;
+}
+
+export function collectSessionLightboxItems(
+  messages: ViewerMessageDto[],
+): LightboxMediaItem[] {
+  const out: LightboxMediaItem[] = [];
+  for (const msg of messages) {
+    const c = msg.content;
+    if (c.type === "image") {
+      if (c.md5 || c.local_file_stem) {
+        out.push({
+          id: getMessageLightboxId(msg),
+          kind: "image",
+          sessionId: msg.session_id,
+          md5: c.md5,
+          localFileStem: c.local_file_stem ?? null,
+          thumbMd5: null,
+          recordDataId: null,
+          timestamp: msg.timestamp,
+          senderName: msg.sender_name || msg.sender_id,
+          title: "图片原图预览",
+          subtitle: formatMessageTime(msg.timestamp),
+          caption: null,
+          width: null,
+          height: null,
+          byteLength: c.length,
+          suggestedExt: null,
+        });
+      }
+    } else if (c.type === "emoji") {
+      if (c.md5 || c.local_cache_key) {
+        out.push({
+          id: getMessageLightboxId(msg),
+          kind: "emoji",
+          sessionId: msg.session_id,
+          md5: c.md5,
+          localFileStem: c.local_cache_key ?? null,
+          thumbMd5: null,
+          recordDataId: null,
+          timestamp: msg.timestamp,
+          senderName: msg.sender_name || msg.sender_id,
+          title: c.caption || c.card.title || "表情预览",
+          subtitle: c.product_id ? `表情包 ${c.product_id}` : formatMessageTime(msg.timestamp),
+          caption: c.caption ?? null,
+          width: c.width,
+          height: c.height,
+          byteLength: null,
+          suggestedExt: null,
+        });
+      }
+    } else if (c.type === "merged_forward") {
+      for (const entry of collectForwardedPreviewItems(msg, c.items)) {
+        out.push(entry.lightboxItem);
+      }
+    }
+  }
+  return out;
+}
+
+export function buildMediaSaveFileName(
+  item: LightboxMediaItem,
+  cacheKey: string,
+  mimeType: string | null | undefined,
+): string {
+  const extFromCache = cacheKey.split(".").pop()?.toLowerCase();
+  const extFromMime = mimeType?.split("/").pop()?.replace("jpeg", "jpg").toLowerCase();
+  const ext = extFromCache || extFromMime || item.suggestedExt || "png";
+  const prefix = item.kind === "emoji" ? "chatfolio_emoji" : "chatfolio_image";
+  const shortId = (item.md5 || item.localFileStem || item.recordDataId || "media")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 12);
+  return `${prefix}_${shortId || "item"}.${ext}`;
 }
 
 /**

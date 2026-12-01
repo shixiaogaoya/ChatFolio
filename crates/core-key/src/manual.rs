@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use chatfolio_core_crypto::{KeyHex, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use chatfolio_core_crypto::{
+    KeyHex, KeySet, OfflineEmoticonKey, OfflineV2MediaKey, normalize_rel_path,
+};
 
 use crate::error::KeyError;
 use crate::model::{KeyProvider, KeyRequest};
@@ -35,6 +37,16 @@ impl ManualKeyProvider {
         db_key_hexes: &BTreeMap<String, String>,
         v2_media: Option<(&str, u8)>,
     ) -> Result<Self, KeyError> {
+        Self::from_parts_with_emoticon(master_hex, db_key_hexes, v2_media, None)
+    }
+
+    /// 组合导入可选 64 位 Hex 单主密钥、`Per-DB` `db_keys` 映射、可选离线 V2 图片密钥及可选离线表情包密钥。
+    pub fn from_parts_with_emoticon(
+        master_hex: Option<&str>,
+        db_key_hexes: &BTreeMap<String, String>,
+        v2_media: Option<(&str, u8)>,
+        emoticon_aes_hex: Option<&str>,
+    ) -> Result<Self, KeyError> {
         let master_key = match master_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(hex) => Some(parse_key_hex_redacted(hex, "master_key")?),
             None => None,
@@ -64,6 +76,15 @@ impl ManualKeyProvider {
             None => None,
         };
 
+        let emoticon_key = match emoticon_aes_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(aes_hex) => Some(OfflineEmoticonKey::from_aes_hex(aes_hex).map_err(|_| {
+                KeyError::InvalidKeyFormat {
+                    detail: "emoticon_key 格式非法（需 32 位十六进制 AES-128 密钥）".to_owned(),
+                }
+            })?),
+            None => None,
+        };
+
         if master_key.is_none() && db_keys.is_empty() {
             return Err(KeyError::MissingKey {
                 detail: "手动导入至少需要提供 master_key 或一条 db_keys 映射".to_owned(),
@@ -75,6 +96,7 @@ impl ManualKeyProvider {
                 master_key,
                 db_keys,
                 v2_media_key,
+                emoticon_key,
             },
         })
     }

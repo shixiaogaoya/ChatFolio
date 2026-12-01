@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   Archive,
+  BarChart3,
   CheckCircle2,
   ChevronRight,
   FolderCog,
@@ -14,6 +15,7 @@ import {
   Save,
   Search,
   Settings2,
+  Sparkles,
   Sun,
   UserRound,
 } from "lucide-react";
@@ -21,12 +23,14 @@ import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import chatfolioLogo from "@/assets/chatfolio-logo.png";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
+import { AiAnalysisWorkspace } from "@/components/ai/AiAnalysisWorkspace";
 import {
   type AppearanceSettings,
   THEME_PRESET_OPTIONS,
   ThemeSettingsDrawer,
 } from "@/components/ThemeSettingsDrawer";
 import { ExportWorkspace } from "@/components/export/ExportWorkspace";
+import { ChatStatsWorkspace } from "@/components/analytics/ChatStatsWorkspace";
 import { FtsSearchWorkspace } from "@/components/search/FtsSearchWorkspace";
 import { UpdaterSection } from "@/components/settings/UpdaterSection";
 import { SyncManagerWorkspace } from "@/components/sync/SyncManagerWorkspace";
@@ -73,7 +77,7 @@ import {
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
-type NavId = "wizard" | "chat" | "search" | "sync" | "export" | "overview";
+type NavId = "wizard" | "chat" | "search" | "stats" | "sync" | "export" | "ai" | "overview";
 
 interface NavItem {
   id: NavId;
@@ -98,6 +102,11 @@ const PRIMARY_NAV: NavItem[] = [
     icon: Search,
   },
   {
+    id: "stats",
+    label: "数据洞察",
+    icon: BarChart3,
+  },
+  {
     id: "sync",
     label: "增量同步",
     icon: RefreshCw,
@@ -106,6 +115,11 @@ const PRIMARY_NAV: NavItem[] = [
     id: "export",
     label: "离线导出",
     icon: Archive,
+  },
+  {
+    id: "ai",
+    label: "AI 对话分析",
+    icon: Sparkles,
   },
   {
     id: "overview",
@@ -1105,7 +1119,7 @@ export default function App() {
                           htmlFor="proxy-url-input"
                           className="text-sm font-medium"
                         >
-                          网络代理（可选，仅用于检查更新）
+                          网络代理（可选，用于检查更新与远端 AI 接口）
                         </label>
                         <Input
                           id="proxy-url-input"
@@ -1279,6 +1293,18 @@ export default function App() {
               />
             )}
 
+            {activeNav === "stats" && (
+              <ChatStatsWorkspace
+                activeAccountId={
+                  savedConfig?.active_account_id ??
+                  draftConfig?.active_account_id ??
+                  null
+                }
+                refreshNonce={workspaceRefreshNonce}
+                onNavigateToWizard={() => setActiveNav("wizard")}
+              />
+            )}
+
             {activeNav === "sync" && (
               <SyncManagerWorkspace
                 activeAccountId={
@@ -1303,6 +1329,18 @@ export default function App() {
                   null
                 }
                 defaultTheme={activeTheme}
+                refreshNonce={workspaceRefreshNonce}
+                onNavigateToWizard={() => setActiveNav("wizard")}
+              />
+            )}
+
+            {activeNav === "ai" && (
+              <AiAnalysisWorkspace
+                activeAccountId={
+                  savedConfig?.active_account_id ??
+                  draftConfig?.active_account_id ??
+                  null
+                }
                 refreshNonce={workspaceRefreshNonce}
                 onNavigateToWizard={() => setActiveNav("wizard")}
               />

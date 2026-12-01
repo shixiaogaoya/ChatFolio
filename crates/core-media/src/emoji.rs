@@ -6,6 +6,7 @@ use std::path::Path;
 use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut as _, KeyIvInit as _};
+use chatfolio_core_crypto::{KeySet, OfflineEmoticonKey};
 use md5::{Digest as _, Md5};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -46,6 +47,18 @@ impl EmoticonKeySpec {
             fingerprint_prefix: [digest[0], digest[1], digest[2], digest[3]],
             verified_key_digest: None,
         }
+    }
+
+    /// 从脱敏离线表情密钥对象构造（初始未通过样本校验）。
+    #[must_use]
+    pub fn from_offline_key(offline: &OfflineEmoticonKey) -> Self {
+        Self::from_raw(*offline.aes_key())
+    }
+
+    /// 从 `KeySet.emoticon_key` 构造可选表情包密钥候选（初始未通过样本校验）。
+    #[must_use]
+    pub fn from_key_set(key_set: &KeySet) -> Option<Self> {
+        key_set.emoticon_key.as_ref().map(Self::from_offline_key)
     }
 
     /// 根据 `kvcomm` `code` 与 `wxid` 派生微信 4.x 自定义表情密钥候选：
@@ -184,6 +197,15 @@ pub fn derive_and_verify_emoticon_key_from_kvcomm(
     ))
 }
 
+/// 表情包解密密钥的验证来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmoticonKeySource {
+    /// 从本地 `kvcomm` 统计目录与 `wxid` 派生并经样本校验。
+    Kvcomm,
+    /// 从离线导入或保险库持久化 `KeySet.emoticon_key` 兜底获取并经样本校验。
+    OfflineKeySet,
+}
+
 /// 解析可选 `kvcomm` 目录与 `wxid` 并经表情样本验真 `EmoticonKeySpec`。
 pub fn resolve_and_verify_emoticon_key(
     kvcomm_dir: Option<&Path>,
@@ -201,4 +223,107 @@ pub fn resolve_and_verify_emoticon_key(
         ));
     };
     derive_and_verify_emoticon_key_from_kvcomm(dir, account_wxid, sample_cipher)
+}
+
+/// 解析自定义表情密钥（`kvcomm` 优先；缺失或未命中时回退至 `KeySet.emoticon_key`），并强制执行样本头校验。
+pub fn resolve_and_verify_emoticon_key_with_fallback(
+    kvcomm_dir: Option<&Path>,
+    wxid: Option<&str>,
+    key_set: Option<&KeySet>,
+    sample_cipher: &[u8],
+) -> Result<(EmoticonKeySpec, EmoticonKeySource), MediaError> {
+    let kv_err = match resolve_and_verify_emoticon_key(kvcomm_dir, wxid, sample_cipher) {
+        Ok(spec) => return Ok((spec, EmoticonKeySource::Kvcomm)),
+        Err(err) => err,
+    };
+
+    if let Some(mut offline_spec) = key_set.and_then(EmoticonKeySpec::from_key_set) {
+        if verify_emoticon_key_with_sample(&mut offline_spec, sample_cipher).is_ok() {
+            return Ok((offline_spec, EmoticonKeySource::OfflineKeySet));
+        }
+        return Err(MediaError::SampleVerificationFailed(
+            "离线 KeySet 中的表情密钥未能将目标样本解密为合法图像或 WxAM 头".to_owned(),
+        ));
+    }
+
+    Err(kv_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbc::cipher::BlockEncryptMut as _;
+    use tempfile::tempdir;
+
+    type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+
+    fn must_ok<T, E: core::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{ctx}: {err}"),
+        }
+    }
+
+    fn encrypt_synthetic_emoticon_sample(key: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0_u8; plain.len() + 16];
+        buf[..plain.len()].copy_from_slice(plain);
+        let enc = must_ok(
+            Aes128CbcEnc::new_from_slices(key, key),
+            "构造合成表情加密器",
+        );
+        must_ok(
+            enc.encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()),
+            "PKCS7 加密合成表情样本",
+        )
+        .to_vec()
+    }
+
+    #[test]
+    fn fallback_to_offline_key_set_when_kvcomm_missing_or_wrong() {
+        let aes_key = [0x24_u8; 16];
+        let gif_plain = b"GIF89a\x01\x00\x01\x00\x80\x00\x00";
+        let cipher = encrypt_synthetic_emoticon_sample(&aes_key, gif_plain);
+
+        let mut ks = KeySet::new();
+        ks.emoticon_key = Some(OfflineEmoticonKey::from_raw(aes_key));
+
+        let (spec, source) = must_ok(
+            resolve_and_verify_emoticon_key_with_fallback(None, None, Some(&ks), &cipher),
+            "无 kvcomm 时应回退使用离线 KeySet.emoticon_key 并通过样本校验",
+        );
+        assert_eq!(source, EmoticonKeySource::OfflineKeySet);
+        assert!(spec.is_sample_verified());
+        let decrypted = must_ok(decrypt_emoticon_bytes(&cipher, &spec), "解密合成表情样本");
+        assert_eq!(decrypted, gif_plain);
+
+        // kvcomm 目录存在但无可用 code 时同样允许回退至离线 KeySet
+        let empty_dir = must_ok(tempdir(), "创建空 kvcomm 测试目录");
+        let (_, source_after_empty_kv) = must_ok(
+            resolve_and_verify_emoticon_key_with_fallback(
+                Some(empty_dir.path()),
+                Some("wxid_synthetic_demo"),
+                Some(&ks),
+                &cipher,
+            ),
+            "kvcomm 未命中时也应回退至已验证离线 KeySet",
+        );
+        assert_eq!(source_after_empty_kv, EmoticonKeySource::OfflineKeySet);
+    }
+
+    #[test]
+    fn offline_key_set_wrong_key_fails_sample_verification() {
+        let real_key = [0x11_u8; 16];
+        let wrong_key = [0x99_u8; 16];
+        let cipher = encrypt_synthetic_emoticon_sample(&real_key, b"GIF89a\x01\x00\x01\x00");
+
+        let mut ks = KeySet::new();
+        ks.emoticon_key = Some(OfflineEmoticonKey::from_raw(wrong_key));
+
+        let Err(err) =
+            resolve_and_verify_emoticon_key_with_fallback(None, None, Some(&ks), &cipher)
+        else {
+            panic!("错误离线表情密钥必须被样本头校验拒绝");
+        };
+        assert!(matches!(err, MediaError::SampleVerificationFailed(_)));
+    }
 }

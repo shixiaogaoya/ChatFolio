@@ -1,14 +1,31 @@
 //! V1 离线导出格式（HTML / Markdown / 游标 JSON）领域契约与离线导出引擎。
 
+pub mod ai_corpus;
+pub mod annual_report_html;
 pub mod assets;
 mod common;
 pub mod error;
 pub mod html;
+mod html_template;
 pub mod json_export;
 pub mod markdown;
 pub mod model;
+pub mod office;
+mod ooxml_zip;
 
-pub use assets::{AccountMediaResolver, ExportAssetStore, validate_export_output_dir};
+pub use ai_corpus::{
+    AiCorpusContextCollection, AiCorpusExportReport, AiCorpusExportRequest, AiCorpusFormat,
+    AiCorpusOptions, AiCorpusPreview, AiCorpusTurn, AiCorpusWindow, AiCorpusWindowEntry,
+    PrivacyRedactionConfig, PrivacyRedactionStats, build_ai_corpus_preview,
+    collect_ai_corpus_context, estimate_token_count, export_accounts_ai_corpus,
+    format_ai_corpus_preview_json, format_ai_corpus_report_json, redact_text_with_config,
+};
+pub use annual_report_html::{
+    AnnualReportExportReport, AnnualReportHtmlRequest, export_annual_report_html,
+};
+pub use assets::{
+    AccountMediaResolver, ExportAssetStore, StoreAssetOutcome, validate_export_output_dir,
+};
 pub use error::ExportError;
 pub use html::{
     escape_json_for_script, export_accounts_html, sanitize_account_key, session_hash_for,
@@ -20,15 +37,17 @@ pub use model::{
     ExportInfoCardCategory, ExportMediaRef, ExportMediaStatus, ExportMessageContent,
     ExportMessageKind, ExportMessageRecord, ExportProgress, ExportSessionCursor,
     HtmlExportReport, HtmlExportRequest, HtmlThemeDefault, JsonExportReport, JsonExportRequest,
-    MarkdownExportReport, MarkdownExportRequest, MediaExportOptions, SessionExportWatermark,
-    date_ymd_from_timestamp, format_timestamp_label, sanitize_rich_message,
-    year_month_from_timestamp,
+    MarkdownExportReport, MarkdownExportRequest, MediaExportOptions, OfficeExportFormat,
+    OfficeExportReport, OfficeExportRequest, SessionExportWatermark, date_ymd_from_timestamp,
+    format_timestamp_label, sanitize_rich_message, year_month_from_timestamp,
 };
+pub use office::{export_accounts_office, sanitize_csv_cell};
+pub use ooxml_zip::xml_escape_text;
 
 use chatfolio_core_db::MessageRecord;
 use chatfolio_core_media::DecodeOutcome;
 
-/// V1 支持的离线导出格式。
+/// V1/V2 支持的离线导出格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     /// 离线 HTML 目录（`index.html` + `assets/` 媒体目录）。
@@ -37,6 +56,16 @@ pub enum ExportFormat {
     Markdown,
     /// 结构化 JSON，支持 `since` / `next_since` 增量游标。
     Json,
+    /// 含 UTF-8 BOM 与公式注入防护的 CSV 表格。
+    Csv,
+    /// 标准 OOXML Excel 工作簿（`.xlsx`）。
+    Xlsx,
+    /// 标准 OOXML Word 文档（`.docx`）。
+    Docx,
+    /// 纯文本对话归档（`.txt`）。
+    Txt,
+    /// 离线联系人名录（`.csv` + `.xlsx`）。
+    Contacts,
 }
 
 /// 增量导出游标状态。

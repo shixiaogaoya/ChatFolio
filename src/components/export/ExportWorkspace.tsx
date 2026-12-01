@@ -9,6 +9,7 @@ import {
   FileCode2,
   FileJson2,
   FileText,
+  Film,
   FolderOpen,
   HardDriveDownload,
   History,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   Search,
   Smile,
+  Sparkles,
   Square,
   Sun,
   UserCircle2,
@@ -29,6 +31,11 @@ import {
 } from "lucide-react";
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AiCorpusOptionsCard,
+  parseCustomKeywords,
+  sumRedactionHits,
+} from "@/components/export/AiCorpusOptionsCard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -49,6 +56,9 @@ import {
   formatSessionTime,
 } from "@/components/viewer/viewerUtils";
 import {
+  type AiCorpusExportReportDto,
+  type AiCorpusOptions,
+  type AiCorpusPreviewDto,
   type AppError,
   cancelExport,
   type ExportableAccountDto,
@@ -62,12 +72,17 @@ import {
   listExportableAccounts,
   listExportAccountSessions,
   type MarkdownExportReportDto,
+  type OfficeExportFormat,
+  type OfficeExportReportDto,
   onExportProgress,
   parseAppError,
   pickDirectory,
+  previewAiCorpus,
+  runAiCorpusExport,
   runHtmlExport,
   runJsonExport,
   runMarkdownExport,
+  runOfficeExport,
   type ThemePreference,
   validateExportCursorPathInput,
   validateExportOutputDirInput,
@@ -81,12 +96,31 @@ export interface ExportWorkspaceProps {
   onNavigateToWizard: () => void;
 }
 
-type ExportFormatTab = "html" | "markdown" | "json";
+type ExportFormatTab =
+  | "html"
+  | "markdown"
+  | "json"
+  | "ai_corpus"
+  | OfficeExportFormat;
 
 type ExportReportState =
   | { format: "html"; report: HtmlExportReportDto }
   | { format: "markdown"; report: MarkdownExportReportDto }
-  | { format: "json"; report: JsonExportReportDto };
+  | { format: "json"; report: JsonExportReportDto }
+  | { format: "ai_corpus"; report: AiCorpusExportReportDto }
+  | { format: OfficeExportFormat; report: OfficeExportReportDto };
+
+const OFFICE_FORMAT_TABS: readonly OfficeExportFormat[] = [
+  "csv",
+  "xlsx",
+  "docx",
+  "txt",
+  "contacts",
+];
+
+function isOfficeFormatTab(tab: ExportFormatTab): tab is OfficeExportFormat {
+  return (OFFICE_FORMAT_TABS as readonly string[]).includes(tab);
+}
 
 const FORMAT_TABS: {
   id: ExportFormatTab;
@@ -112,6 +146,42 @@ const FORMAT_TABS: {
     badge: "游标续导",
     icon: FileJson2,
   },
+  {
+    id: "csv",
+    label: "CSV 表格",
+    badge: "BOM 防注入",
+    icon: FileText,
+  },
+  {
+    id: "xlsx",
+    label: "Excel (XLSX)",
+    badge: "OOXML 工作簿",
+    icon: Archive,
+  },
+  {
+    id: "docx",
+    label: "Word (DOCX)",
+    badge: "按日排版",
+    icon: FileText,
+  },
+  {
+    id: "txt",
+    label: "TXT 纯文本",
+    badge: "轻量阅读",
+    icon: FileText,
+  },
+  {
+    id: "contacts",
+    label: "联系人名录",
+    badge: "CSV + XLSX",
+    icon: UserCircle2,
+  },
+  {
+    id: "ai_corpus",
+    label: "AI 语料",
+    badge: "脱敏 / JSONL",
+    icon: Sparkles,
+  },
 ];
 
 const EXPORT_THEME_OPTIONS: {
@@ -124,11 +194,23 @@ const EXPORT_THEME_OPTIONS: {
   { value: "dark", label: "深色", icon: Moon },
 ];
 
+type ExportBooleanMediaKey =
+  | "include_images"
+  | "include_avatars"
+  | "include_emojis"
+  | "include_voices"
+  | "include_videos"
+  | "include_files";
+
 const DEFAULT_MEDIA_OPTIONS: ExportMediaOptionsInput = {
   include_images: true,
   include_avatars: true,
   include_emojis: true,
   include_voices: true,
+  include_videos: false,
+  include_files: false,
+  max_single_file_bytes: null,
+  max_total_media_bytes: null,
 };
 
 const TEXT_ONLY_MEDIA_OPTIONS: ExportMediaOptionsInput = {
@@ -136,12 +218,62 @@ const TEXT_ONLY_MEDIA_OPTIONS: ExportMediaOptionsInput = {
   include_avatars: false,
   include_emojis: false,
   include_voices: false,
+  include_videos: false,
+  include_files: false,
+  max_single_file_bytes: null,
+  max_total_media_bytes: null,
 };
+
+function parseOptionalMibLimit(
+  rawInput: string,
+  label: string,
+): { bytes: number | null; error: string | null } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { bytes: null, error: null };
+  }
+  const mib = Number(trimmed);
+  if (!Number.isFinite(mib) || mib <= 0) {
+    return { bytes: null, error: `${label} 必须为大于 0 的数字（单位 MiB）。` };
+  }
+  const bytes = Math.round(mib * 1024 * 1024);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+    return { bytes: null, error: `${label} 数值超出安全范围。` };
+  }
+  return { bytes, error: null };
+}
 
 const DEMO_DEFAULT_OUTPUT_DIRS: Record<ExportFormatTab, string> = {
   html: "C:\\ChatFolio\\exports\\html-archive",
   markdown: "C:\\ChatFolio\\exports\\markdown-archive",
   json: "C:\\ChatFolio\\exports\\json-archive",
+  csv: "C:\\ChatFolio\\exports\\csv-archive",
+  xlsx: "C:\\ChatFolio\\exports\\xlsx-archive",
+  docx: "C:\\ChatFolio\\exports\\docx-archive",
+  txt: "C:\\ChatFolio\\exports\\txt-archive",
+  contacts: "C:\\ChatFolio\\exports\\contacts-directory",
+  ai_corpus: "C:\\ChatFolio\\exports\\ai-corpus",
+};
+
+const DEFAULT_AI_CORPUS_OPTIONS: AiCorpusOptions = {
+  format: "chatml_jsonl",
+  session_gap_secs: 1800,
+  burst_merge_secs: 120,
+  max_turns_per_window: 40,
+  min_turns_per_window: 2,
+  filter_system_noise: true,
+  filter_media_only: true,
+  system_prompt: null,
+  redaction: {
+    redact_phones: true,
+    redact_emails: true,
+    redact_id_cards: true,
+    redact_bank_cards: true,
+    redact_wxids: true,
+    redact_urls: false,
+    anonymize_names: true,
+    custom_keywords: [],
+  },
 };
 
 function joinDirAndFilename(dir: string, fileName: string): string {
@@ -233,6 +365,14 @@ function formatExportPhase(phase: string, format: ExportFormatTab): string {
     case "init":
     case "starting":
       return "正在校验目录与获取账号只读守卫";
+    case "exporting_sessions":
+      if (format === "contacts") {
+        return "正在读取联系人表并写入 CSV/XLSX 名录";
+      }
+      if (isOfficeFormatTab(format)) {
+        return `正在按会话生成 ${format.toUpperCase()} 文档与样式归档`;
+      }
+      return "正在按会话执行导出归档";
     case "exporting_messages":
     case "exporting":
     case "writing_chunks":
@@ -241,6 +381,15 @@ function formatExportPhase(phase: string, format: ExportFormatTab): string {
       }
       if (format === "json") {
         return "正在执行增量游标过滤与写入 JSON 消息归档";
+      }
+      if (format === "ai_corpus") {
+        return "正在执行对话切窗、连发合并与隐私脱敏导出";
+      }
+      if (format === "contacts") {
+        return "正在导出离线联系人名录（CSV + XLSX）";
+      }
+      if (isOfficeFormatTab(format)) {
+        return `正在逐会话导出 ${format.toUpperCase()} 消息归档`;
       }
       return "正在写入按月分片与去重媒体资产";
     case "writing_manifest":
@@ -251,6 +400,9 @@ function formatExportPhase(phase: string, format: ExportFormatTab): string {
       if (format === "json") {
         return "正在生成 manifest.json 与原子落盘游标文件";
       }
+      if (format === "ai_corpus" || isOfficeFormatTab(format)) {
+        return "正在生成总览索引并原子落盘";
+      }
       return "正在生成 manifest.js 与离线浏览壳层";
     case "completed":
     case "done":
@@ -259,6 +411,15 @@ function formatExportPhase(phase: string, format: ExportFormatTab): string {
       }
       if (format === "json") {
         return "增量游标 JSON 导出完成";
+      }
+      if (format === "ai_corpus") {
+        return "AI 语料脱敏导出完成";
+      }
+      if (format === "contacts") {
+        return "联系人名录导出完成";
+      }
+      if (isOfficeFormatTab(format)) {
+        return `${format.toUpperCase()} 离线归档导出完成`;
       }
       return "离线 HTML 归档导出完成";
     case "cancelled":
@@ -309,6 +470,8 @@ export function ExportWorkspace({
   const [mediaOptions, setMediaOptions] = useState<ExportMediaOptionsInput>({
     ...DEFAULT_MEDIA_OPTIONS,
   });
+  const [maxSingleFileMbInput, setMaxSingleFileMbInput] = useState("");
+  const [maxTotalMediaMbInput, setMaxTotalMediaMbInput] = useState("");
   const [exportTheme, setExportTheme] = useState<ThemePreference>(defaultTheme);
 
   const [outputDir, setOutputDir] = useState<string>(() =>
@@ -339,6 +502,15 @@ export function ExportWorkspace({
     null,
   );
   const [exportError, setExportError] = useState<AppError | null>(null);
+
+  // AI 语料配置与实时脱敏预览状态
+  const [aiOptions, setAiOptions] = useState<AiCorpusOptions>(
+    DEFAULT_AI_CORPUS_OPTIONS,
+  );
+  const [aiCustomKeywordsText, setAiCustomKeywordsText] = useState("");
+  const [aiPreview, setAiPreview] = useState<AiCorpusPreviewDto | null>(null);
+  const [aiPreviewLoading, setAiPreviewLoading] = useState(false);
+  const [aiPreviewError, setAiPreviewError] = useState<AppError | null>(null);
 
   useEffect(() => {
     setExportTheme(defaultTheme);
@@ -501,13 +673,16 @@ export function ExportWorkspace({
   }, [sessions, sessionFilter]);
 
   const dateRangeError = useMemo(() => {
+    if (formatTab === "contacts") {
+      return null;
+    }
     const startUnix = parseLocalDateStartUnix(startDate);
     const endUnix = parseLocalDateEndUnix(endDate);
     if (startUnix !== null && endUnix !== null && startUnix > endUnix) {
       return "起始日期不能晚于结束日期。";
     }
     return null;
-  }, [startDate, endDate]);
+  }, [formatTab, startDate, endDate]);
 
   const outputDirError = useMemo(
     () => validateExportOutputDirInput(outputDir),
@@ -529,11 +704,31 @@ export function ExportWorkspace({
     [sinceInput],
   );
 
+  const singleFileBudget = useMemo(
+    () => parseOptionalMibLimit(maxSingleFileMbInput, "单文件体积上限"),
+    [maxSingleFileMbInput],
+  );
+
+  const totalMediaBudget = useMemo(
+    () => parseOptionalMibLimit(maxTotalMediaMbInput, "总媒体体积预算"),
+    [maxTotalMediaMbInput],
+  );
+
+  const usesRichMediaConfig =
+    formatTab === "html" || formatTab === "markdown" || formatTab === "json";
+
   const isTextOnlyMode =
     !mediaOptions.include_images &&
     !mediaOptions.include_avatars &&
     !mediaOptions.include_emojis &&
-    !mediaOptions.include_voices;
+    !mediaOptions.include_voices &&
+    !mediaOptions.include_videos &&
+    !mediaOptions.include_files;
+
+  const hasMediaBudgetError =
+    usesRichMediaConfig &&
+    !isTextOnlyMode &&
+    (Boolean(singleFileBudget.error) || Boolean(totalMediaBudget.error));
 
   const handleSelectTab = (nextTab: ExportFormatTab) => {
     if (isExporting || nextTab === formatTab) {
@@ -622,14 +817,16 @@ export function ExportWorkspace({
       previous.include_images ||
       previous.include_avatars ||
       previous.include_emojis ||
-      previous.include_voices;
+      previous.include_voices ||
+      previous.include_videos ||
+      previous.include_files;
     setMediaOptions(
       hasAny ? { ...previous } : { ...DEFAULT_MEDIA_OPTIONS },
     );
   };
 
   const handleUpdateMediaOption = (
-    key: keyof ExportMediaOptionsInput,
+    key: ExportBooleanMediaKey,
     checked: boolean,
   ) => {
     setMediaOptions((prev) => {
@@ -638,7 +835,9 @@ export function ExportWorkspace({
         next.include_images ||
         next.include_avatars ||
         next.include_emojis ||
-        next.include_voices
+        next.include_voices ||
+        next.include_videos ||
+        next.include_files
       ) {
         lastNonEmptyMediaRef.current = { ...next };
       }
@@ -662,7 +861,11 @@ export function ExportWorkspace({
         ? "选择离线 HTML 导出目标目录"
         : formatTab === "markdown"
           ? "选择 Markdown 归档导出目标目录"
-          : "选择增量游标 JSON 导出目标目录";
+          : formatTab === "json"
+            ? "选择增量游标 JSON 导出目标目录"
+            : formatTab === "ai_corpus"
+              ? "选择 AI 语料导出目标目录"
+              : `选择 ${formatTab.toUpperCase()} 离线导出目标目录`;
 
     try {
       const picked = await pickDirectory(
@@ -731,6 +934,7 @@ export function ExportWorkspace({
       validSelectedAccountIds.length === 0 ||
       Boolean(dateRangeError) ||
       Boolean(outputDirError) ||
+      hasMediaBudgetError ||
       hasJsonValidationError
     ) {
       return;
@@ -756,6 +960,15 @@ export function ExportWorkspace({
         singleSelectedAccountId && selectedSessionIds.length > 0
           ? selectedSessionIds
           : null;
+      const effectiveMedia = usesRichMediaConfig
+        ? mediaOptions
+        : TEXT_ONLY_MEDIA_OPTIONS;
+      const effectiveTextOnly = !usesRichMediaConfig || isTextOnlyMode;
+      const mediaPayload: ExportMediaOptionsInput = {
+        ...effectiveMedia,
+        max_single_file_bytes: effectiveTextOnly ? null : singleFileBudget.bytes,
+        max_total_media_bytes: effectiveTextOnly ? null : totalMediaBudget.bytes,
+      };
 
       if (formatTab === "html") {
         const report = await runHtmlExport({
@@ -764,7 +977,7 @@ export function ExportWorkspace({
           output_dir: outputDir.trim(),
           start_timestamp: startTimestamp,
           end_timestamp: endTimestamp,
-          media: { ...mediaOptions },
+          media: mediaPayload,
           theme_default: exportTheme,
         });
         setExportReport({ format: "html", report });
@@ -775,17 +988,17 @@ export function ExportWorkspace({
           output_dir: outputDir.trim(),
           start_timestamp: startTimestamp,
           end_timestamp: endTimestamp,
-          media: { ...mediaOptions },
+          media: mediaPayload,
         });
         setExportReport({ format: "markdown", report });
-      } else {
+      } else if (formatTab === "json") {
         const report = await runJsonExport({
           account_ids: validSelectedAccountIds,
           session_ids: sessionFilterPayload,
           output_dir: outputDir.trim(),
           start_timestamp: startTimestamp,
           end_timestamp: endTimestamp,
-          media: { ...mediaOptions },
+          media: mediaPayload,
           cursor_path: cursorPath.trim() ? cursorPath.trim() : null,
           cursor_out_path: cursorOutPath.trim() ? cursorOutPath.trim() : null,
           since_timestamp: sinceParseResult.value,
@@ -795,6 +1008,36 @@ export function ExportWorkspace({
           setLastJsonCursorOutPath(report.cursor_out_path);
           setLastJsonNextSince(report.global_next_since);
         }
+      } else if (formatTab === "ai_corpus") {
+        const aiOptionsPayload: AiCorpusOptions = {
+          ...aiOptions,
+          redaction: {
+            ...aiOptions.redaction,
+            custom_keywords: parseCustomKeywords(aiCustomKeywordsText),
+          },
+        };
+        const report = await runAiCorpusExport({
+          account_ids: validSelectedAccountIds,
+          session_ids: sessionFilterPayload,
+          output_dir: outputDir.trim(),
+          start_timestamp: startTimestamp,
+          end_timestamp: endTimestamp,
+          options: aiOptionsPayload,
+        });
+        setExportReport({ format: "ai_corpus", report });
+      } else {
+        const report = await runOfficeExport({
+          format: formatTab,
+          account_ids: validSelectedAccountIds,
+          session_ids:
+            formatTab === "contacts" ? null : sessionFilterPayload,
+          output_dir: outputDir.trim(),
+          start_timestamp: formatTab === "contacts" ? null : startTimestamp,
+          end_timestamp: formatTab === "contacts" ? null : endTimestamp,
+          media:
+            formatTab === "contacts" ? TEXT_ONLY_MEDIA_OPTIONS : mediaPayload,
+        });
+        setExportReport({ format: formatTab, report });
       }
     } catch (err) {
       setExportError(parseAppError(err));
@@ -829,14 +1072,58 @@ export function ExportWorkspace({
     validSelectedAccountIds.length > 0 &&
     !dateRangeError &&
     !outputDirError &&
+    !hasMediaBudgetError &&
     !hasJsonError;
+
+  const handleRunAiPreview = async () => {
+    if (
+      aiPreviewLoading ||
+      isExporting ||
+      validSelectedAccountIds.length === 0 ||
+      Boolean(dateRangeError)
+    ) {
+      return;
+    }
+    setAiPreviewLoading(true);
+    setAiPreviewError(null);
+    try {
+      const startTimestamp = parseLocalDateStartUnix(startDate);
+      const endTimestamp = parseLocalDateEndUnix(endDate);
+      const sessionFilterPayload =
+        singleSelectedAccountId && selectedSessionIds.length > 0
+          ? selectedSessionIds
+          : null;
+      const aiOptionsPayload: AiCorpusOptions = {
+        ...aiOptions,
+        redaction: {
+          ...aiOptions.redaction,
+          custom_keywords: parseCustomKeywords(aiCustomKeywordsText),
+        },
+      };
+      const result = await previewAiCorpus({
+        account_ids: validSelectedAccountIds,
+        session_ids: sessionFilterPayload,
+        start_timestamp: startTimestamp,
+        end_timestamp: endTimestamp,
+        max_preview_windows: 5,
+        options: aiOptionsPayload,
+      });
+      setAiPreview(result);
+    } catch (err) {
+      setAiPreviewError(parseAppError(err));
+    } finally {
+      setAiPreviewLoading(false);
+    }
+  };
 
   const progressChunkLabel =
     formatTab === "html"
       ? "已生成分片"
       : formatTab === "markdown"
         ? "已写入文档"
-        : "已写入会话";
+        : formatTab === "ai_corpus"
+          ? "已写入窗口"
+          : "已写入会话";
 
   const activeReport =
     exportReport && exportReport.format === formatTab ? exportReport : null;
@@ -855,7 +1142,7 @@ export function ExportWorkspace({
           <div
             role="tablist"
             aria-label="导出格式选择"
-            className="grid gap-2 sm:grid-cols-3"
+            className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4"
           >
             {FORMAT_TABS.map((tab) => {
               const Icon = tab.icon;
@@ -1128,7 +1415,7 @@ export function ExportWorkspace({
                 </div>
               )}
 
-              {singleSelectedAccountId && (
+              {singleSelectedAccountId && formatTab !== "contacts" && (
                 <div className="space-y-2.5 rounded-md border bg-background/40 p-3">
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                     <div className="flex items-center gap-2 text-xs font-medium">
@@ -1273,17 +1560,32 @@ export function ExportWorkspace({
             </CardContent>
           </Card>
 
-          {/* 2. 时间区间与媒体携带开关 */}
+          {/* 2. 时间区间与媒体携带开关（联系人名录仅导出名录表） */}
           <Card>
             <CardHeader className="pb-4">
               <CardTitle>
-                {formatTab === "html"
-                  ? "2. 时间范围、媒体与外观"
-                  : "2. 时间范围与媒体选项"}
+                {formatTab === "contacts"
+                  ? "2. 联系人名录导出说明"
+                  : formatTab === "html"
+                    ? "2. 时间范围、媒体与外观"
+                    : formatTab === "ai_corpus"
+                      ? "2. AI 语料时间范围筛选"
+                      : "2. 时间范围与媒体选项"}
               </CardTitle>
             </CardHeader>
 
             <CardContent className="space-y-5">
+              {formatTab === "contacts" ? (
+                <div className="rounded-lg border bg-background/50 p-3.5 text-xs text-muted-foreground space-y-1.5">
+                  <div className="font-medium text-foreground">
+                    联系人名录同时产出 contacts.csv（UTF-8 BOM + 公式中和）与 contacts.xlsx（OOXML 工作簿）
+                  </div>
+                  <p>
+                    自动读取所选账号的 <code className="font-mono">contact.db</code> 与会话活跃时间，包含备注、昵称、微信号、联系人类型、折叠群状态与头像关联标记，全程只读绝不外连。
+                  </p>
+                </div>
+              ) : (
+                <>
               {/* 时间区间 */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -1345,6 +1647,8 @@ export function ExportWorkspace({
                 )}
               </div>
 
+              {formatTab !== "ai_corpus" && (
+                <>
               <Separator />
 
               {/* 一键纯文本轻量导出 + 4 项媒体开关 */}
@@ -1429,7 +1733,98 @@ export function ExportWorkspace({
                       }
                     />
                   </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/50 px-4 py-3.5">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <Film className="h-4 w-4 text-muted-foreground" />
+                      <span>原视频文件</span>
+                    </div>
+                    <Switch
+                      aria-label="包含原视频文件"
+                      checked={mediaOptions.include_videos}
+                      disabled={isExporting}
+                      onCheckedChange={(checked) =>
+                        handleUpdateMediaOption("include_videos", checked)
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/50 px-4 py-3.5">
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      <FileText className="h-4 w-4 text-muted-foreground" />
+                      <span>文件附件</span>
+                    </div>
+                    <Switch
+                      aria-label="包含文件附件"
+                      checked={mediaOptions.include_files}
+                      disabled={isExporting}
+                      onCheckedChange={(checked) =>
+                        handleUpdateMediaOption("include_files", checked)
+                      }
+                    />
+                  </div>
                 </div>
+
+                {!isTextOnlyMode && (
+                  <div className="grid gap-4 rounded-xl border bg-background/40 p-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="export-max-single-file-mb"
+                        className="block text-xs font-medium text-muted-foreground"
+                      >
+                        单文件体积上限 (MiB，留空不限)
+                      </label>
+                      <Input
+                        id="export-max-single-file-mb"
+                        type="number"
+                        min="1"
+                        step="1"
+                        placeholder="例如 100"
+                        value={maxSingleFileMbInput}
+                        disabled={isExporting}
+                        onChange={(e) => setMaxSingleFileMbInput(e.target.value)}
+                        className={cn(
+                          "font-mono text-sm",
+                          singleFileBudget.error &&
+                            "border-destructive focus-visible:ring-destructive",
+                        )}
+                      />
+                      {singleFileBudget.error && (
+                        <p className="text-xs text-destructive">
+                          {singleFileBudget.error}
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="export-max-total-media-mb"
+                        className="block text-xs font-medium text-muted-foreground"
+                      >
+                        总媒体体积预算 (MiB，留空不限)
+                      </label>
+                      <Input
+                        id="export-max-total-media-mb"
+                        type="number"
+                        min="1"
+                        step="1"
+                        placeholder="例如 2048"
+                        value={maxTotalMediaMbInput}
+                        disabled={isExporting}
+                        onChange={(e) => setMaxTotalMediaMbInput(e.target.value)}
+                        className={cn(
+                          "font-mono text-sm",
+                          totalMediaBudget.error &&
+                            "border-destructive focus-visible:ring-destructive",
+                        )}
+                      />
+                      {totalMediaBudget.error && (
+                        <p className="text-xs text-destructive">
+                          {totalMediaBudget.error}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* 导出 HTML 默认主题（仅 HTML Tab 显示） */}
@@ -1491,8 +1886,32 @@ export function ExportWorkspace({
                   })()}
                 </>
               )}
+                </>
+              )}
+                </>
+              )}
             </CardContent>
           </Card>
+
+          {/* AI 语料配置与实时脱敏预览卡片（仅 AI 语料 Tab 显示） */}
+          {formatTab === "ai_corpus" && (
+            <AiCorpusOptionsCard
+              options={aiOptions}
+              customKeywordsText={aiCustomKeywordsText}
+              preview={aiPreview}
+              previewLoading={aiPreviewLoading}
+              previewError={aiPreviewError}
+              canPreview={
+                !loadingAccounts &&
+                validSelectedAccountIds.length > 0 &&
+                !dateRangeError
+              }
+              disabled={isExporting}
+              onChangeOptions={setAiOptions}
+              onChangeCustomKeywordsText={setAiCustomKeywordsText}
+              onRunPreview={() => void handleRunAiPreview()}
+            />
+          )}
 
           {/* 增量游标配置卡片（仅 JSON Tab 显示） */}
           {formatTab === "json" && (
@@ -1726,7 +2145,7 @@ export function ExportWorkspace({
           <Card>
             <CardHeader className="pb-4">
               <CardTitle>
-                {formatTab === "json"
+                {formatTab === "json" || formatTab === "ai_corpus"
                   ? "4. 导出目录与执行"
                   : "3. 导出目录与执行"}
               </CardTitle>
@@ -1753,7 +2172,13 @@ export function ExportWorkspace({
                         ? "例如 D:\\ChatFolioExports\\2026-html"
                         : formatTab === "markdown"
                           ? "例如 D:\\ChatFolioExports\\2026-markdown"
-                          : "例如 D:\\ChatFolioExports\\2026-json"
+                          : formatTab === "ai_corpus"
+                            ? "例如 D:\\ChatFolioExports\\2026-ai-corpus"
+                            : formatTab === "contacts"
+                              ? "例如 D:\\ChatFolioExports\\2026-contacts"
+                              : isOfficeFormatTab(formatTab)
+                                ? `例如 D:\\ChatFolioExports\\2026-${formatTab}`
+                                : "例如 D:\\ChatFolioExports\\2026-json"
                     }
                     value={outputDir}
                     disabled={isExporting}
@@ -1836,12 +2261,26 @@ export function ExportWorkspace({
               {exportError && (
                 <div className="flex items-start gap-2.5 rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div className="space-y-0.5">
+                  <div className="flex-1 space-y-1">
                     <div className="font-medium">
                       [{exportError.code}] {exportError.message}
                     </div>
                     {exportError.hint && (
                       <div className="opacity-90">{exportError.hint}</div>
+                    )}
+                    {exportError.code === "EXPORT_BUSY" && (
+                      <div>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          disabled={isCancelling}
+                          onClick={() => void handleCancelExport()}
+                        >
+                          <Square className="h-3 w-3" />
+                          <span>{isCancelling ? "正在中止..." : "中止当前后台导出"}</span>
+                        </Button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1855,10 +2294,20 @@ export function ExportWorkspace({
                   {validSelectedAccountIds.length}
                 </span>{" "}
                 个账号
-                {singleSelectedAccountId && selectedSessionIds.length > 0
-                  ? ` · 限定 ${selectedSessionIds.length} 个会话`
-                  : " · 全量会话"}
-                {isTextOnlyMode ? " · 纯文本模式" : " · 含本地媒体资产"}
+                {formatTab === "contacts"
+                  ? " · 联系人名录导出（CSV + XLSX）"
+                  : singleSelectedAccountId && selectedSessionIds.length > 0
+                    ? ` · 限定 ${selectedSessionIds.length} 个会话`
+                    : " · 全量会话"}
+                {formatTab === "contacts"
+                  ? ""
+                  : formatTab === "ai_corpus"
+                    ? " · AI 语料切窗脱敏"
+                    : isOfficeFormatTab(formatTab)
+                      ? " · 结构化表格/文档"
+                      : isTextOnlyMode
+                        ? " · 纯文本模式"
+                        : " · 含本地媒体资产"}
                 {formatTab === "json" &&
                   (cursorPath.trim()
                     ? " · 游标续导"
@@ -1903,7 +2352,13 @@ export function ExportWorkspace({
                         ? "开始离线 HTML 导出"
                         : formatTab === "markdown"
                           ? "开始 Markdown 归档导出"
-                          : "开始增量游标 JSON 导出"}
+                          : formatTab === "ai_corpus"
+                            ? "开始离线 AI 语料导出"
+                            : formatTab === "contacts"
+                              ? "开始联系人名录导出"
+                              : formatTab === "json"
+                                ? "开始增量游标 JSON 导出"
+                                : `开始 ${formatTab.toUpperCase()} 导出`}
                   </span>
                 </Button>
               </div>
@@ -1943,7 +2398,13 @@ function ExportReportCard({
       ? "离线分片 HTML 归档导出完成"
       : format === "markdown"
         ? "Markdown 离线归档导出完成"
-        : "增量游标 JSON 导出完成";
+        : format === "json"
+          ? "增量游标 JSON 导出完成"
+          : format === "ai_corpus"
+            ? "离线 AI 语料脱敏导出完成"
+            : format === "contacts"
+              ? "联系人名录导出完成（CSV + XLSX）"
+              : `${format.toUpperCase()} 离线归档导出完成`;
 
   const description = report.cancelled
     ? format === "json"
@@ -1951,7 +2412,9 @@ function ExportReportCard({
       : "已立即停止写入新文件；以下为中止前已落盘的统计信息。"
     : format === "json"
       ? "清单、脱敏会话 JSON、去重资产与增量游标文件已原子落盘。"
-      : "所有归档文件与去重媒体资产已原子落盘。";
+      : format === "ai_corpus"
+        ? "已按切窗、连发合并与隐私脱敏规则原子落盘离线 AI 语料及清单文件。"
+        : "所有归档文件与去重媒体资产已原子落盘。";
 
   return (
     <Card
@@ -2043,6 +2506,20 @@ function ExportReportCard({
           </div>
         )}
 
+        {!report.cancelled && format === "ai_corpus" && (
+          <div className="flex items-start gap-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="space-y-1">
+              <div className="font-medium">
+                已原子生成离线 AI 语料（格式：{report.format}），可用于本地微调或 Prompt 上下文注入
+              </div>
+              <div className="opacity-90">
+                所有残余 XML 与 <code className="font-mono">aeskey</code> 均已剥离，仅包含经隐私脱敏后的纯文本轮次，全程零网络外连。
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 统计格 */}
         <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
           <div className="rounded-md border bg-background/60 px-3 py-2">
@@ -2066,7 +2543,26 @@ function ExportReportCard({
             </div>
           )}
 
-          {format === "markdown" && (
+          {(format === "csv" ||
+            format === "xlsx" ||
+            format === "docx" ||
+            format === "txt" ||
+            format === "contacts") && (
+            <div className="rounded-md border bg-background/60 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">
+                {format === "contacts"
+                  ? "导出联系人总数 / 写入文件"
+                  : "导出消息总数 / 写入文件"}
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold">
+                {format === "contacts"
+                  ? `${report.contact_count.toLocaleString()} 位联系人 / ${report.files_written} 个文件`
+                  : `${report.total_messages.toLocaleString()} 条消息 / ${report.files_written} 个文件`}
+              </div>
+            </div>
+          )}
+
+          {(format === "markdown") && (
             <div className="rounded-md border bg-background/60 px-3 py-2">
               <div className="text-[11px] text-muted-foreground">
                 导出消息总数
@@ -2107,6 +2603,56 @@ function ExportReportCard({
             </>
           )}
 
+          {format === "ai_corpus" && (
+            <>
+              <div className="rounded-md border bg-background/60 px-3 py-2">
+                <div className="text-[11px] text-muted-foreground">
+                  对话窗口 / 轮次
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold">
+                  {report.window_count.toLocaleString()} 窗口 /{" "}
+                  {report.turn_count.toLocaleString()} 轮次
+                </div>
+              </div>
+              <div className="rounded-md border bg-background/60 px-3 py-2">
+                <div className="text-[11px] text-muted-foreground">
+                  源消息 / 噪声过滤 / 连发合并
+                </div>
+                <div className="mt-0.5 font-mono text-xs font-semibold">
+                  {report.source_message_count.toLocaleString()} 条 · 滤{" "}
+                  {report.filtered_noise_count.toLocaleString()} · 合{" "}
+                  {report.merged_burst_count.toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-md border bg-background/60 px-3 py-2">
+                <div className="text-[11px] text-muted-foreground">
+                  估算 Token / 写入文件数
+                </div>
+                <div className="mt-0.5 font-mono text-sm font-semibold">
+                  ~{report.estimated_tokens.toLocaleString()} /{" "}
+                  {report.files_written.toLocaleString()} 个
+                </div>
+              </div>
+              <div className="rounded-md border bg-background/60 px-3 py-2 sm:col-span-2 lg:col-span-3">
+                <div className="text-[11px] text-muted-foreground">
+                  隐私脱敏统计（总命中 {sumRedactionHits(report.redaction_stats)} 处）
+                </div>
+                <div className="mt-0.5 flex flex-wrap gap-2 font-mono text-xs">
+                  <span>手机号 {report.redaction_stats.phones_redacted}</span>
+                  <span>· 邮箱 {report.redaction_stats.emails_redacted}</span>
+                  <span>· 身份证 {report.redaction_stats.id_cards_redacted}</span>
+                  <span>· 银行卡 {report.redaction_stats.bank_cards_redacted}</span>
+                  <span>· wxid {report.redaction_stats.wxids_redacted}</span>
+                  <span>· URL {report.redaction_stats.urls_redacted}</span>
+                  <span>· 昵称匿名 {report.redaction_stats.names_anonymized}</span>
+                  <span>· 自定义词 {report.redaction_stats.custom_keywords_redacted}</span>
+                </div>
+              </div>
+            </>
+          )}
+
+          {format !== "ai_corpus" && format !== "contacts" && (
+            <>
           <div className="rounded-md border bg-background/60 px-3 py-2">
             <div className="text-[11px] text-muted-foreground">
               资产写入 / 去重节约
@@ -2156,6 +2702,8 @@ function ExportReportCard({
               </span>
             </div>
           </div>
+            </>
+          )}
         </div>
 
         {/* 产物路径 */}
@@ -2178,6 +2726,21 @@ function ExportReportCard({
             </div>
           )}
 
+          {(format === "csv" ||
+            format === "xlsx" ||
+            format === "docx" ||
+            format === "txt" ||
+            format === "contacts") && (
+            <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+              <span className="shrink-0 text-muted-foreground">
+                主索引文件（index_path）：
+              </span>
+              <span className="break-all text-foreground">
+                {report.index_path}
+              </span>
+            </div>
+          )}
+
           {format === "markdown" && (
             <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
               <span className="shrink-0 text-muted-foreground">
@@ -2187,6 +2750,27 @@ function ExportReportCard({
                 {report.readme_path}
               </span>
             </div>
+          )}
+
+          {format === "ai_corpus" && (
+            <>
+              <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+                <span className="shrink-0 text-muted-foreground">
+                  主语料入口（primary_output_path）：
+                </span>
+                <span className="break-all text-foreground">
+                  {report.primary_output_path}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
+                <span className="shrink-0 text-muted-foreground">
+                  清单文件（manifest_path）：
+                </span>
+                <span className="break-all text-foreground">
+                  {report.manifest_path}
+                </span>
+              </div>
+            </>
           )}
 
           {format === "json" && (

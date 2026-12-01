@@ -9,8 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use chatfolio_core_crypto::{KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use chatfolio_core_crypto::{
+    KeyMode, KeySet, OfflineEmoticonKey, OfflineV2MediaKey, normalize_rel_path,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::KeyError;
@@ -89,10 +92,19 @@ impl VaultMetadata {
 pub struct LoadedVault {
     /// 账号与目录元数据。
     pub metadata: VaultMetadata,
-    /// 已重新验真的统一 `KeySet`（含可选 `v2_media_key`）。
+    /// 已重新验真的统一 `KeySet`（含可选 `v2_media_key` 与 `emoticon_key`）。
     pub key_set: KeySet,
     /// 本次加载复用自检的验证报告。
     pub verification: VerifiedKeySetReport,
+}
+
+/// 从账号 `vault.dpapi` 只读解封的离线媒体解密密钥组（均已脱敏）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VaultOfflineMediaKeys {
+    /// 可选离线 V2 图片媒体密钥。
+    pub v2_media_key: Option<OfflineV2MediaKey>,
+    /// 可选离线自定义表情 `AES-128-CBC` 密钥。
+    pub emoticon_key: Option<OfflineEmoticonKey>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +120,8 @@ struct VaultPayloadSerDe {
     db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     v2_media_key: Option<VaultV2MediaSerDe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emoticon_key: Option<String>,
 }
 
 impl Drop for VaultPayloadSerDe {
@@ -120,6 +134,9 @@ impl Drop for VaultPayloadSerDe {
         }
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
+        }
+        if let Some(ref mut em) = self.emoticon_key {
+            em.zeroize();
         }
     }
 }
@@ -220,6 +237,7 @@ pub fn save_verified_vault(
             aes_key_hex: v2.aes_key_hex.clone(),
             xor_key: v2.xor_key,
         }),
+        emoticon_key: raw_key_fields.emoticon_key.clone(),
     };
     drop(raw_key_fields);
 
@@ -348,6 +366,16 @@ pub fn read_vault_metadata_and_v2_key(
     workspace_dir: &Path,
     account_id: &str,
 ) -> Result<(VaultMetadata, Option<OfflineV2MediaKey>), KeyError> {
+    let (metadata, media_keys) = read_vault_metadata_and_media_keys(workspace_dir, account_id)?;
+    Ok((metadata, media_keys.v2_media_key))
+}
+
+/// 仅通过 `Windows DPAPI` 只读解封当前账号 `vault.dpapi` 中的脱敏元数据与全部离线媒体密钥
+/// （包含可选 `v2_media_key` 与可选 `emoticon_key`）。
+pub fn read_vault_metadata_and_media_keys(
+    workspace_dir: &Path,
+    account_id: &str,
+) -> Result<(VaultMetadata, VaultOfflineMediaKeys), KeyError> {
     let vault_path = vault_file_path(workspace_dir, account_id)?;
     if !vault_path.is_file() {
         return Err(KeyError::VaultNotFound {
@@ -369,9 +397,22 @@ pub fn read_vault_metadata_and_v2_key(
         .as_ref()
         .map(|v2| OfflineV2MediaKey::from_aes_hex_and_xor(&v2.aes_key_hex, v2.xor_key))
         .transpose()?;
+    let emoticon_key = parsed
+        .emoticon_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(OfflineEmoticonKey::from_aes_hex)
+        .transpose()?;
     drop(parsed);
 
-    Ok((metadata, v2_media_key))
+    Ok((
+        metadata,
+        VaultOfflineMediaKeys {
+            v2_media_key,
+            emoticon_key,
+        },
+    ))
 }
 
 fn unprotect_vault_payload(
@@ -409,6 +450,105 @@ fn account_entropy(account_id: &str) -> Vec<u8> {
     format!("chatfolio:vault:v1:{account_id}").into_bytes()
 }
 
+fn secret_entropy(scope: &str) -> Vec<u8> {
+    format!("chatfolio:secret:v1:{scope}").into_bytes()
+}
+
+fn reject_symlink_or_dir(path: &Path, label: &str) -> Result<bool, KeyError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(KeyError::Io {
+                    context: format!("{label}路径非法: {}", path.display()),
+                    message: "目标不允许指向目录或符号链接".to_owned(),
+                });
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(KeyError::io(format!("读取{label}状态失败: {}", path.display()), &err)),
+    }
+}
+
+/// 计算任意敏感明文的 8 位小写 SHA-256 指纹（仅用于日志与状态展示）。
+#[must_use]
+pub fn secret_fingerprint_8(plaintext: &str) -> String {
+    let digest = Sha256::digest(plaintext.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+/// 使用 `Windows DPAPI`（`CurrentUser` + 作用域熵）原子保存通用凭据并返回 8 位指纹。
+pub fn save_dpapi_secret(
+    secret_path: &Path,
+    entropy_scope: &str,
+    plaintext: &str,
+) -> Result<String, KeyError> {
+    let scope = entropy_scope.trim();
+    if scope.is_empty() {
+        return Err(KeyError::InvalidKeyFormat {
+            detail: "DPAPI 凭据作用域标识不能为空".to_owned(),
+        });
+    }
+    if plaintext.trim().is_empty() {
+        return Err(KeyError::InvalidKeyFormat {
+            detail: "待加密保存的凭据内容不能为空".to_owned(),
+        });
+    }
+    let _ = reject_symlink_or_dir(secret_path, "DPAPI 凭据文件")?;
+    if let Some(parent) = secret_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            KeyError::io(format!("创建凭据目录失败: {}", parent.display()), &err)
+        })?;
+    }
+
+    let entropy = secret_entropy(scope);
+    let protected = dpapi_protect(plaintext.as_bytes(), Some(&entropy))?;
+    let tmp_path = create_and_write_exclusive_vault_tmp(secret_path, &protected)?;
+    if let Err(err) = fs::rename(&tmp_path, secret_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(KeyError::io(
+            format!("原子落盘凭据文件失败: {}", secret_path.display()),
+            &err,
+        ));
+    }
+
+    Ok(secret_fingerprint_8(plaintext))
+}
+
+/// 读取并解封通用 `Windows DPAPI` 凭据文件；若文件不存在则返回 `Ok(None)`。
+pub fn load_dpapi_secret(
+    secret_path: &Path,
+    entropy_scope: &str,
+) -> Result<Option<Zeroizing<String>>, KeyError> {
+    if !reject_symlink_or_dir(secret_path, "DPAPI 凭据文件")? {
+        return Ok(None);
+    }
+    let ciphertext = fs::read(secret_path).map_err(|err| {
+        KeyError::io(format!("读取凭据文件失败: {}", secret_path.display()), &err)
+    })?;
+    let entropy = secret_entropy(entropy_scope.trim());
+    let plain_bytes = Zeroizing::new(dpapi_unprotect(&ciphertext, Some(&entropy))?);
+    let plain_str = core::str::from_utf8(&plain_bytes).map_err(|err| KeyError::Json {
+        context: "DPAPI 凭据明文非有效 UTF-8".to_owned(),
+        detail: err.to_string(),
+    })?;
+    Ok(Some(Zeroizing::new(plain_str.to_owned())))
+}
+
+/// 安全删除通用 `Windows DPAPI` 凭据文件；若不存在则返回 `Ok(false)`。
+pub fn remove_dpapi_secret(secret_path: &Path) -> Result<bool, KeyError> {
+    if !reject_symlink_or_dir(secret_path, "DPAPI 凭据文件")? {
+        return Ok(false);
+    }
+    fs::remove_file(secret_path).map_err(|err| {
+        KeyError::io(format!("删除凭据文件失败: {}", secret_path.display()), &err)
+    })?;
+    Ok(true)
+}
+
 fn build_keyset_json_from_vault(parsed: &VaultPayloadSerDe) -> Result<Zeroizing<String>, KeyError> {
     let mut normalized_db_keys = BTreeMap::new();
     for (rel, hex) in &parsed.db_keys {
@@ -427,6 +567,7 @@ fn build_keyset_json_from_vault(parsed: &VaultPayloadSerDe) -> Result<Zeroizing<
             aes_key_hex: v2.aes_key_hex.clone(),
             xor_key: v2.xor_key,
         }),
+        emoticon_key: parsed.emoticon_key.clone(),
     };
     let s = serde_json::to_string(&raw).map_err(|err| KeyError::Json {
         context: "重构 KeySet JSON 失败".to_owned(),
@@ -447,6 +588,8 @@ struct RawKeySetFields {
     db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     v2_media_key: Option<VaultV2MediaSerDe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emoticon_key: Option<String>,
 }
 
 impl Drop for RawKeySetFields {
@@ -459,6 +602,9 @@ impl Drop for RawKeySetFields {
         }
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
+        }
+        if let Some(ref mut em) = self.emoticon_key {
+            em.zeroize();
         }
     }
 }
@@ -534,6 +680,7 @@ mod tests {
                 aes_key_hex: aes_hex.to_owned(),
                 xor_key: 0x5A,
             }),
+            emoticon_key: Some("11223344556677889900aabbccddeeff".to_owned()),
         };
         let vault_with_v2_path =
             write_protected_vault_fixture(&workspace, "wxid_synthetic_with_v2", &payload_with_v2);
@@ -548,9 +695,21 @@ mod tests {
             "构造预期 OfflineV2MediaKey",
         );
         assert_eq!(read_v2.as_ref(), Some(&expected_v2));
+        let (_, read_media_keys) = must_ok(
+            read_vault_metadata_and_media_keys(&workspace, "wxid_synthetic_with_v2"),
+            "离线读取含 emoticon_key 的保险库应成功",
+        );
+        let expected_emoticon = must_ok(
+            OfflineEmoticonKey::from_aes_hex("11223344556677889900aabbccddeeff"),
+            "构造预期 OfflineEmoticonKey",
+        );
+        assert_eq!(
+            read_media_keys.emoticon_key.as_ref(),
+            Some(&expected_emoticon)
+        );
         assert!(vault_with_v2_path.is_file());
 
-        // 2. 不含 v2_media_key 的离线场景
+        // 2. 不含 v2_media_key 与 emoticon_key 的离线场景
         let meta_without_v2 = VaultMetadata::new(
             "wxid_synthetic_no_v2",
             "wxid_synthetic_no_v2",
@@ -566,6 +725,7 @@ mod tests {
             db_keys: BTreeMap::new(),
             db_key_modes: BTreeMap::new(),
             v2_media_key: None,
+            emoticon_key: None,
         };
         write_protected_vault_fixture(&workspace, "wxid_synthetic_no_v2", &payload_without_v2);
 
@@ -621,6 +781,7 @@ mod tests {
             db_keys: BTreeMap::new(),
             db_key_modes: BTreeMap::new(),
             v2_media_key: None,
+            emoticon_key: None,
         };
         let mismatched_path =
             write_protected_vault_fixture(&workspace, "wxid_expected", &mismatched_payload);
@@ -632,5 +793,39 @@ mod tests {
             mismatched_path.is_file(),
             "只读解封辅助绝不能删除 vault.dpapi"
         );
+    }
+
+    #[test]
+    fn dpapi_secret_roundtrip_scope_isolation_and_removal() {
+        let dir = must_ok(tempdir(), "创建临时目录");
+        let secret_path = dir.path().join("workspace").join("ai-api-key.dpapi");
+        let synth_token = ["sk-synth-", "demo-12345678"].concat();
+
+        assert_eq!(secret_fingerprint_8(&synth_token).len(), 8);
+        let fp = must_ok(
+            save_dpapi_secret(&secret_path, "ai-analysis-api-key", &synth_token),
+            "写入 DPAPI 凭据",
+        );
+        assert_eq!(fp, secret_fingerprint_8(&synth_token));
+
+        let loaded = must_ok(
+            load_dpapi_secret(&secret_path, "ai-analysis-api-key"),
+            "读取 DPAPI 凭据",
+        );
+        assert_eq!(loaded.as_deref().map(String::as_str), Some(synth_token.as_str()));
+
+        // 错误 scope 不得解密成功
+        let Err(wrong_scope_err) = load_dpapi_secret(&secret_path, "wrong-scope") else {
+            panic!("错误 DPAPI 作用域熵必须解封失败");
+        };
+        assert_eq!(wrong_scope_err.code(), "DPAPI_FAILED");
+
+        // 删除后读取返回 None
+        assert!(must_ok(remove_dpapi_secret(&secret_path), "删除 DPAPI 凭据"));
+        assert!(!must_ok(remove_dpapi_secret(&secret_path), "重复删除返回 false"));
+        assert!(must_ok(
+            load_dpapi_secret(&secret_path, "ai-analysis-api-key"),
+            "删除后读取"
+        ).is_none());
     }
 }

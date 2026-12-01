@@ -106,6 +106,7 @@ VALID_ENCODERS = (
     "Encoders:\n"
     " V....D mjpeg                MJPEG (Motion JPEG)\n"
     " V....D png                  PNG (Portable Network Graphics) image\n"
+    " V....D gif                  GIF (Graphics Interchange Format)\n"
 )
 
 
@@ -449,10 +450,28 @@ class LgplVerificationTests(unittest.TestCase):
         code, stderr, exists = self._run_verify_case(
             buildconf=VALID_LGPL_BUILDCONF,
             decoders=VALID_DECODERS,
-            encoders="Encoders:\n V....D mjpeg                MJPEG\n",
+            encoders=(
+                "Encoders:\n"
+                " V....D mjpeg                MJPEG\n"
+                " V....D gif                  GIF\n"
+            ),
         )
         self.assertNotEqual(0, code)
         self.assertIn("png", stderr)
+        self.assertFalse(exists)
+
+    def test_rejects_missing_gif_encoder(self) -> None:
+        code, stderr, exists = self._run_verify_case(
+            buildconf=VALID_LGPL_BUILDCONF,
+            decoders=VALID_DECODERS,
+            encoders=(
+                "Encoders:\n"
+                " V....D mjpeg                MJPEG\n"
+                " V....D png                  PNG\n"
+            ),
+        )
+        self.assertNotEqual(0, code)
+        self.assertIn("gif", stderr)
         self.assertFalse(exists)
 
     def test_failed_lgpl_verification_preserves_existing_output(self) -> None:

@@ -1,15 +1,24 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDown,
+  Download,
+  Gauge,
+  ListMusic,
   Loader2,
   MessageSquare,
+  Pause,
+  Play,
   RefreshCw,
+  SkipForward,
   Users,
+  Volume2,
+  X,
 } from "lucide-react";
 import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -18,10 +27,14 @@ import { Button } from "@/components/ui/button";
 import { MessageBubble } from "@/components/viewer/MessageBubble";
 import type { DetailModalMode } from "@/components/viewer/MessageDetailModal";
 import {
+  findNextVoiceMessage,
   formatSessionDisplayTitle,
+  formatVoiceTimeSec,
+  getNextPlaybackRate,
   getViewerMessageKey,
   getViewerWxamBadgeMeta,
   type ViewerMediaLoader,
+  type VoicePlaybackRate,
   type VoicePlaybackState,
 } from "@/components/viewer/viewerUtils";
 import type {
@@ -60,7 +73,15 @@ export interface MessageStreamPaneProps {
   onReturnToLatest?: () => void;
   onRefreshSession: () => void;
   onToggleVoice: (message: ViewerMessageDto) => void;
+  onSeekVoice: (message: ViewerMessageDto, timeSec: number) => void;
+  onChangeVoiceRate: (rate: VoicePlaybackRate) => void;
+  onToggleVoiceAutoPlay: () => void;
+  onPlayNextVoice: () => void;
+  onStopVoice: () => void;
+  onSaveVoiceWav: (message: ViewerMessageDto) => void;
   onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
+  onOpenLightboxItem?: (itemId: string) => void;
+  onPlayVideo?: (message: ViewerMessageDto) => void;
   onAccountBusy?: (err: AppError) => void;
 }
 
@@ -92,7 +113,15 @@ export function MessageStreamPane({
   onReturnToLatest,
   onRefreshSession,
   onToggleVoice,
+  onSeekVoice,
+  onChangeVoiceRate,
+  onToggleVoiceAutoPlay,
+  onPlayNextVoice,
+  onStopVoice,
+  onSaveVoiceWav,
   onOpenDetail,
+  onOpenLightboxItem,
+  onPlayVideo,
   onAccountBusy,
 }: MessageStreamPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -405,6 +434,37 @@ export function MessageStreamPane({
     ? getViewerWxamBadgeMeta(accountContext)
     : null;
 
+  const activeVoiceMessage = useMemo(() => {
+    if (!voiceState.activeKey) {
+      return null;
+    }
+    return (
+      messages.find(
+        (m) =>
+          m.content.type === "voice" &&
+          getViewerMessageKey(m) === voiceState.activeKey,
+      ) ?? null
+    );
+  }, [messages, voiceState.activeKey]);
+
+  const nextVoiceMessage = useMemo(() => {
+    if (!voiceState.activeKey) {
+      return null;
+    }
+    return findNextVoiceMessage(messages, voiceState.activeKey);
+  }, [messages, voiceState.activeKey]);
+
+  const activeVoiceDuration = useMemo(() => {
+    if (!activeVoiceMessage || activeVoiceMessage.content.type !== "voice") {
+      return 0;
+    }
+    if (voiceState.durationSec > 0) {
+      return voiceState.durationSec;
+    }
+    const ms = activeVoiceMessage.content.length_ms;
+    return typeof ms === "number" && ms > 0 ? ms / 1000 : 0;
+  }, [activeVoiceMessage, voiceState.durationSec]);
+
   if (!session) {
     return (
       <section className="flex flex-1 flex-col items-center justify-center p-8 text-center text-muted-foreground">
@@ -466,6 +526,143 @@ export function MessageStreamPane({
           </Button>
         </div>
       </header>
+
+      {/* 吸顶语音播放控制条 */}
+      {activeVoiceMessage && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-primary/5 px-4 py-1.5 text-xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6 shrink-0"
+              disabled={voiceState.loadingKey === voiceState.activeKey}
+              onClick={() => onToggleVoice(activeVoiceMessage)}
+              title={voiceState.isPlaying ? "暂停语音" : "继续播放语音"}
+              aria-label={voiceState.isPlaying ? "暂停语音" : "继续播放语音"}
+            >
+              {voiceState.loadingKey === voiceState.activeKey ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : voiceState.isPlaying ? (
+                <Pause className="h-3.5 w-3.5" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+            </Button>
+            <Volume2
+              className={cn(
+                "h-3.5 w-3.5 shrink-0 text-primary",
+                voiceState.isPlaying && "animate-pulse",
+              )}
+            />
+            <span className="max-w-32 truncate font-medium">
+              {activeVoiceMessage.sender_name || activeVoiceMessage.sender_id}
+            </span>
+          </div>
+
+          <div className="flex min-w-[160px] flex-1 items-center gap-2">
+            <input
+              type="range"
+              min={0}
+              max={activeVoiceDuration > 0 ? activeVoiceDuration : 1}
+              step={0.05}
+              value={
+                activeVoiceDuration > 0
+                  ? Math.min(voiceState.currentTimeSec, activeVoiceDuration)
+                  : 0
+              }
+              disabled={
+                activeVoiceDuration <= 0 ||
+                voiceState.loadingKey === voiceState.activeKey
+              }
+              aria-label="吸顶语音进度控制"
+              onChange={(e) =>
+                onSeekVoice(activeVoiceMessage, Number(e.target.value))
+              }
+              className="h-1.5 w-full cursor-pointer accent-primary disabled:opacity-45"
+            />
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+              {formatVoiceTimeSec(voiceState.currentTimeSec)} /{" "}
+              {formatVoiceTimeSec(activeVoiceDuration)}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1 text-[11px]">
+            <button
+              type="button"
+              onClick={() =>
+                onChangeVoiceRate(getNextPlaybackRate(voiceState.playbackRate))
+              }
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 font-mono transition hover:bg-accent",
+                voiceState.playbackRate !== 1 &&
+                  "border-primary/60 bg-primary/15 text-primary font-semibold",
+              )}
+              title="切换语音播放倍速"
+            >
+              <Gauge className="h-3 w-3" />
+              <span>{voiceState.playbackRate}x</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleVoiceAutoPlay}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 transition hover:bg-accent",
+                voiceState.autoPlayNext
+                  ? "border-primary/60 bg-primary/15 text-primary font-medium"
+                  : "text-muted-foreground",
+              )}
+              title="切换自动连播下一条语音"
+            >
+              <ListMusic className="h-3 w-3" />
+              <span>连播</span>
+            </button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              disabled={!nextVoiceMessage}
+              onClick={onPlayNextVoice}
+              title="播放下一条语音"
+              aria-label="播放下一条语音"
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              disabled={voiceState.savingKey === voiceState.activeKey}
+              onClick={() => onSaveVoiceWav(activeVoiceMessage)}
+              title="另存当前语音 WAV"
+              aria-label="另存当前语音 WAV"
+            >
+              {voiceState.savingKey === voiceState.activeKey ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              onClick={onStopVoice}
+              title="停止语音播放"
+              aria-label="停止语音播放"
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* 锚点未精确命中提示条 */}
       {anchorNotFoundNotice && (
@@ -568,7 +765,13 @@ export function MessageStreamPane({
                     accountGeneration={accountGeneration}
                     voiceState={voiceState}
                     onToggleVoice={onToggleVoice}
+                    onSeekVoice={onSeekVoice}
+                    onChangeVoiceRate={onChangeVoiceRate}
+                    onToggleVoiceAutoPlay={onToggleVoiceAutoPlay}
+                    onSaveVoiceWav={onSaveVoiceWav}
                     onOpenDetail={onOpenDetail}
+                    onOpenLightboxItem={onOpenLightboxItem}
+                    onPlayVideo={onPlayVideo}
                     onAccountBusy={onAccountBusy}
                   />
                 </div>

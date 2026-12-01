@@ -45,20 +45,20 @@
 
 - **版本边界**：仅适配 Windows **微信 PC 4.x+**（不支持 3.x 客户端），保留从 3.x 原地升级至 4.x 老账号的历史 V1 `.dat` 媒体只读解码兜底。
 - **接入与维护边界**：保留现有 `0x0410` 只读扫 Key、手填密钥与 `providers/*/provider.json` 外部扩展三通道，并在 V2 补充 4.x+ 可外置扫 Key 规则表与明文 SQLite 目录直导作为互补入口。
-- **AI 与零联网边界**：`crates/core-*` 核心层维持严格零联网；仅 `src-tauri` 桌面宿主层允许用户在显式开启后接入本机推理服务（Ollama / LM Studio）或自填 BYOK 云端 API，执行前强制展示隐私脱敏预览与字数/Token 估算（实施 `add-ai-analysis` 时同步更新工程红线说明）。
+- **AI 与零联网边界**：`crates/core-*` 核心层维持严格零联网；仅 `src-tauri` 桌面宿主层允许用户在显式开启后接入本机推理服务（Ollama / LM Studio）或自填 BYOK 云端 API，执行前强制展示隐私脱敏预览与字数/Token 估算（工程红线说明已同步更新）。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| `add-image-emoji` | M5 媒体完善与 4.x 适配 | `media-decode`、`message-db`、`key-provider` | 图片灯箱（缩放/旋转/画廊翻页/另存原图）与合并转发子媒体预览；解除 `WxAM` 单帧限制支持动图（GIF/WebP）表情；为 `KeySet`/`vault.dpapi` 补齐离线表情密钥兜底并只读关联 `emoticon.db` | 待规划 |
-| `add-voice-enhance` | M5 媒体完善与 4.x 适配 | `media-decode`、`message-db` | 语音播放进度拖动、倍速播放（1.25x/1.5x/2x）、自动连播与单条另存 WAV；解析微信 4.x 本地语音转文字缓存（存在时展示于气泡并接入独立 `fts.db` 检索） | 待规划 |
-| `add-video-file` | M5 媒体完善与 4.x 适配 | `media-decode`、`message-db`、`exporter` | 浏览端受控本地视频播放与文件附件定位打开；导出端 `MediaExportOptions` 扩展原视频与文件附件携带开关、单文件阈值及体积预算控制 | 待规划 |
-| `add-key-rules` | M5 媒体完善与 4.x 适配 | `key-provider` | 将 4.x+ 扫 Key `ConfigCipherRule` 升级为可外置 JSON 规则表与脱敏版本探测诊断（`doctor`），并补充“已解密明文 SQLite 目录直导”互补入口 | 待规划 |
-| `add-office-export` | M6 办公导出与 HTML 增强 | `exporter` | 新增 CSV / XLSX、DOCX、TXT 纯文本与联系人名录离线导出（统一时间/会话筛选、脱敏与路径安全校验） | 待规划 |
-| `add-html-enhance` | M6 办公导出与 HTML 增强 | `exporter` | 增强 `file://` 离线 HTML：跨月/全会话搜索、日期时间轴与日历快速跳转、引用定位原文、微信内置文本表情一致渲染及动图/视频附件联动 | 待规划 |
-| `add-chat-stats` | M7 纯离线统计与年报 | `analytics` | 纯离线统计引擎与数据洞察视图：消息总量/收发比、联系人与群成员互动排行、24×7 活跃热力图、连续聊天天数、媒体分布与本地中文分词词云 | 待规划 |
-| `add-annual-report` | M7 纯离线统计与年报 | `analytics`、`exporter` | 个人/双人年度报告（年度关键词、早晚聊天作息、高频表情与互动画像），支持桌面端交互预览与 `file://` 纯离线静态 HTML 分享导出 | 待规划 |
-| `add-ai-corpus` | M8 AI 语料与对话分析 | `exporter`、`analytics` | 纯离线 AI 语料导出引擎：按对话间隔切窗、连发合并、系统噪声过滤，输出 JSONL（ChatML / ShareGPT）与 Prompt 包及可配置隐私脱敏管道 | 待规划 |
-| `add-ai-analysis` | M8 AI 语料与对话分析 | `ai-analysis` | 桌面宿主层（`src-tauri`）默认关闭的对话分析工作台：关系摘要、话题聚类、待办提取、情绪趋势与自定义问答，支持本机 Ollama / BYOK 云端 API 且发送前强制脱敏预览 | 待规划 |
+| [`add-image-emoji`](./changes/archive/2026-12-01-add-image-emoji/proposal.md) | M5 媒体完善与 4.x 适配 | `media-decode`、`message-db`、`key-provider` | 图片灯箱（缩放/旋转/画廊翻页/另存原图）与合并转发子媒体预览；解除 `WxAM` 单帧限制支持动图（GIF/WebP）表情；为 `KeySet`/`vault.dpapi` 补齐离线表情密钥兜底并只读关联 `emoticon.db` | 已归档（含未实测留痕） |
+| [`add-voice-enhance`](./changes/archive/2026-12-01-add-voice-enhance/proposal.md) | M5 媒体完善与 4.x 适配 | `media-decode`、`message-db` | 语音播放进度拖动、倍速播放（1.25x/1.5x/2x）、自动连播与单条另存 WAV；解析微信 4.x 本地语音转文字缓存（存在时展示于气泡并接入独立 `fts.db` 检索） | 已归档（含未实测留痕） |
+| [`add-video-file`](./changes/archive/2026-12-01-add-video-file/proposal.md) | M5 媒体完善与 4.x 适配 | `media-decode`、`message-db`、`exporter` | 浏览端受控本地视频播放与文件附件定位打开；导出端 `MediaExportOptions` 扩展原视频与文件附件携带开关、单文件阈值及体积预算控制 | 已归档（含未实测留痕） |
+| [`add-key-rules`](./changes/archive/2026-12-01-add-key-rules/proposal.md) | M5 媒体完善与 4.x 适配 | `key-provider` | 将 4.x+ 扫 Key `ConfigCipherRule` 升级为可外置 JSON 规则表与脱敏版本探测诊断（`doctor`），并补充“已解密明文 SQLite 目录直导”互补入口 | 已归档（含未实测留痕） |
+| [`add-office-export`](./changes/archive/2026-12-01-add-office-export/proposal.md) | M6 办公导出与 HTML 增强 | `exporter` | 新增 CSV / XLSX、DOCX、TXT 纯文本与联系人名录离线导出（统一时间/会话筛选、脱敏与路径安全校验） | 已归档（含未实测留痕） |
+| [`add-html-enhance`](./changes/archive/2026-12-01-add-html-enhance/proposal.md) | M6 办公导出与 HTML 增强 | `exporter` | 增强 `file://` 离线 HTML：跨月/全会话搜索、日期时间轴与日历快速跳转、引用定位原文、微信内置文本表情一致渲染及动图/视频附件联动 | 已归档（含未实测留痕） |
+| [`add-chat-stats`](./changes/archive/2026-12-01-add-chat-stats/proposal.md) | M7 纯离线统计与年报 | `analytics` | 纯离线统计引擎与数据洞察视图：消息总量/收发比、联系人与群成员互动排行、24×7 活跃热力图、连续聊天天数、媒体分布与本地中文分词词云 | 已归档（含未实测留痕） |
+| [`add-annual-report`](./changes/archive/2026-12-01-add-annual-report/proposal.md) | M7 纯离线统计与年报 | `analytics`、`exporter` | 个人/双人年度报告（年度关键词、早晚聊天作息、高频表情与互动画像），支持桌面端交互预览与 `file://` 纯离线静态 HTML 分享导出 | 已归档（含未实测留痕） |
+| [`add-ai-corpus`](./changes/archive/2026-12-01-add-ai-corpus/proposal.md) | M8 AI 语料与对话分析 | `exporter`、`analytics` | 纯离线 AI 语料导出引擎：按对话间隔切窗、连发合并、系统噪声过滤，输出 JSONL（ChatML / ShareGPT）与 Prompt 包及可配置隐私脱敏管道 | 已归档（含未实测留痕） |
+| [`add-ai-analysis`](./changes/archive/2026-12-01-add-ai-analysis/proposal.md) | M8 AI 语料与对话分析 | `ai-analysis` | 桌面宿主层（`src-tauri`）默认关闭的对话分析工作台：关系摘要、话题聚类、待办提取、情绪趋势与自定义问答，支持本机 Ollama / BYOK 云端 API 且发送前强制脱敏预览 | 已归档（含未实测留痕） |
 
 ## 工作目录统一布局
 

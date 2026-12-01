@@ -15,15 +15,22 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { ImageLightbox } from "@/components/viewer/ImageLightbox";
 import {
   type DetailModalMode,
   MessageDetailModal,
 } from "@/components/viewer/MessageDetailModal";
 import { MessageStreamPane } from "@/components/viewer/MessageStreamPane";
 import { SessionListPane } from "@/components/viewer/SessionListPane";
+import { VideoPlayerModal } from "@/components/viewer/VideoPlayerModal";
 import {
+  buildVoiceSaveFileName,
+  collectSessionLightboxItems,
+  findNextVoiceMessage,
+  getMessageLightboxId,
   getViewerMessageKey,
   type ViewerMediaLoader,
+  type VoicePlaybackRate,
   type VoicePlaybackState,
 } from "@/components/viewer/viewerUtils";
 import {
@@ -40,6 +47,7 @@ import {
   type ResolvedMediaDto,
   resolveViewerImage,
   resolveViewerVoice,
+  saveCachedMediaAs,
   type TimelineCursor,
   type ViewerAccountContextDto,
   type ViewerMessageDto,
@@ -66,10 +74,15 @@ const MESSAGE_PAGE_SIZE = 25;
 
 const INITIAL_VOICE_STATE: VoicePlaybackState = {
   activeKey: null,
+  activeCacheKey: null,
   loadingKey: null,
   isPlaying: false,
   currentTimeSec: 0,
   durationSec: 0,
+  playbackRate: 1,
+  autoPlayNext: true,
+  savingKey: null,
+  saveNotice: null,
   errorKey: null,
   errorMessage: null,
 };
@@ -157,10 +170,35 @@ export function ChatViewerWorkspace({
 
   const [voiceState, setVoiceState] =
     useState<VoicePlaybackState>(INITIAL_VOICE_STATE);
+  const voiceStateRef = useRef<VoicePlaybackState>(voiceState);
+  voiceStateRef.current = voiceState;
+  const voicePlaybackRateRef = useRef<VoicePlaybackRate>(
+    voiceState.playbackRate,
+  );
+  voicePlaybackRateRef.current = voiceState.playbackRate;
+  const autoPlayNextRef = useRef<boolean>(voiceState.autoPlayNext);
+  autoPlayNextRef.current = voiceState.autoPlayNext;
+  const resolvedVoiceCacheRef = useRef<Map<string, ResolvedMediaDto>>(
+    new Map(),
+  );
+  const playVoiceMessageRef = useRef<(msg: ViewerMessageDto) => Promise<void>>(
+    async () => {},
+  );
+  const accountContextRef = useRef<ViewerAccountContextDto | null>(null);
+  accountContextRef.current = accountContext;
+
   const [detailModal, setDetailModal] = useState<{
     message: ViewerMessageDto;
     mode: DetailModalMode;
   } | null>(null);
+  const [activeLightboxId, setActiveLightboxId] = useState<string | null>(null);
+  const [activeVideoMessage, setActiveVideoMessage] =
+    useState<ViewerMessageDto | null>(null);
+
+  const lightboxItems = useMemo(
+    () => collectSessionLightboxItems(messages),
+    [messages],
+  );
 
   const stopAndCleanupVoice = useCallback(() => {
     voiceReqSeqRef.current += 1;
@@ -174,7 +212,11 @@ export function ChatViewerWorkspace({
       URL.revokeObjectURL(activeVoiceBlobUrlRef.current);
       activeVoiceBlobUrlRef.current = null;
     }
-    setVoiceState(INITIAL_VOICE_STATE);
+    setVoiceState((prev) => ({
+      ...INITIAL_VOICE_STATE,
+      playbackRate: prev.playbackRate,
+      autoPlayNext: prev.autoPlayNext,
+    }));
   }, []);
 
   // 初始化单实例 HTMLAudioElement 并在卸载时清理全部资源
@@ -182,18 +224,38 @@ export function ChatViewerWorkspace({
     const audio = new Audio();
     audioRef.current = audio;
 
+    const handleLoadedMetadata = () => {
+      const dur = audio.duration;
+      if (Number.isFinite(dur) && dur > 0) {
+        setVoiceState((prev) => ({
+          ...prev,
+          durationSec: dur,
+        }));
+      }
+    };
     const handleEnded = () => {
+      const endedKey = voiceStateRef.current.activeKey;
+      const shouldAutoPlay = autoPlayNextRef.current;
       setVoiceState((prev) => ({
         ...prev,
         isPlaying: false,
         currentTimeSec: 0,
       }));
+      if (shouldAutoPlay && endedKey) {
+        const nextVoice = findNextVoiceMessage(messagesRef.current, endedKey);
+        if (nextVoice) {
+          void playVoiceMessageRef.current(nextVoice);
+        }
+      }
     };
     const handleTimeUpdate = () => {
       setVoiceState((prev) => ({
         ...prev,
         currentTimeSec: audio.currentTime,
-        durationSec: Number.isFinite(audio.duration) ? audio.duration : 0,
+        durationSec:
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : prev.durationSec,
       }));
     };
     const handleError = () => {
@@ -206,11 +268,15 @@ export function ChatViewerWorkspace({
       }));
     };
 
+    audio.addEventListener("loadedmetadata", handleLoadedMetadata);
+    audio.addEventListener("durationchange", handleLoadedMetadata);
     audio.addEventListener("ended", handleEnded);
     audio.addEventListener("timeupdate", handleTimeUpdate);
     audio.addEventListener("error", handleError);
 
     return () => {
+      audio.removeEventListener("loadedmetadata", handleLoadedMetadata);
+      audio.removeEventListener("durationchange", handleLoadedMetadata);
       audio.removeEventListener("ended", handleEnded);
       audio.removeEventListener("timeupdate", handleTimeUpdate);
       audio.removeEventListener("error", handleError);
@@ -219,6 +285,7 @@ export function ChatViewerWorkspace({
       mediaQueue.bumpGeneration();
       avatarInFlightRef.current.clear();
       imageInFlightRef.current.clear();
+      resolvedVoiceCacheRef.current.clear();
       avatarPool.clear();
       messageMediaPool.clear();
     };
@@ -302,8 +369,11 @@ export function ChatViewerWorkspace({
     messageMediaPool.clear();
     missingAvatarsRef.current.clear();
     resolvedMediaCacheRef.current.clear();
+    resolvedVoiceCacheRef.current.clear();
     stopAndCleanupVoice();
     setDetailModal(null);
+    setActiveLightboxId(null);
+    setActiveVideoMessage(null);
     setSelectedSessionId(null);
     setMessages([]);
     nextCursorRef.current = null;
@@ -342,7 +412,11 @@ export function ChatViewerWorkspace({
     messageMediaPool.clear();
     missingAvatarsRef.current.clear();
     resolvedMediaCacheRef.current.clear();
+    resolvedVoiceCacheRef.current.clear();
     stopAndCleanupVoice();
+    setDetailModal(null);
+    setActiveLightboxId(null);
+    setActiveVideoMessage(null);
     void loadContextAndSessions();
   }, [
     refreshNonce,
@@ -416,6 +490,8 @@ export function ChatViewerWorkspace({
       messageMediaPool.clear();
       stopAndCleanupVoice();
       setDetailModal(null);
+      setActiveLightboxId(null);
+      setActiveVideoMessage(null);
 
       setIsLoadingInitialMessages(true);
       setMessagesError(null);
@@ -528,9 +604,12 @@ export function ChatViewerWorkspace({
       }
       sessionGenRef.current += 1;
       imageInFlightRef.current.clear();
+      resolvedVoiceCacheRef.current.clear();
       messageMediaPool.clear();
       stopAndCleanupVoice();
       setDetailModal(null);
+      setActiveLightboxId(null);
+      setActiveVideoMessage(null);
       setMessages([]);
       nextCursorRef.current = null;
       setHasMore(false);
@@ -544,9 +623,12 @@ export function ChatViewerWorkspace({
 
     sessionGenRef.current += 1;
     imageInFlightRef.current.clear();
+    resolvedVoiceCacheRef.current.clear();
     messageMediaPool.clear();
     stopAndCleanupVoice();
     setDetailModal(null);
+    setActiveLightboxId(null);
+    setActiveVideoMessage(null);
 
     void loadInitialSessionMessages(selectedSessionId);
   }, [
@@ -715,13 +797,20 @@ export function ChatViewerWorkspace({
       loadImageUrl: async ({
         md5,
         localFileStem,
+        thumbMd5,
+        recordDataId,
         timestamp,
         sessionId,
         kind,
         variant,
       }) => {
-        const lookupKey = md5 || localFileStem;
-        if (!lookupKey) {
+        const lookupKey = [
+          md5 || "",
+          localFileStem || "",
+          thumbMd5 || "",
+          recordDataId || "",
+        ].join("|");
+        if (!md5 && !localFileStem && !thumbMd5 && !recordDataId) {
           return null;
         }
         const cacheMapKey = `${kind}:${variant}:${lookupKey}`;
@@ -757,6 +846,8 @@ export function ChatViewerWorkspace({
                 (await resolveViewerImage({
                   md5,
                   local_file_stem: localFileStem ?? null,
+                  thumb_md5: thumbMd5 ?? null,
+                  record_data_id: recordDataId ?? null,
                   timestamp: timestamp ?? null,
                   session_id: sessionId,
                   kind,
@@ -866,6 +957,30 @@ export function ChatViewerWorkspace({
     [avatarPool, mediaQueue, messageMediaPool],
   );
 
+  const resolveVoiceMediaCached = useCallback(
+    async (msg: ViewerMessageDto): Promise<ResolvedMediaDto> => {
+      if (msg.content.type !== "voice") {
+        throw new Error("Expected voice message");
+      }
+      const cacheMapKey = `${msg.session_id}::${getViewerMessageKey(msg)}`;
+      const cached = resolvedVoiceCacheRef.current.get(cacheMapKey);
+      if (cached?.cache_key) {
+        return { ...cached, cache_hit: true };
+      }
+      const resolved = await resolveViewerVoice({
+        session_id: msg.session_id,
+        local_id: msg.local_id,
+        server_id: msg.server_id,
+        client_msg_id: msg.content.client_msg_id,
+      });
+      if (resolved.cache_key) {
+        resolvedVoiceCacheRef.current.set(cacheMapKey, resolved);
+      }
+      return resolved;
+    },
+    [],
+  );
+
   const handleToggleVoice = useCallback(
     async (msg: ViewerMessageDto) => {
       if (msg.content.type !== "voice") {
@@ -876,13 +991,17 @@ export function ChatViewerWorkspace({
         return;
       }
       const msgKey = getViewerMessageKey(msg);
+      const currentState = voiceStateRef.current;
 
-      if (voiceState.activeKey === msgKey && activeVoiceBlobUrlRef.current) {
-        if (voiceState.isPlaying) {
+      if (currentState.activeKey === msgKey && activeVoiceBlobUrlRef.current) {
+        if (currentState.isPlaying) {
           audio.pause();
           setVoiceState((prev) => ({ ...prev, isPlaying: false }));
         } else {
           try {
+            const rate = voicePlaybackRateRef.current;
+            audio.defaultPlaybackRate = rate;
+            audio.playbackRate = rate;
             await audio.play();
             setVoiceState((prev) => ({
               ...prev,
@@ -902,25 +1021,22 @@ export function ChatViewerWorkspace({
         return;
       }
 
-      // 切换语音：立即停止前一条并释放旧 Blob URL
+      // 切换语音：立即停止前一条并释放旧 Blob URL（保留倍速与连播偏好）
       stopAndCleanupVoice();
       const reqSeq = ++voiceReqSeqRef.current;
       const capturedAccGen = accountGenRef.current;
       const capturedSessionGen = sessionGenRef.current;
 
-      setVoiceState({
+      setVoiceState((prev) => ({
         ...INITIAL_VOICE_STATE,
+        playbackRate: prev.playbackRate,
+        autoPlayNext: prev.autoPlayNext,
         activeKey: msgKey,
         loadingKey: msgKey,
-      });
+      }));
 
       try {
-        const resolved = await resolveViewerVoice({
-          session_id: msg.session_id,
-          local_id: msg.local_id,
-          server_id: msg.server_id,
-          client_msg_id: msg.content.client_msg_id,
-        });
+        const resolved = await resolveVoiceMediaCached(msg);
         if (
           reqSeq !== voiceReqSeqRef.current ||
           capturedAccGen !== accountGenRef.current ||
@@ -929,13 +1045,15 @@ export function ChatViewerWorkspace({
           return;
         }
         if (!resolved.cache_key) {
-          setVoiceState({
+          setVoiceState((prev) => ({
             ...INITIAL_VOICE_STATE,
+            playbackRate: prev.playbackRate,
+            autoPlayNext: prev.autoPlayNext,
             activeKey: msgKey,
             errorKey: msgKey,
             errorMessage:
               resolved.fallback_reason || "本地未找到可用语音 SILK 数据。",
-          });
+          }));
           return;
         }
 
@@ -953,27 +1071,43 @@ export function ChatViewerWorkspace({
         });
         const url = URL.createObjectURL(blob);
         activeVoiceBlobUrlRef.current = url;
+        const rate = voicePlaybackRateRef.current;
+        audio.defaultPlaybackRate = rate;
         audio.src = url;
+        audio.playbackRate = rate;
         await audio.play();
+        audio.playbackRate = rate;
 
         if (
           reqSeq !== voiceReqSeqRef.current ||
           capturedAccGen !== accountGenRef.current ||
           capturedSessionGen !== sessionGenRef.current
         ) {
-          stopAndCleanupVoice();
+          URL.revokeObjectURL(url);
+          if (activeVoiceBlobUrlRef.current === url) {
+            activeVoiceBlobUrlRef.current = null;
+          }
           return;
         }
 
-        setVoiceState({
+        const nominalDur =
+          typeof msg.content.length_ms === "number" && msg.content.length_ms > 0
+            ? msg.content.length_ms / 1000
+            : 0;
+        setVoiceState((prev) => ({
+          ...prev,
           activeKey: msgKey,
+          activeCacheKey: resolved.cache_key,
           loadingKey: null,
           isPlaying: true,
           currentTimeSec: 0,
-          durationSec: Number.isFinite(audio.duration) ? audio.duration : 0,
+          durationSec:
+            Number.isFinite(audio.duration) && audio.duration > 0
+              ? audio.duration
+              : nominalDur,
           errorKey: null,
           errorMessage: null,
-        });
+        }));
       } catch (err) {
         if (reqSeq !== voiceReqSeqRef.current) {
           return;
@@ -983,15 +1117,185 @@ export function ChatViewerWorkspace({
         if (parsed.code === "ACCOUNT_BUSY") {
           setBusyBannerError(parsed);
         }
-        setVoiceState({
+        setVoiceState((prev) => ({
           ...INITIAL_VOICE_STATE,
+          playbackRate: prev.playbackRate,
+          autoPlayNext: prev.autoPlayNext,
           activeKey: msgKey,
           errorKey: msgKey,
           errorMessage: `[${parsed.code}] ${parsed.message}`,
-        });
+        }));
       }
     },
-    [stopAndCleanupVoice, voiceState.activeKey, voiceState.isPlaying],
+    [resolveVoiceMediaCached, stopAndCleanupVoice],
+  );
+  playVoiceMessageRef.current = handleToggleVoice;
+
+  const handleSeekVoice = useCallback(
+    (msg: ViewerMessageDto, timeSec: number) => {
+      if (msg.content.type !== "voice") {
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio) {
+        return;
+      }
+      const msgKey = getViewerMessageKey(msg);
+      if (voiceStateRef.current.activeKey !== msgKey) {
+        return;
+      }
+      const fallbackDur =
+        typeof msg.content.length_ms === "number" && msg.content.length_ms > 0
+          ? msg.content.length_ms / 1000
+          : 0;
+      const maxDur =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : voiceStateRef.current.durationSec || fallbackDur;
+      const clamped = Math.max(
+        0,
+        maxDur > 0 ? Math.min(timeSec, maxDur) : timeSec,
+      );
+      audio.currentTime = clamped;
+      setVoiceState((prev) => ({
+        ...prev,
+        currentTimeSec: clamped,
+      }));
+    },
+    [],
+  );
+
+  const handleChangeVoiceRate = useCallback((rate: VoicePlaybackRate) => {
+    voicePlaybackRateRef.current = rate;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.defaultPlaybackRate = rate;
+      audio.playbackRate = rate;
+    }
+    setVoiceState((prev) => ({
+      ...prev,
+      playbackRate: rate,
+    }));
+  }, []);
+
+  const handleToggleVoiceAutoPlay = useCallback(() => {
+    setVoiceState((prev) => {
+      const next = !prev.autoPlayNext;
+      autoPlayNextRef.current = next;
+      return {
+        ...prev,
+        autoPlayNext: next,
+      };
+    });
+  }, []);
+
+  const handlePlayNextVoice = useCallback(() => {
+    const activeKey = voiceStateRef.current.activeKey;
+    if (!activeKey) {
+      return;
+    }
+    const nextVoice = findNextVoiceMessage(messagesRef.current, activeKey);
+    if (nextVoice) {
+      void handleToggleVoice(nextVoice);
+    }
+  }, [handleToggleVoice]);
+
+  const handleSaveVoiceWav = useCallback(
+    async (msg: ViewerMessageDto) => {
+      if (msg.content.type !== "voice") {
+        return;
+      }
+      const msgKey = getViewerMessageKey(msg);
+      if (voiceStateRef.current.savingKey === msgKey) {
+        return;
+      }
+      const capturedAccGen = accountGenRef.current;
+      const capturedSessionGen = sessionGenRef.current;
+
+      setVoiceState((prev) => ({
+        ...prev,
+        savingKey: msgKey,
+        saveNotice: null,
+      }));
+
+      try {
+        let cacheKey =
+          voiceStateRef.current.activeKey === msgKey
+            ? voiceStateRef.current.activeCacheKey
+            : null;
+        if (!cacheKey) {
+          const resolved = await resolveVoiceMediaCached(msg);
+          if (
+            capturedAccGen !== accountGenRef.current ||
+            capturedSessionGen !== sessionGenRef.current
+          ) {
+            return;
+          }
+          if (!resolved.cache_key) {
+            setVoiceState((prev) => ({
+              ...prev,
+              savingKey: prev.savingKey === msgKey ? null : prev.savingKey,
+              saveNotice: {
+                key: msgKey,
+                kind: "error",
+                text:
+                  resolved.fallback_reason ||
+                  "本地未找到可用语音 SILK 数据，无法另存 WAV。",
+              },
+            }));
+            return;
+          }
+          cacheKey = resolved.cache_key;
+        }
+
+        const suggested = buildVoiceSaveFileName(msg, cacheKey);
+        const result = await saveCachedMediaAs({
+          account_id: accountContextRef.current?.account_id ?? null,
+          cache_key: cacheKey,
+          suggested_file_name: suggested,
+        });
+        if (
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        setVoiceState((prev) => ({
+          ...prev,
+          savingKey: prev.savingKey === msgKey ? null : prev.savingKey,
+          saveNotice: result.cancelled
+            ? { key: msgKey, kind: "info", text: "已取消另存 WAV" }
+            : result.saved
+              ? {
+                  key: msgKey,
+                  kind: "success",
+                  text: `已保存 WAV：${result.saved_path ?? suggested}`,
+                }
+              : null,
+        }));
+      } catch (err) {
+        if (
+          capturedAccGen !== accountGenRef.current ||
+          capturedSessionGen !== sessionGenRef.current
+        ) {
+          return;
+        }
+        const parsed = parseAppError(err);
+        if (parsed.code === "ACCOUNT_BUSY") {
+          setBusyBannerError(parsed);
+        }
+        setVoiceState((prev) => ({
+          ...prev,
+          savingKey: prev.savingKey === msgKey ? null : prev.savingKey,
+          saveNotice: {
+            key: msgKey,
+            kind: "error",
+            text: `[${parsed.code}] ${parsed.message}`,
+          },
+        }));
+      }
+    },
+    [resolveVoiceMediaCached],
   );
 
   const selectedSession = useMemo(() => {
@@ -1213,7 +1517,21 @@ export function ChatViewerWorkspace({
             }
           }}
           onToggleVoice={(msg) => void handleToggleVoice(msg)}
-          onOpenDetail={(msg, mode) => setDetailModal({ message: msg, mode })}
+          onSeekVoice={handleSeekVoice}
+          onChangeVoiceRate={handleChangeVoiceRate}
+          onToggleVoiceAutoPlay={handleToggleVoiceAutoPlay}
+          onPlayNextVoice={handlePlayNextVoice}
+          onStopVoice={stopAndCleanupVoice}
+          onSaveVoiceWav={(msg) => void handleSaveVoiceWav(msg)}
+          onOpenDetail={(msg, mode) => {
+            if (mode === "image") {
+              setActiveLightboxId(getMessageLightboxId(msg));
+            } else {
+              setDetailModal({ message: msg, mode });
+            }
+          }}
+          onOpenLightboxItem={(itemId) => setActiveLightboxId(itemId)}
+          onPlayVideo={(msg) => setActiveVideoMessage(msg)}
           onAccountBusy={handleAccountBusy}
         />
       </div>
@@ -1223,7 +1541,25 @@ export function ChatViewerWorkspace({
         message={detailModal?.message ?? null}
         mode={detailModal?.mode ?? "meta"}
         mediaLoader={mediaLoader}
+        disableEscape={Boolean(activeLightboxId)}
         onClose={() => setDetailModal(null)}
+        onOpenLightboxItem={(itemId) => setActiveLightboxId(itemId)}
+        onAccountBusy={handleAccountBusy}
+      />
+
+      <ImageLightbox
+        accountContext={accountContext}
+        items={lightboxItems}
+        activeId={activeLightboxId}
+        mediaLoader={mediaLoader}
+        onSelectId={(id) => setActiveLightboxId(id)}
+        onClose={() => setActiveLightboxId(null)}
+        onAccountBusy={handleAccountBusy}
+      />
+
+      <VideoPlayerModal
+        message={activeVideoMessage}
+        onClose={() => setActiveVideoMessage(null)}
         onAccountBusy={handleAccountBusy}
       />
     </div>

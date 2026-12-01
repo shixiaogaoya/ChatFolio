@@ -720,3 +720,128 @@ fn get_session_messages_around_handles_cross_shard_anchors_and_boundaries()
 
     Ok(())
 }
+
+fn encode_varint_test(mut val: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = u8::try_from(val & 0x7F).unwrap_or(0);
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn build_wechat4_voice_packed_info_5_2(text: &str) -> Vec<u8> {
+    let mut inner = Vec::new();
+    encode_varint_test(1 << 3, &mut inner);
+    encode_varint_test(1, &mut inner);
+    encode_varint_test((2 << 3) | 2, &mut inner);
+    encode_varint_test(u64::try_from(text.len()).unwrap_or(0), &mut inner);
+    inner.extend_from_slice(text.as_bytes());
+
+    let mut outer = Vec::new();
+    encode_varint_test(1 << 3, &mut outer);
+    encode_varint_test(2, &mut outer);
+    encode_varint_test((5 << 3) | 2, &mut outer);
+    encode_varint_test(u64::try_from(inner.len()).unwrap_or(0), &mut outer);
+    outer.extend_from_slice(&inner);
+    outer
+}
+
+#[test]
+fn fts_indexes_and_searches_wechat4_voice_transcript_from_packed_info()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+    let workspace_dir = tmp.path().join("workspace");
+    let msg0_path = synth.decrypted_db_dir.join("message_0.db");
+    let direct_table = {
+        let conn = open_readonly_sqlite(&msg0_path)?;
+        let tbl: String = conn.query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%' ORDER BY name LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        tbl
+    };
+
+    let pb_transcript =
+        build_wechat4_voice_packed_info_5_2("下午三点同步 ChatFolio 语音转文字发布验收");
+    let voice_with_text_xml =
+        r#"<msg><voicemsg voicelength="4500" voiceformat="4" clientmsgid="v_fts_1" /></msg>"#;
+    let voice_plain_xml =
+        r#"<msg><voicemsg voicelength="2000" voiceformat="4" clientmsgid="v_fts_2" /></msg>"#;
+
+    {
+        let rw_conn = Connection::open(&msg0_path)?;
+        rw_conn.execute(
+            &format!(
+                "INSERT INTO \"{direct_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (901, 790901, 34, 2, 1764400100, 0, ?1, ?2)"
+            ),
+            rusqlite::params![voice_with_text_xml.as_bytes(), pb_transcript],
+        )?;
+        rw_conn.execute(
+            &format!(
+                "INSERT INTO \"{direct_table}\" (local_id, server_id, local_type, real_sender_id, create_time, WCDB_CT_message_content, message_content, packed_info_data) VALUES (902, 790902, 34, 2, 1764400200, 0, ?1, NULL)"
+            ),
+            rusqlite::params![voice_plain_xml.as_bytes()],
+        )?;
+    }
+
+    let src_before = snapshot_dir_mtimes(&synth.xwechat_root)?;
+    let binding = open_offline_source(
+        &synth.source_account_dir,
+        None,
+        &synth.workspace_accounts_dir,
+    )?;
+    let db = AccountDb::open(binding)?;
+    let report = FtsIndex::sync_incremental(
+        &workspace_dir,
+        &synth.account_id,
+        &db,
+        &FtsSyncOptions::default(),
+        None,
+        None,
+    )?;
+    assert!(!report.cancelled);
+    assert_eq!(snapshot_dir_mtimes(&synth.xwechat_root)?, src_before);
+
+    // 中文短词 + kind = "voice" 过滤
+    let zh_res = FtsIndex::search_readonly(
+        &workspace_dir,
+        &synth.account_id,
+        &FtsQuery {
+            query: "验收".to_owned(),
+            kind: Some("voice".to_owned()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(zh_res.total_hits, 1);
+    assert_eq!(zh_res.hits[0].local_id, 901);
+    assert_eq!(zh_res.hits[0].kind, "voice");
+    assert!(
+        zh_res.hits[0]
+            .snippet_segments
+            .iter()
+            .any(|seg| seg.highlighted && seg.text == "验收")
+    );
+
+    // 英文前缀检索
+    let en_res = FtsIndex::search_readonly(
+        &workspace_dir,
+        &synth.account_id,
+        &FtsQuery {
+            query: "chatf".to_owned(),
+            kind: Some("voice".to_owned()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(en_res.total_hits, 1);
+    assert_eq!(en_res.hits[0].local_id, 901);
+
+    Ok(())
+}

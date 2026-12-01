@@ -47,3 +47,6 @@ Thumbs.db
 *.log
 .playwright-mcp/
 output/
+__pycache__/
+*.py[cod]
+*.dpapi

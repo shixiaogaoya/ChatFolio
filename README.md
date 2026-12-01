@@ -62,7 +62,7 @@
 
 | 安全边界 | 实现与验证方式 |
 | :--- | :--- |
-| **核心层零联网** | `crates/core-*`（解密、密钥、数据库、媒体、导出）零 HTTP/TLS 依赖，每次提交由 CI [`audit_redlines.py`](scripts/ci/audit_redlines.py) 自动审计；桌面端在线更新检查默认关闭 |
+| **核心层零联网** | `crates/core-*`（解密、密钥、数据库、媒体、导出、统计）零 HTTP/TLS 依赖，每次提交由 CI [`audit_redlines.py`](scripts/ci/audit_redlines.py) 自动审计；桌面端在线更新检查与可选 AI 对话分析默认均关闭，AI 发送前强制脱敏预览确认 |
 | **微信原目录只读** | 全程绝不写入、锁定或修改 `xwechat_files` 原目录；解密副本、媒体缓存与检索索引统一隔离在独立工作目录 |
 | **最小权限与零注入** | 本机只读扫 Key 仅申请 `PROCESS_VM_READ \| PROCESS_QUERY_INFORMATION`（`0x0410`），严禁 `PROCESS_ALL_ACCESS`、远程注入或调试器代码 |
 | **密钥擦除与脱敏** | 密钥仅在内存短期持有并经 `zeroize` 擦除，本地缓存采用 Windows DPAPI（`vault.dpapi`）加密，日志与界面仅输出 8 位 SHA-256 指纹 |

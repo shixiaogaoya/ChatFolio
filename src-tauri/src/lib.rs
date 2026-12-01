@@ -1,5 +1,7 @@
 //! `ChatFolio` Tauri v2 桌面宿主核心入口。
 
+pub mod ai_analysis;
+pub mod analytics;
 pub mod commands;
 pub mod config;
 pub mod error;
@@ -14,13 +16,20 @@ pub mod viewer;
 
 /// 启动 `ChatFolio` Tauri 桌面应用并注册 IPC 命令。
 pub fn run() {
+    let viewer_state = viewer::ViewerState::default();
+    let stream_viewer_state = viewer_state.clone();
+
     let builder = tauri::Builder::default()
         .plugin(updater::build_updater_plugin())
+        .register_uri_scheme_protocol("chatfolio-media", move |_ctx, request| {
+            viewer::handle_video_protocol_request(&stream_viewer_state, &request)
+        })
         .manage(commands::ActiveScanState::default())
-        .manage(viewer::ViewerState::default())
+        .manage(viewer_state)
         .manage(fts::FtsState::default())
         .manage(export::ExportState::default())
         .manage(updater::UpdaterState::default())
+        .manage(ai_analysis::AiAnalysisState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_shell_status,
             commands::get_default_workspace_dir,
@@ -34,6 +43,8 @@ pub fn run() {
             commands::pick_directory,
             commands::import_manual_key,
             commands::run_external_key_provider,
+            commands::get_key_rules_diagnostics,
+            commands::import_plaintext_db_dir,
             commands::inspect_account_vault,
             commands::run_initial_decrypt,
             commands::switch_active_account,
@@ -47,11 +58,20 @@ pub fn run() {
             commands::resolve_viewer_image,
             commands::resolve_viewer_voice,
             commands::read_cached_media,
+            commands::save_cached_media_as,
+            commands::resolve_viewer_video,
+            commands::resolve_viewer_attachment,
+            commands::reveal_viewer_attachment,
+            commands::open_viewer_attachment,
+            commands::save_viewer_attachment_as,
             commands::get_fts_status,
             commands::sync_fts_index,
             commands::cancel_fts_index,
             commands::search_fts_messages,
             commands::get_session_messages_around,
+            commands::get_chat_stats,
+            commands::get_annual_report,
+            commands::export_annual_report_html,
             commands::get_sync_overview,
             commands::run_incremental_sync,
             commands::get_media_cache_stats,
@@ -61,11 +81,20 @@ pub fn run() {
             commands::run_html_export,
             commands::run_markdown_export,
             commands::run_json_export,
+            commands::run_office_export,
+            commands::preview_ai_corpus,
+            commands::run_ai_corpus_export,
             commands::cancel_export,
             commands::get_updater_status,
             commands::check_for_updates,
             commands::download_and_install_update,
             commands::cancel_update_download,
+            commands::get_ai_analysis_config,
+            commands::save_ai_analysis_config,
+            commands::test_ai_connection,
+            commands::prepare_ai_analysis_preview,
+            commands::run_ai_analysis,
+            commands::cancel_ai_analysis,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

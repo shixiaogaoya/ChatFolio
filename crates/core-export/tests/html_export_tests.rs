@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use chatfolio_core_db::synthetic::generate_synthetic_account;
-use chatfolio_core_db::{AccountBinding, AccountDb, MessageKind, MessageRecord};
+use chatfolio_core_db::{
+    AccountBinding, AccountDb, AnnualReportQuery, MessageKind, MessageRecord,
+    compute_annual_report,
+};
 use chatfolio_core_export::{
-    ExportAccountSource, ExportCursor, ExportError, ExportFormat, ExportProgress, ExportSummary,
-    HtmlExportRequest, HtmlThemeDefault, MediaExportOptions, export_accounts_html,
-    summarize_single_record, validate_export_output_dir,
+    AnnualReportHtmlRequest, ExportAccountSource, ExportCursor, ExportError, ExportFormat,
+    ExportProgress, ExportSummary, HtmlExportRequest, HtmlThemeDefault, MediaExportOptions,
+    export_accounts_html, export_annual_report_html, summarize_single_record,
+    validate_export_output_dir,
 };
 use chatfolio_core_media::{AccountMediaCache, DecodeOutcome, WXAM_HEADER_PREFIX};
 use rusqlite::Connection;
@@ -649,4 +653,415 @@ fn preserves_existing_public_export_contracts() {
     assert_eq!(summary.exported_messages, 1);
     assert_eq!(summary.decoded_media, 1);
     assert_eq!(summary.fallback_media, 0);
+}
+
+fn prepare_synthetic_video_source(base: &Path, mp4_len: usize) -> ExportAccountSource {
+    let synth = must_ok(generate_synthetic_account(base), "生成合成账号");
+    let video_dir = synth.source_account_dir.join("msg").join("video").join("2025-11");
+    must_ok(fs::create_dir_all(&video_dir), "创建合成视频目录");
+    let mut mp4_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+    mp4_bytes.resize(mp4_len, 0x41);
+    must_ok(
+        fs::write(video_dir.join(format!("{}.mp4", synth.missing_video_md5)), &mp4_bytes),
+        "写入合成 MP4",
+    );
+    let db = must_ok(
+        AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        ),
+        "打开合成库",
+    );
+    let media_cache = must_ok(
+        AccountMediaCache::open_existing(base.join("workspace"), &synth.account_id),
+        "打开媒体缓存",
+    );
+    ExportAccountSource {
+        account_id: synth.account_id,
+        wxid: synth.wxid,
+        display_name: "测试我".to_owned(),
+        db,
+        media_cache,
+        source_account_dir: Some(synth.source_account_dir),
+        v2_key: None,
+        emoticon_key: None,
+        ffmpeg_path: None,
+        workspace_db_dir: synth.decrypted_db_dir,
+    }
+}
+
+fn synthetic_gif_bytes() -> Vec<u8> {
+    vec![
+        b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    ]
+}
+
+fn inject_html_enhance_fixtures(
+    decrypted_db_dir: &Path,
+    source_account_dir: &Path,
+    missing_video_md5: &str,
+) {
+    let video_dir = source_account_dir.join("msg").join("video").join("2025-11");
+    must_ok(fs::create_dir_all(&video_dir), "创建合成视频目录");
+    let mut mp4_bytes = vec![
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2',
+    ];
+    mp4_bytes.resize(128, 0x41);
+    must_ok(
+        fs::write(video_dir.join(format!("{missing_video_md5}.mp4")), &mp4_bytes),
+        "写入合成 MP4",
+    );
+    must_ok(
+        fs::write(
+            video_dir.join(format!("{missing_video_md5}_t.jpg")),
+            synthetic_jpeg_bytes(160),
+        ),
+        "写入合成视频缩略图封面",
+    );
+
+    let gif_emoji_md5 = "77777777777777777777777777777777";
+    let emoji_dir = source_account_dir
+        .join("business")
+        .join("emoticon")
+        .join("Persist")
+        .join(&gif_emoji_md5[..2]);
+    must_ok(fs::create_dir_all(&emoji_dir), "创建 GIF 表情目录");
+    must_ok(
+        fs::write(emoji_dir.join(gif_emoji_md5), synthetic_gif_bytes()),
+        "写入合成动图 GIF 表情",
+    );
+
+    let attach_dir = source_account_dir.join("msg").join("attach").join("2026-11");
+    must_ok(fs::create_dir_all(&attach_dir), "创建合并转发图片附件目录");
+    let fwd_img_md5 = "88888888888888888888888888888888";
+    must_ok(
+        fs::write(attach_dir.join("fwd_photo.jpg"), synthetic_jpeg_bytes(220)),
+        "写入合并转发子图片",
+    );
+    let hl_conn = open_fast_test_db(&decrypted_db_dir.join("hardlink.db"), "打开 hardlink.db");
+    must_ok(
+        hl_conn.execute(
+            "INSERT INTO image_hardlink_info_v4 VALUES (?1, 'fwd_photo.jpg', 220, NULL, 1)",
+            [fwd_img_md5],
+        ),
+        "插入合并转发子图片 hardlink",
+    );
+    commit_fast_test_db(&hl_conn);
+
+    let msg_conn = open_fast_test_db(&decrypted_db_dir.join("message_0.db"), "打开 message_0.db");
+    let table_name = find_msg_table_for_direct(&msg_conn);
+    // 2026-12 月消息引用 2026-11 月的 700001
+    let cross_quote = r"<msg><appmsg><type>57</type><title>回复11月原话 [微笑] [Doge]</title><refermsg><type>1</type><svrid>700001</svrid><displayname>Alice</displayname><content>早安 [捂脸]</content></refermsg></appmsg></msg>";
+    must_ok(
+        msg_conn.execute(
+            &format!("INSERT INTO \"{table_name}\" VALUES (30, 700030, 49, 1, 1764601000, 0, ?1, NULL)"),
+            [cross_quote.as_bytes()],
+        ),
+        "插入跨月引用消息",
+    );
+    // 缺失引用目标测试
+    let missing_quote = r"<msg><appmsg><type>57</type><title>引用不存在消息</title><refermsg><type>1</type><svrid>999999</svrid><displayname>Alice</displayname><content>已删原文</content></refermsg></appmsg></msg>";
+    must_ok(
+        msg_conn.execute(
+            &format!("INSERT INTO \"{table_name}\" VALUES (31, 700031, 49, 2, 1764602000, 0, ?1, NULL)"),
+            [missing_quote.as_bytes()],
+        ),
+        "插入缺失原文引用消息",
+    );
+    // 动图表情
+    let gif_xml = format!(
+        r#"<msg><emoji md5="{gif_emoji_md5}" productid="com.synthetic.gif" width="128" height="128" /></msg>"#
+    );
+    must_ok(
+        msg_conn.execute(
+            &format!("INSERT INTO \"{table_name}\" VALUES (32, 700032, 47, 1, 1764603000, 0, ?1, NULL)"),
+            [gif_xml.as_bytes()],
+        ),
+        "插入动图 GIF 表情消息",
+    );
+    // 含图片子项的合并转发
+    let fwd_xml = format!(
+        r#"<msg><appmsg><type>19</type><title>带图合并转发</title><recorditem><recordinfo><datalist><dataitem datatype="2"><sourcename>Alice</sourcename><sourcetime>2026-12-01 12:00</sourcetime><datadesc>[图片]</datadesc><fullmd5>{fwd_img_md5}</fullmd5></dataitem></datalist></recordinfo></recorditem></appmsg></msg>"#
+    );
+    must_ok(
+        msg_conn.execute(
+            &format!("INSERT INTO \"{table_name}\" VALUES (33, 700033, 49, 2, 1764604000, 0, ?1, NULL)"),
+            [fwd_xml.as_bytes()],
+        ),
+        "插入带子图片合并转发",
+    );
+    // 64 位超 2^53 server_id 原文与跨月引用，验证前端按字符串精确匹配
+    must_ok(
+        msg_conn.execute(
+            &format!(
+                "INSERT INTO \"{table_name}\" VALUES (34, 7890123456789012345, 1, 2, 1764316850, 0, '64位高精度ID原文', NULL)"
+            ),
+            [],
+        ),
+        "插入超 2^53 server_id 消息",
+    );
+    let big_quote = r"<msg><appmsg><type>57</type><title>引用64位大ID</title><refermsg><type>1</type><svrid>7890123456789012345</svrid><displayname>Alice</displayname><content>64位高精度ID原文</content></refermsg></appmsg></msg>";
+    must_ok(
+        msg_conn.execute(
+            &format!("INSERT INTO \"{table_name}\" VALUES (35, 7890123456789012346, 49, 1, 1764604100, 0, ?1, NULL)"),
+            [big_quote.as_bytes()],
+        ),
+        "插入引用 64 位大 ID 消息",
+    );
+    commit_fast_test_db(&msg_conn);
+}
+
+#[test]
+fn html_export_enhancements_cover_timeline_quote_index_emoticons_and_forward_media() {
+    let tmp = must_ok(TempDir::new(), "创建 HTML 增强特性测试目录");
+    let base = tmp.path().join("synth");
+    let synth = must_ok(generate_synthetic_account(&base), "生成合成账号");
+    inject_html_enhance_fixtures(
+        &synth.decrypted_db_dir,
+        &synth.source_account_dir,
+        &synth.missing_video_md5,
+    );
+
+    let db = must_ok(
+        AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        ),
+        "打开合成库",
+    );
+    let media_cache = must_ok(
+        AccountMediaCache::open_existing(base.join("workspace"), &synth.account_id),
+        "打开媒体缓存",
+    );
+    let source = ExportAccountSource {
+        account_id: synth.account_id,
+        wxid: synth.wxid,
+        display_name: "测试我".to_owned(),
+        db,
+        media_cache,
+        source_account_dir: Some(synth.source_account_dir),
+        v2_key: None,
+        emoticon_key: None,
+        ffmpeg_path: None,
+        workspace_db_dir: synth.decrypted_db_dir,
+    };
+
+    let out_dir = tmp.path().join("html_enhanced_out");
+    let report = must_ok(
+        export_accounts_html(
+            &HtmlExportRequest {
+                accounts: vec![source],
+                output_dir: out_dir.clone(),
+                session_ids: None,
+                start_timestamp: None,
+                end_timestamp: None,
+                media: MediaExportOptions::all_with_attachments(),
+                theme_default: HtmlThemeDefault::System,
+            },
+            None,
+            None,
+        ),
+        "执行 HTML 增强导出",
+    );
+    assert!(!report.cancelled);
+    assert!(report.chunk_count >= 2, "应导出 2026-11 与 2026-12 分片");
+    assert_enhanced_html_outputs(&out_dir);
+}
+
+fn assert_enhanced_html_outputs(out_dir: &Path) {
+    let index_html = must_ok(
+        fs::read_to_string(out_dir.join("index.html")),
+        "读取 index.html",
+    );
+    assert!(!index_html.contains("http://"));
+    assert!(!index_html.contains("https://"));
+    assert!(!index_html.contains("innerHTML"));
+    assert!(!index_html.contains("outerHTML"));
+    assert!(!index_html.contains("document.write"));
+    for marker in [
+        "searchScopeSelect",
+        "calendarPanel",
+        "quote_target_months",
+        "jumpBackBar",
+        "WECHAT_EMOTICON_MAP",
+        "[微笑]",
+        "[捂脸]",
+        "[Doge]",
+        "wx-emoji",
+        "lightboxVideo",
+        "动图",
+    ] {
+        assert!(index_html.contains(marker), "index.html 缺少增强标识 {marker}");
+    }
+
+    let manifest_js = must_ok(
+        fs::read_to_string(out_dir.join("data").join("manifest.js")),
+        "读取 manifest.js",
+    );
+    assert!(manifest_js.contains("\"days\":[{\"date\":\"2025-11-"));
+    assert!(manifest_js.contains("\"days\":[{\"date\":\"2025-12-"));
+    assert!(
+        manifest_js.contains("\"quote_target_months\":{\"700001\":\"2025-11\",\"7890123456789012345\":\"2025-11\"}"),
+        "跨月引用与 64 位大 ID 应精确索引到 2025-11：{manifest_js}"
+    );
+    assert!(!manifest_js.contains("\"999999\""));
+
+    let mut js_chunks = Vec::new();
+    collect_js_files_recursive(&out_dir.join("data"), &mut js_chunks);
+    let combined: String = js_chunks
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined.contains("\"server_id_str\":\"7890123456789012345\""));
+    assert!(combined.contains("\"quoted_server_id_str\":\"7890123456789012345\""));
+    assert!(combined.contains("\"poster_path\":\"assets/"), "视频应附带封面 poster_path");
+    assert!(combined.contains("\"image/gif\""), "GIF 动图应标注 image/gif");
+    assert!(combined.contains("\"带图合并转发\""));
+    assert!(
+        combined.contains("\"data_type\":2") && combined.contains("\"media\":{\"status\":\"decoded\""),
+        "合并转发图片子项应完成离线解码"
+    );
+}
+
+#[test]
+fn html_export_with_videos_files_and_budget_skips_oversized_assets() {
+    let tmp = must_ok(TempDir::new(), "创建视频与附件导出测试目录");
+    let source = prepare_synthetic_video_source(&tmp.path().join("synth"), 96);
+
+    let out_full = tmp.path().join("out_video_file_full");
+    let report_full = must_ok(
+        export_accounts_html(
+            &HtmlExportRequest {
+                accounts: vec![source.clone()],
+                output_dir: out_full.clone(),
+                session_ids: None,
+                start_timestamp: None,
+                end_timestamp: None,
+                media: MediaExportOptions::all_with_attachments(),
+                theme_default: HtmlThemeDefault::System,
+            },
+            None,
+            None,
+        ),
+        "全媒体导出",
+    );
+    assert!(report_full.assets_written >= 2);
+    let index_html = must_ok(
+        fs::read_to_string(out_full.join("index.html")),
+        "读取 index.html",
+    );
+    assert!(index_html.contains(".media-video"));
+
+    let mut js_chunks = Vec::new();
+    collect_js_files_recursive(&out_full.join("data"), &mut js_chunks);
+    let all_chunks_body: String = js_chunks
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_chunks_body.contains("\"video/mp4\""), "应包含视频 MIME");
+    assert!(all_chunks_body.contains("\"application/pdf\""), "应包含 PDF 附件 MIME");
+
+    let report_limited = must_ok(
+        export_accounts_html(
+            &HtmlExportRequest {
+                accounts: vec![source],
+                output_dir: tmp.path().join("out_video_file_limited"),
+                session_ids: None,
+                start_timestamp: None,
+                end_timestamp: None,
+                media: MediaExportOptions {
+                    include_images: false,
+                    include_avatars: false,
+                    include_emojis: false,
+                    include_voices: false,
+                    include_videos: true,
+                    include_files: true,
+                    max_single_file_bytes: Some(32),
+                    max_total_media_bytes: Some(1024),
+                },
+                theme_default: HtmlThemeDefault::System,
+            },
+            None,
+            None,
+        ),
+        "限流预算导出",
+    );
+    assert_eq!(report_limited.assets_written, 1, "仅 20B report.pdf 应被写出");
+    assert!(
+        report_limited
+            .warnings
+            .iter()
+            .any(|w| w.contains("超过上限") && w.contains("跳过")),
+        "超限视频应产生明确预算警告: {:?}",
+        report_limited.warnings
+    );
+}
+
+#[test]
+fn annual_report_html_export_is_offline_safe_escaped_and_blocks_overlap() {
+    let tmp = must_ok(TempDir::new(), "创建年度报告 HTML 导出测试目录");
+    let synth_root = tmp.path().join("synth");
+    let synth = must_ok(generate_synthetic_account(&synth_root), "生成合成账号");
+    let db = must_ok(
+        AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        ),
+        "打开合成库",
+    );
+
+    let mut report = must_ok(
+        compute_annual_report(
+            &db,
+            &AnnualReportQuery {
+                year: Some(2025),
+                peer_session_id: Some(synth.direct_session_id),
+                include_folded_groups: false,
+            },
+            None,
+        ),
+        "计算双人年度报告",
+    );
+    report.persona.summary.push_str("</script><img onerror=alert(1)>");
+
+    let protected = vec![synth.decrypted_db_dir.clone(), synth.source_account_dir];
+    let out_dir = tmp.path().join("annual_out");
+    let exported = must_ok(
+        export_annual_report_html(&AnnualReportHtmlRequest {
+            report,
+            output_dir: out_dir,
+            protected_dirs: protected.clone(),
+            theme_default: HtmlThemeDefault::Light,
+        }),
+        "导出年度报告静态 HTML",
+    );
+
+    assert!(exported.html_path.is_file());
+    assert!(exported.html_path.to_string_lossy().contains("annual-report-2025-duo.html"));
+    let html = must_ok(fs::read_to_string(&exported.html_path), "读取年度报告 HTML");
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains("outerHTML"));
+    assert!(!html.contains("document.write"));
+    assert!(html.contains(r"<\/script><img onerror=alert(1)>"));
+    assert!(html.contains("window.__CHATFOLIO_ANNUAL_REPORT__"));
+
+    let overlap = export_annual_report_html(&AnnualReportHtmlRequest {
+        report: must_ok(
+            compute_annual_report(&db, &AnnualReportQuery::default(), None),
+            "重新生成个人报告",
+        ),
+        output_dir: synth.decrypted_db_dir,
+        protected_dirs: protected,
+        theme_default: HtmlThemeDefault::System,
+    });
+    assert!(matches!(overlap, Err(ExportError::PathOverlap { .. })));
 }

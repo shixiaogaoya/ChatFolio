@@ -11,13 +11,17 @@ use std::time::Instant;
 use chatfolio_core_crypto::{DecryptManifest, KeySet};
 use chatfolio_core_db::{AccountBinding, AccountDb, AttachmentCategory};
 use chatfolio_core_export::{
+    AiCorpusExportReport, AiCorpusExportRequest, AiCorpusFormat, AiCorpusOptions, AiCorpusPreview,
     ExportAccountSource, ExportProgress, HtmlExportReport, HtmlExportRequest, HtmlThemeDefault,
     JsonExportReport, JsonExportRequest, MarkdownExportReport, MarkdownExportRequest,
-    MediaExportOptions, export_accounts_html, export_accounts_json, export_accounts_markdown,
+    MediaExportOptions, OfficeExportFormat, OfficeExportReport, OfficeExportRequest,
+    PrivacyRedactionStats, build_ai_corpus_preview, export_accounts_ai_corpus,
+    export_accounts_html, export_accounts_json, export_accounts_markdown, export_accounts_office,
     validate_export_output_dir,
 };
 use chatfolio_core_key::{
-    KeyError, VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
+    KeyError, VaultMetadata, read_vault_metadata_and_media_keys, read_vault_metadata_and_v2_key,
+    validate_account_id,
 };
 use chatfolio_core_media::{
     AccountMediaCache, EmoticonKeySpec, V2_HEADER_PREFIX, V2ImageKeySpec,
@@ -260,6 +264,99 @@ pub struct JsonExportReportDto {
     pub warnings: Vec<String>,
 }
 
+/// 离线办公导出请求入参（`csv` / `xlsx` / `docx` / `txt` / `contacts`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunOfficeExportInput {
+    pub format: OfficeExportFormat,
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub session_ids: Option<Vec<String>>,
+    pub output_dir: String,
+    #[serde(default)]
+    pub start_timestamp: Option<i64>,
+    #[serde(default)]
+    pub end_timestamp: Option<i64>,
+    pub media: ExportMediaOptionsInput,
+}
+
+/// 离线办公导出完成/取消报告 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OfficeExportReportDto {
+    pub format: OfficeExportFormat,
+    pub output_dir: String,
+    pub index_path: String,
+    pub account_count: usize,
+    pub session_count: usize,
+    pub contact_count: usize,
+    pub total_messages: usize,
+    pub files_written: usize,
+    pub assets_written: usize,
+    pub assets_deduplicated: usize,
+    pub asset_bytes: u64,
+    pub decoded_media: usize,
+    pub fallback_media: usize,
+    pub missing_media: usize,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
+}
+
+/// 纯离线 AI 语料脱敏预览与 Token 估算入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreviewAiCorpusInput {
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub session_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub start_timestamp: Option<i64>,
+    #[serde(default)]
+    pub end_timestamp: Option<i64>,
+    #[serde(default)]
+    pub max_preview_windows: Option<usize>,
+    #[serde(default)]
+    pub options: AiCorpusOptions,
+}
+
+/// 纯离线 AI 语料脱敏预览与 Token 估算结果 DTO。
+pub type AiCorpusPreviewDto = AiCorpusPreview;
+
+/// 纯离线 AI 语料导出入参（`chatml_jsonl` / `sharegpt_jsonl` / `prompt_bundle`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunAiCorpusExportInput {
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub session_ids: Option<Vec<String>>,
+    pub output_dir: String,
+    #[serde(default)]
+    pub start_timestamp: Option<i64>,
+    #[serde(default)]
+    pub end_timestamp: Option<i64>,
+    #[serde(default)]
+    pub options: AiCorpusOptions,
+}
+
+/// 纯离线 AI 语料导出完成/取消报告 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AiCorpusExportReportDto {
+    pub format: AiCorpusFormat,
+    pub output_dir: String,
+    pub primary_output_path: String,
+    pub manifest_path: String,
+    pub account_count: usize,
+    pub session_count: usize,
+    pub window_count: usize,
+    pub turn_count: usize,
+    pub source_message_count: usize,
+    pub filtered_noise_count: usize,
+    pub merged_burst_count: usize,
+    pub estimated_tokens: u64,
+    pub files_written: usize,
+    pub redaction_stats: PrivacyRedactionStats,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
+}
+
 /// 实时导出进度事件载荷 DTO（事件名 `"export:progress"`）。
 pub type ExportProgressDto = ExportProgress;
 
@@ -444,43 +541,12 @@ fn prepare_single_account_source(
     let db_dir = ctx.workspace_dir.join("accounts").join(&account_id).join("db");
     protected_dirs.push(db_dir.clone());
 
-    let (vault_meta, offline_v2) =
-        match read_vault_metadata_and_v2_key(ctx.workspace_dir, &account_id) {
-            Ok((meta, opt_v2)) => (Some(meta), opt_v2),
-            Err(KeyError::VaultNotFound { .. }) => (None, None),
-            Err(err) => return Err(err.into()),
-        };
-
-    if let Some(meta) = vault_meta.as_ref() {
-        let db_storage_raw = meta.db_storage_dir.trim();
-        if !db_storage_raw.is_empty() {
-            protected_dirs.push(PathBuf::from(db_storage_raw));
-        }
-        if let Some(xwechat_raw) = meta
-            .xwechat_files_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            protected_dirs.push(PathBuf::from(xwechat_raw));
-        }
-    }
-
-    let wxid = vault_meta
-        .as_ref()
-        .map(|m| m.wxid.trim())
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || viewer::extract_wxid_from_account_id(&account_id),
-            ToOwned::to_owned,
-        );
-
-    let source_account_dir = vault_meta
-        .as_ref()
-        .and_then(|meta| viewer::resolve_source_account_dir_from_vault(meta, &account_id));
-    if let Some(src_dir) = source_account_dir.as_ref() {
-        protected_dirs.push(src_dir.clone());
-    }
+    let ResolvedExportIdentity {
+        wxid,
+        source_account_dir,
+        offline_v2,
+        offline_emoticon,
+    } = resolve_export_source_identity(ctx.workspace_dir, &account_id, protected_dirs)?;
 
     let db = open_account_db_readonly(&account_id, &wxid, &db_dir, source_account_dir.clone())?;
     let display_name = db.profile().display_name;
@@ -518,8 +584,19 @@ fn prepare_single_account_source(
     };
     drop(offline_key_set);
 
-    let emoticon_key = if ctx.media.include_emojis && kvcomm_dir.is_some() {
-        preverify_emoticon_key(source_account_dir.as_deref(), kvcomm_dir.as_deref(), &wxid)
+    let emoticon_key = if ctx.media.include_emojis {
+        if kvcomm_dir.is_some() {
+            preverify_emoticon_key(source_account_dir.as_deref(), kvcomm_dir.as_deref(), &wxid)
+                .or_else(|| {
+                    offline_emoticon
+                        .as_ref()
+                        .map(EmoticonKeySpec::from_offline_key)
+                })
+        } else {
+            offline_emoticon
+                .as_ref()
+                .map(EmoticonKeySpec::from_offline_key)
+        }
     } else {
         None
     };
@@ -535,6 +612,75 @@ fn prepare_single_account_source(
         emoticon_key,
         ffmpeg_path: ctx.ffmpeg_path.map(Path::to_path_buf),
         workspace_db_dir: db_dir,
+    })
+}
+
+struct ResolvedExportIdentity {
+    wxid: String,
+    source_account_dir: Option<PathBuf>,
+    offline_v2: Option<chatfolio_core_crypto::OfflineV2MediaKey>,
+    offline_emoticon: Option<chatfolio_core_crypto::OfflineEmoticonKey>,
+}
+
+fn resolve_export_source_identity(
+    workspace_dir: &Path,
+    account_id: &str,
+    protected_dirs: &mut Vec<PathBuf>,
+) -> Result<ResolvedExportIdentity, AppError> {
+    let (vault_meta, offline_v2, offline_emoticon) =
+        match read_vault_metadata_and_media_keys(workspace_dir, account_id) {
+            Ok((meta, media_keys)) => (
+                Some(meta),
+                media_keys.v2_media_key,
+                media_keys.emoticon_key,
+            ),
+            Err(KeyError::VaultNotFound { .. }) => (None, None, None),
+            Err(err) => return Err(err.into()),
+        };
+
+    if let Some(meta) = vault_meta.as_ref() {
+        let db_storage_raw = meta.db_storage_dir.trim();
+        if !db_storage_raw.is_empty() {
+            protected_dirs.push(PathBuf::from(db_storage_raw));
+        }
+        if let Some(xwechat_raw) = meta
+            .xwechat_files_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            protected_dirs.push(PathBuf::from(xwechat_raw));
+        }
+    }
+
+    let (plain_wxid, plain_src_dir, _) = if vault_meta.is_none() {
+        crate::setup::resolve_fallback_plaintext_identity(workspace_dir, account_id)
+    } else {
+        (None, None, false)
+    };
+
+    let wxid = vault_meta
+        .as_ref()
+        .map(|m| m.wxid.trim())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || plain_wxid.unwrap_or_else(|| viewer::extract_wxid_from_account_id(account_id)),
+            ToOwned::to_owned,
+        );
+
+    let source_account_dir = vault_meta
+        .as_ref()
+        .and_then(|meta| viewer::resolve_source_account_dir_from_vault(meta, account_id))
+        .or(plain_src_dir);
+    if let Some(src_dir) = source_account_dir.as_ref() {
+        protected_dirs.push(src_dir.clone());
+    }
+
+    Ok(ResolvedExportIdentity {
+        wxid,
+        source_account_dir,
+        offline_v2,
+        offline_emoticon,
     })
 }
 
@@ -976,7 +1122,10 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn validate_host_output_dir(raw_output_dir: &str, protected_dirs: &[PathBuf]) -> Result<PathBuf, AppError> {
+pub(crate) fn validate_host_output_dir(
+    raw_output_dir: &str,
+    protected_dirs: &[PathBuf],
+) -> Result<PathBuf, AppError> {
     let candidate = validate_host_absolute_path_base(raw_output_dir, "导出输出目录")?;
     let normalized = validate_export_output_dir(&candidate, protected_dirs)?;
     Ok(normalized)
@@ -1099,18 +1248,27 @@ pub fn list_exportable_accounts_with_paths(
             Err(_) => None,
         };
 
+        let (plain_wxid, plain_src_dir, _) = if vault_meta.is_none() {
+            crate::setup::resolve_fallback_plaintext_identity(&workspace_dir, &account_id)
+        } else {
+            (None, None, false)
+        };
+
         let wxid = vault_meta
             .as_ref()
             .map(|m| m.wxid.trim())
             .filter(|s| !s.is_empty())
             .map_or_else(
-                || viewer::extract_wxid_from_account_id(&account_id),
+                || {
+                    plain_wxid.unwrap_or_else(|| viewer::extract_wxid_from_account_id(&account_id))
+                },
                 ToOwned::to_owned,
             );
 
         let source_account_dir = vault_meta
             .as_ref()
-            .and_then(|meta| viewer::resolve_source_account_dir_from_vault(meta, &account_id));
+            .and_then(|meta| viewer::resolve_source_account_dir_from_vault(meta, &account_id))
+            .or(plain_src_dir);
         let source_available =
             is_source_available(vault_meta.as_ref(), source_account_dir.as_deref());
 
@@ -1208,17 +1366,27 @@ pub fn list_export_account_sessions_with_paths(
         Err(_) => None,
     };
 
+    let (plain_wxid, plain_src_dir, _) = if vault_meta.is_none() {
+        crate::setup::resolve_fallback_plaintext_identity(&workspace_dir, clean_account_id)
+    } else {
+        (None, None, false)
+    };
+
     let wxid = vault_meta
         .as_ref()
         .map(|m| m.wxid.trim())
         .filter(|s| !s.is_empty())
         .map_or_else(
-            || viewer::extract_wxid_from_account_id(clean_account_id),
+            || {
+                plain_wxid
+                    .unwrap_or_else(|| viewer::extract_wxid_from_account_id(clean_account_id))
+            },
             ToOwned::to_owned,
         );
     let source_account_dir = vault_meta
         .as_ref()
-        .and_then(|meta| viewer::resolve_source_account_dir_from_vault(meta, clean_account_id));
+        .and_then(|meta| viewer::resolve_source_account_dir_from_vault(meta, clean_account_id))
+        .or(plain_src_dir);
 
     let db = open_account_db_readonly(clean_account_id, &wxid, &db_dir, source_account_dir)?;
     let sessions_res = db.list_sessions();
@@ -1636,6 +1804,259 @@ fn map_json_export_report(report: JsonExportReport, elapsed_ms: u64) -> JsonExpo
         decoded_media: report.decoded_media,
         fallback_media: report.fallback_media,
         missing_media: report.missing_media,
+        cancelled: report.cancelled,
+        elapsed_ms,
+        warnings: report.warnings,
+    }
+}
+
+/// 在生产环境中执行离线办公导出，并实时向前端推送 `"export:progress"` 事件。
+pub fn run_office_export(
+    app_handle: &tauri::AppHandle,
+    export_state: &ExportState,
+    viewer: &ViewerState,
+    input: &RunOfficeExportInput,
+) -> Result<OfficeExportReportDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    let emit_progress = |progress: &ExportProgressDto| emit_export_progress(app_handle, progress);
+    run_office_export_inner(
+        &paths,
+        export_state,
+        viewer,
+        input,
+        true,
+        Some(&emit_progress),
+    )
+}
+
+/// 使用指定 [`ConfigPaths`] 执行离线办公导出（隔离系统 `%APPDATA%` 探测）。
+pub fn run_office_export_with_paths(
+    paths: &ConfigPaths,
+    export_state: &ExportState,
+    viewer: &ViewerState,
+    input: &RunOfficeExportInput,
+    on_progress: Option<&dyn Fn(&ExportProgressDto)>,
+) -> Result<OfficeExportReportDto, AppError> {
+    run_office_export_inner(paths, export_state, viewer, input, false, on_progress)
+}
+
+fn run_office_export_inner(
+    paths: &ConfigPaths,
+    export_state: &ExportState,
+    viewer: &ViewerState,
+    input: &RunOfficeExportInput,
+    allow_system_kvcomm: bool,
+    on_progress: Option<&dyn Fn(&ExportProgressDto)>,
+) -> Result<OfficeExportReportDto, AppError> {
+    export_state.run_exclusive(|cancel_flag| {
+        let started_at = Instant::now();
+        validate_export_time_bounds(input.start_timestamp, input.end_timestamp, None)?;
+
+        let host = prepare_host_export(
+            paths,
+            viewer,
+            &input.account_ids,
+            &input.output_dir,
+            input.media,
+            allow_system_kvcomm,
+        )?;
+        let read_guards = host.read_guards;
+
+        let request = OfficeExportRequest {
+            format: input.format,
+            accounts: host.sources,
+            output_dir: host.output_dir,
+            session_ids: normalize_session_ids(input.session_ids.as_deref()),
+            start_timestamp: input.start_timestamp,
+            end_timestamp: input.end_timestamp,
+            media: input.media,
+        };
+
+        let export_result = export_accounts_office(&request, Some(cancel_flag), on_progress);
+        for src in &request.accounts {
+            src.db.close_connections();
+        }
+        drop(request);
+        drop(read_guards);
+
+        let report = export_result?;
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(map_office_export_report(report, elapsed_ms))
+    })
+}
+
+fn map_office_export_report(
+    report: OfficeExportReport,
+    elapsed_ms: u64,
+) -> OfficeExportReportDto {
+    OfficeExportReportDto {
+        format: report.format,
+        output_dir: report.output_dir.to_string_lossy().into_owned(),
+        index_path: report.index_path.to_string_lossy().into_owned(),
+        account_count: report.account_count,
+        session_count: report.session_count,
+        contact_count: report.contact_count,
+        total_messages: report.total_messages,
+        files_written: report.files_written,
+        assets_written: report.assets_written,
+        assets_deduplicated: report.assets_deduplicated,
+        asset_bytes: report.asset_bytes,
+        decoded_media: report.decoded_media,
+        fallback_media: report.fallback_media,
+        missing_media: report.missing_media,
+        cancelled: report.cancelled,
+        elapsed_ms,
+        warnings: report.warnings,
+    }
+}
+
+/// 在只读账号守卫保护下生成离线 AI 语料脱敏预览与上下文 Token 估算。
+pub fn preview_ai_corpus(
+    viewer: &ViewerState,
+    input: &PreviewAiCorpusInput,
+) -> Result<AiCorpusPreviewDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    preview_ai_corpus_inner(&paths, viewer, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 生成离线 AI 语料脱敏预览与 Token 估算（隔离系统 `%APPDATA%` 探测）。
+pub fn preview_ai_corpus_with_paths(
+    paths: &ConfigPaths,
+    viewer: &ViewerState,
+    input: &PreviewAiCorpusInput,
+) -> Result<AiCorpusPreviewDto, AppError> {
+    preview_ai_corpus_inner(paths, viewer, input, false)
+}
+
+fn preview_ai_corpus_inner(
+    paths: &ConfigPaths,
+    viewer: &ViewerState,
+    input: &PreviewAiCorpusInput,
+    allow_system_kvcomm: bool,
+) -> Result<AiCorpusPreviewDto, AppError> {
+    validate_export_time_bounds(input.start_timestamp, input.end_timestamp, None)?;
+
+    let prepared = prepare_export_sources_with_paths(
+        paths,
+        viewer,
+        &input.account_ids,
+        MediaExportOptions::text_only(),
+        allow_system_kvcomm,
+    )?;
+    let read_guards = prepared.read_guards;
+    let sources = prepared.sources;
+
+    let session_filter = normalize_session_ids(input.session_ids.as_deref());
+    let max_windows = input.max_preview_windows.unwrap_or(5).clamp(1, 20);
+    let preview_result = build_ai_corpus_preview(
+        &sources,
+        session_filter.as_deref(),
+        input.start_timestamp,
+        input.end_timestamp,
+        &input.options,
+        max_windows,
+        None,
+    );
+
+    close_and_drop_sources(sources);
+    drop(read_guards);
+
+    Ok(preview_result?)
+}
+
+/// 在生产环境中执行离线 AI 语料导出，并实时向前端推送 `"export:progress"` 事件。
+pub fn run_ai_corpus_export(
+    app_handle: &tauri::AppHandle,
+    export_state: &ExportState,
+    viewer: &ViewerState,
+    input: &RunAiCorpusExportInput,
+) -> Result<AiCorpusExportReportDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    let emit_progress = |progress: &ExportProgressDto| emit_export_progress(app_handle, progress);
+    run_ai_corpus_export_inner(
+        &paths,
+        export_state,
+        viewer,
+        input,
+        true,
+        Some(&emit_progress),
+    )
+}
+
+/// 使用指定 [`ConfigPaths`] 执行离线 AI 语料导出（隔离系统 `%APPDATA%` 探测）。
+pub fn run_ai_corpus_export_with_paths(
+    paths: &ConfigPaths,
+    export_state: &ExportState,
+    viewer: &ViewerState,
+    input: &RunAiCorpusExportInput,
+    on_progress: Option<&dyn Fn(&ExportProgressDto)>,
+) -> Result<AiCorpusExportReportDto, AppError> {
+    run_ai_corpus_export_inner(paths, export_state, viewer, input, false, on_progress)
+}
+
+fn run_ai_corpus_export_inner(
+    paths: &ConfigPaths,
+    export_state: &ExportState,
+    viewer: &ViewerState,
+    input: &RunAiCorpusExportInput,
+    allow_system_kvcomm: bool,
+    on_progress: Option<&dyn Fn(&ExportProgressDto)>,
+) -> Result<AiCorpusExportReportDto, AppError> {
+    export_state.run_exclusive(|cancel_flag| {
+        let started_at = Instant::now();
+        validate_export_time_bounds(input.start_timestamp, input.end_timestamp, None)?;
+
+        let host = prepare_host_export(
+            paths,
+            viewer,
+            &input.account_ids,
+            &input.output_dir,
+            MediaExportOptions::text_only(),
+            allow_system_kvcomm,
+        )?;
+        let read_guards = host.read_guards;
+
+        let request = AiCorpusExportRequest {
+            accounts: host.sources,
+            output_dir: host.output_dir,
+            session_ids: normalize_session_ids(input.session_ids.as_deref()),
+            start_timestamp: input.start_timestamp,
+            end_timestamp: input.end_timestamp,
+            options: input.options.clone(),
+        };
+
+        let export_result = export_accounts_ai_corpus(&request, Some(cancel_flag), on_progress);
+        for src in &request.accounts {
+            src.db.close_connections();
+        }
+        drop(request);
+        drop(read_guards);
+
+        let report = export_result?;
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(map_ai_corpus_export_report(report, elapsed_ms))
+    })
+}
+
+fn map_ai_corpus_export_report(
+    report: AiCorpusExportReport,
+    elapsed_ms: u64,
+) -> AiCorpusExportReportDto {
+    AiCorpusExportReportDto {
+        format: report.format,
+        output_dir: report.output_dir.to_string_lossy().into_owned(),
+        primary_output_path: report.primary_output_path.to_string_lossy().into_owned(),
+        manifest_path: report.manifest_path.to_string_lossy().into_owned(),
+        account_count: report.account_count,
+        session_count: report.session_count,
+        window_count: report.window_count,
+        turn_count: report.turn_count,
+        source_message_count: report.source_message_count,
+        filtered_noise_count: report.filtered_noise_count,
+        merged_burst_count: report.merged_burst_count,
+        estimated_tokens: report.estimated_tokens,
+        files_written: report.files_written,
+        redaction_stats: report.redaction_stats,
         cancelled: report.cancelled,
         elapsed_ms,
         warnings: report.warnings,
@@ -2908,5 +3329,170 @@ mod tests {
         );
         close_and_drop_sources(prepared_custom.sources);
         drop(prepared_custom.read_guards);
+    }
+
+    #[test]
+    fn office_export_runs_under_exclusive_guard_and_produces_valid_files() {
+        let temp = must_ok(TempDir::new(), "创建宿主办公导出测试目录");
+        let (paths, _workspace_dir, synths) =
+            setup_workspace_with_accounts(temp.path(), &["wxid_synthetic_office"]);
+        let synth = &synths[0];
+
+        let viewer = ViewerState::default();
+        let state = ExportState::default();
+
+        for format in [
+            OfficeExportFormat::Csv,
+            OfficeExportFormat::Xlsx,
+            OfficeExportFormat::Docx,
+            OfficeExportFormat::Txt,
+            OfficeExportFormat::Contacts,
+        ] {
+            let out_dir = temp.path().join(format!("host_{}", format.as_str()));
+            let rep = must_ok(
+                run_office_export_with_paths(
+                    &paths,
+                    &state,
+                    &viewer,
+                    &RunOfficeExportInput {
+                        format,
+                        account_ids: vec![synth.account_id.clone()],
+                        session_ids: None,
+                        output_dir: out_dir.to_string_lossy().into_owned(),
+                        start_timestamp: None,
+                        end_timestamp: None,
+                        media: MediaExportOptions::none(),
+                    },
+                    None,
+                ),
+                "执行宿主办公导出",
+            );
+            assert_eq!(rep.format, format);
+            assert!(PathBuf::from(&rep.index_path).is_file());
+        }
+
+        // 写锁活跃时必须触发 ACCOUNT_BUSY 互斥保护
+        let write_guard = must_ok(viewer.acquire_write_guard(&synth.account_id), "获取写锁");
+        let busy_err = run_office_export_with_paths(
+            &paths,
+            &state,
+            &viewer,
+            &RunOfficeExportInput {
+                format: OfficeExportFormat::Csv,
+                account_ids: vec![synth.account_id.clone()],
+                session_ids: None,
+                output_dir: temp.path().join("host_busy").to_string_lossy().into_owned(),
+                start_timestamp: None,
+                end_timestamp: None,
+                media: MediaExportOptions::none(),
+            },
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("active write guard must return ACCOUNT_BUSY"));
+        assert_eq!(busy_err.code, "ACCOUNT_BUSY");
+        drop(write_guard);
+    }
+
+    #[test]
+    fn ai_corpus_preview_and_export_respect_guards_redaction_and_overlap() {
+        let temp = must_ok(TempDir::new(), "创建宿主 AI 语料导出测试目录");
+        let (paths, workspace_dir, synths) =
+            setup_workspace_with_accounts(temp.path(), &["wxid_synthetic_ai"]);
+        let synth = &synths[0];
+
+        let viewer = ViewerState::default();
+        let state = ExportState::default();
+
+        let preview = must_ok(
+            preview_ai_corpus_with_paths(
+                &paths,
+                &viewer,
+                &PreviewAiCorpusInput {
+                    account_ids: vec![synth.account_id.clone()],
+                    session_ids: None,
+                    start_timestamp: None,
+                    end_timestamp: None,
+                    max_preview_windows: Some(3),
+                    options: AiCorpusOptions::default(),
+                },
+            ),
+            "执行宿主 AI 语料脱敏预览",
+        );
+        assert!(preview.total_windows >= 1);
+        assert!(preview.estimated_tokens > 0);
+        assert_ne!(preview.windows_preview.len(), 0);
+
+        for format in [
+            AiCorpusFormat::ChatMlJsonl,
+            AiCorpusFormat::ShareGptJsonl,
+            AiCorpusFormat::PromptBundle,
+        ] {
+            let out_dir = temp.path().join(format!("ai_{}", format.as_str()));
+            let rep = must_ok(
+                run_ai_corpus_export_with_paths(
+                    &paths,
+                    &state,
+                    &viewer,
+                    &RunAiCorpusExportInput {
+                        account_ids: vec![synth.account_id.clone()],
+                        session_ids: None,
+                        output_dir: out_dir.to_string_lossy().into_owned(),
+                        start_timestamp: None,
+                        end_timestamp: None,
+                        options: AiCorpusOptions {
+                            format,
+                            ..AiCorpusOptions::default()
+                        },
+                    },
+                    None,
+                ),
+                "执行宿主 AI 语料导出",
+            );
+            assert_eq!(rep.format, format);
+            assert!(PathBuf::from(&rep.primary_output_path).is_file());
+            assert!(PathBuf::from(&rep.manifest_path).is_file());
+        }
+
+        let overlap_err = run_ai_corpus_export_with_paths(
+            &paths,
+            &state,
+            &viewer,
+            &RunAiCorpusExportInput {
+                account_ids: vec![synth.account_id.clone()],
+                session_ids: None,
+                output_dir: workspace_dir
+                    .join("accounts")
+                    .join(&synth.account_id)
+                    .join("ai_overlap")
+                    .to_string_lossy()
+                    .into_owned(),
+                start_timestamp: None,
+                end_timestamp: None,
+                options: AiCorpusOptions::default(),
+            },
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("overlapping output dir must return EXPORT_CONFLICT"));
+        assert_eq!(overlap_err.code, "EXPORT_CONFLICT");
+
+        let write_guard = must_ok(viewer.acquire_write_guard(&synth.account_id), "获取写锁");
+        let preview_busy = preview_ai_corpus_with_paths(
+            &paths,
+            &viewer,
+            &PreviewAiCorpusInput {
+                account_ids: vec![synth.account_id.clone()],
+                session_ids: None,
+                start_timestamp: None,
+                end_timestamp: None,
+                max_preview_windows: None,
+                options: AiCorpusOptions::default(),
+            },
+        )
+        .err()
+        .unwrap_or_else(|| panic!("active write guard must block preview with ACCOUNT_BUSY"));
+        assert_eq!(preview_busy.code, "ACCOUNT_BUSY");
+        drop(write_guard);
     }
 }

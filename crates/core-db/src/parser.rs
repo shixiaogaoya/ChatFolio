@@ -32,13 +32,17 @@ pub struct DecodedMessagePayload {
     pub group_sender_prefix: Option<String>,
 }
 
-/// `packed_info_data`（`Protobuf`）中提取的媒体/文件名提示。
+/// 单条语音本地转文字缓存安全上限（16 KiB）。
+pub const MAX_VOICE_TRANSCRIPT_BYTES: usize = 16 * 1024;
+
+/// `packed_info_data`（`Protobuf`）中提取的媒体/文件名与语音转文字提示。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackedInfoHints {
     pub strings: Vec<String>,
     pub file_name: Option<String>,
     pub md5: Option<String>,
     pub md5_candidates: Vec<String>,
+    pub voice_transcript: Option<String>,
 }
 
 /// 使用 `Zstd` 无损解压消息体字节流，限制最大输出字节数。
@@ -242,7 +246,7 @@ fn decode_text_or_xml(
             }
         }
         3 => parse_image_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
-        34 => parse_voice_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
+        34 => parse_voice_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
         43 => parse_video_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
         47 => parse_emoji_xml(raw_type, packed_sub_type, trimmed, packed_hints, was_zstd_compressed, group_sender_prefix),
         48 => parse_location_xml(raw_type, packed_sub_type, trimmed, was_zstd_compressed, group_sender_prefix),
@@ -329,27 +333,44 @@ fn parse_voice_xml(
     raw_type: i32,
     sub_type: i32,
     xml: &str,
+    packed_hints: Option<&PackedInfoHints>,
     was_zstd_compressed: bool,
     group_sender_prefix: Option<String>,
 ) -> DecodedMessagePayload {
     let mut length_ms = None;
     let mut voice_format = None;
     let mut client_msg_id = None;
+    let mut xml_transcript = None;
 
-    if let Ok(doc) = parse_xml_tree(xml)
-        && let Some(voice) = doc.find_first("voicemsg")
-    {
-        length_ms = voice.attr("voicelength").and_then(|v| v.parse::<u64>().ok());
-        voice_format = voice.attr("voiceformat").and_then(|v| v.parse::<i32>().ok());
-        client_msg_id = voice.attr("clientmsgid").map(str::to_owned);
+    if let Ok(doc) = parse_xml_tree(xml) {
+        if let Some(voice) = doc.find_first("voicemsg") {
+            length_ms = voice.attr("voicelength").and_then(|v| v.parse::<u64>().ok());
+            voice_format = voice.attr("voiceformat").and_then(|v| v.parse::<i32>().ok());
+            client_msg_id = voice.attr("clientmsgid").map(str::to_owned);
+            xml_transcript = extract_voice_transcript_from_voicemsg(voice);
+        }
+        if xml_transcript.is_none()
+            && let Some(trans) = doc.find_first("voicetrans")
+        {
+            xml_transcript = extract_voice_transcript_from_voicetrans(trans);
+        }
     }
 
-    let text = match length_ms {
-        Some(ms) => {
+    let transcript = packed_hints
+        .and_then(|hints| hints.voice_transcript.clone())
+        .or(xml_transcript);
+
+    let text = match (length_ms, transcript.as_deref()) {
+        (Some(ms), Some(trans)) => {
+            let secs = ms.div_ceil(1000);
+            format!("[语音 {secs}s] {}", truncate_preview(trans, 80))
+        }
+        (Some(ms), None) => {
             let secs = ms.div_ceil(1000);
             format!("[语音 {secs}s]")
         }
-        None => "[语音]".to_owned(),
+        (None, Some(trans)) => format!("[语音] {}", truncate_preview(trans, 80)),
+        (None, None) => "[语音]".to_owned(),
     };
     DecodedMessagePayload {
         kind: MessageKind::Voice,
@@ -358,12 +379,50 @@ fn parse_voice_xml(
             length_ms,
             voice_format,
             client_msg_id,
+            transcript,
         },
         raw_type,
         sub_type,
         was_zstd_compressed,
         group_sender_prefix,
     }
+}
+
+fn extract_voice_transcript_from_voicemsg(voice: &XmlNode) -> Option<String> {
+    for key in ["transtext", "voicetext", "audiotxt"] {
+        if let Some(raw) = xml_attr_ignore_case(voice, key)
+            && let Some(clean) = sanitize_voice_transcript(raw)
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn extract_voice_transcript_from_voicetrans(trans: &XmlNode) -> Option<String> {
+    if let Some(raw) = xml_attr_ignore_case(trans, "transtext")
+        && let Some(clean) = sanitize_voice_transcript(raw)
+    {
+        return Some(clean);
+    }
+    if let Some(raw) = trans.child_text("transtext")
+        && let Some(clean) = sanitize_voice_transcript(&raw)
+    {
+        return Some(clean);
+    }
+    trans
+        .text_opt()
+        .and_then(|raw| sanitize_voice_transcript(&raw))
+}
+
+fn xml_attr_ignore_case<'a>(node: &'a XmlNode, key: &str) -> Option<&'a str> {
+    if let Some(exact) = node.attr(key) {
+        return Some(exact);
+    }
+    node.attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
 }
 
 fn parse_video_xml(
@@ -1174,6 +1233,96 @@ fn parse_merged_forward_appmsg(
     }
 }
 
+fn extract_xml_attr_or_child(node: &XmlNode, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = node.attr(key).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(val.to_owned());
+        }
+        for (k, v) in &node.attrs {
+            if k.eq_ignore_ascii_case(key) && !v.trim().is_empty() {
+                return Some(v.trim().to_owned());
+            }
+        }
+        if let Some(val) = node.child_text(key) {
+            return Some(val);
+        }
+        for child in &node.children {
+            if child.name.eq_ignore_ascii_case(key)
+                && let Some(val) = child.text_opt()
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn contains_url_or_unsafe_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("http://") || lower.contains("https://") || lower.contains("://")
+}
+
+fn sanitize_record_data_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || contains_url_or_unsafe_scheme(trimmed)
+    {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .then(|| trimmed.to_owned())
+}
+
+fn sanitize_record_media_ext(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 10 || contains_url_or_unsafe_scheme(trimmed) {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric())
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
+struct ForwardedSubmediaMeta {
+    media_md5: Option<String>,
+    thumb_md5: Option<String>,
+    data_id: Option<String>,
+    file_size: Option<u64>,
+    media_ext: Option<String>,
+}
+
+fn extract_forwarded_submedia_fields(dataitem: &XmlNode) -> ForwardedSubmediaMeta {
+    let emoji_node = dataitem.find_first("emoji");
+    let media_md5 = extract_xml_attr_or_child(dataitem, &["fullmd5", "md5", "hdmd5"])
+        .as_deref()
+        .and_then(normalize_md5_hex)
+        .or_else(|| emoji_node.and_then(extract_emoji_md5_attr));
+    let thumb_md5 =
+        extract_xml_attr_or_child(dataitem, &["thumbfullmd5", "thumbmd5", "cdnthumbmd5"])
+            .as_deref()
+            .and_then(normalize_md5_hex);
+    let data_id =
+        extract_xml_attr_or_child(dataitem, &["dataid"]).as_deref().and_then(sanitize_record_data_id);
+    let file_size = extract_xml_attr_or_child(dataitem, &["datasize", "fullsize", "size"])
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let media_ext = extract_xml_attr_or_child(dataitem, &["datafmt", "ext", "fileext"])
+        .as_deref()
+        .and_then(sanitize_record_media_ext);
+    ForwardedSubmediaMeta {
+        media_md5,
+        thumb_md5,
+        data_id,
+        file_size,
+        media_ext,
+    }
+}
+
 fn extract_recordinfo_items(
     recordinfo: &XmlNode,
     depth: usize,
@@ -1199,6 +1348,7 @@ fn extract_recordinfo_items(
             .unwrap_or(1);
         let title = dataitem.child_text("datatitle").unwrap_or_default();
         let desc = dataitem.child_text("datadesc").unwrap_or_default();
+        let submedia = extract_forwarded_submedia_fields(dataitem);
 
         let (kind, summary) = match data_type {
             1 => (MessageKind::Text, desc.clone()),
@@ -1227,6 +1377,14 @@ fn extract_recordinfo_items(
                     "[合并转发]".to_owned()
                 } else {
                     format!("[合并转发] {title}")
+                },
+            ),
+            47 => (
+                MessageKind::Emoji,
+                if title.is_empty() {
+                    "[表情]".to_owned()
+                } else {
+                    format!("[表情] {title}")
                 },
             ),
             other => (
@@ -1260,6 +1418,11 @@ fn extract_recordinfo_items(
             data_type,
             kind,
             summary,
+            media_md5: submedia.media_md5,
+            thumb_md5: submedia.thumb_md5,
+            data_id: submedia.data_id,
+            file_size: submedia.file_size,
+            media_ext: submedia.media_ext,
             children,
         });
     }
@@ -1314,11 +1477,15 @@ fn try_decode_protobuf_payload(
     })
 }
 
-/// 从 `Protobuf` `packed_info_data` 中提取可读文件名与 `MD5` 提示。
+/// 从 `Protobuf` `packed_info_data` 中提取可读文件名、`MD5` 提示与微信 4.x 本地语音转文字缓存。
 #[must_use]
 pub fn extract_packed_info_hints(bytes: &[u8]) -> PackedInfoHints {
+    let voice_transcript = extract_voice_transcript_from_packed_info(bytes);
     let strings = collect_protobuf_utf8_strings(bytes, 0);
-    let mut hints = PackedInfoHints::default();
+    let mut hints = PackedInfoHints {
+        voice_transcript,
+        ..PackedInfoHints::default()
+    };
     for s in strings {
         if let Some(norm_md5) = normalize_md5_hex(&s) {
             if hints.md5.is_none() {
@@ -1333,6 +1500,164 @@ pub fn extract_packed_info_hints(bytes: &[u8]) -> PackedInfoHints {
         hints.strings.push(s);
     }
     hints
+}
+
+/// 严格按微信 4.x `packed_info_data` 的 Protobuf 字段路径提取语音转文字缓存：
+/// 优先 `field 5 -> field 2`（必要时兼容 `field 5` 直接文本），次选 `field 14 -> field 2`，并自动处理 `Zstd` 前缀。
+#[must_use]
+pub fn extract_voice_transcript_from_packed_info(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let decompressed_owned;
+    let payload = if bytes.starts_with(&ZSTD_MAGIC) {
+        decompressed_owned = decompress_zstd(bytes).ok()?;
+        decompressed_owned.as_slice()
+    } else {
+        bytes
+    };
+
+    let top_fields = parse_strict_protobuf_len_fields(payload)?;
+    for target_field in [5_u64, 14_u64] {
+        for &(field_num, slice) in &top_fields {
+            if field_num != target_field {
+                continue;
+            }
+            if let Some(text) = extract_nested_protobuf_utf8_field(slice, 2) {
+                return Some(text);
+            }
+            if target_field == 5
+                && let Ok(direct) = std::str::from_utf8(slice)
+                && let Some(clean) = sanitize_voice_transcript(direct)
+            {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+/// 清洗语音转文字正文：归一化换行并拦截空串、控制字符、原始 XML、敏感密钥/外链标记与纯 32 位 MD5。
+#[must_use]
+pub fn sanitize_voice_transcript(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return None;
+    }
+    if trimmed.starts_with('<') && trimmed.contains('>') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        "aeskey=",
+        "cdnurl=",
+        "cdnaeskey=",
+        "authkey=",
+        "encrypt_key=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return None;
+    }
+    if normalize_md5_hex(trimmed).is_some() {
+        return None;
+    }
+    Some(truncate_utf8_to_bytes(trimmed, MAX_VOICE_TRANSCRIPT_BYTES).to_owned())
+}
+
+fn truncate_utf8_to_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0_usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+fn extract_nested_protobuf_utf8_field(nested_bytes: &[u8], target_sub_field: u64) -> Option<String> {
+    let sub_fields = parse_strict_protobuf_len_fields(nested_bytes)?;
+    for (field_num, slice) in sub_fields {
+        if field_num != target_sub_field {
+            continue;
+        }
+        if let Ok(raw) = std::str::from_utf8(slice)
+            && let Some(clean) = sanitize_voice_transcript(raw)
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn parse_strict_protobuf_len_fields(bytes: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0_usize;
+    let mut valid_fields = 0_usize;
+
+    while pos < bytes.len() {
+        let (tag, next_pos) = read_varint(bytes, pos)?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_num == 0 || field_num > 536_870_911 {
+            return None;
+        }
+        pos = next_pos;
+
+        match wire_type {
+            0 => {
+                let (_, np) = read_varint(bytes, pos)?;
+                pos = np;
+                valid_fields += 1;
+            }
+            1 => {
+                let end = pos.checked_add(8)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                pos = end;
+                valid_fields += 1;
+            }
+            2 => {
+                let (len_u64, np) = read_varint(bytes, pos)?;
+                let len = usize::try_from(len_u64).ok()?;
+                let end = np.checked_add(len)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                out.push((field_num, &bytes[np..end]));
+                pos = end;
+                valid_fields += 1;
+            }
+            5 => {
+                let end = pos.checked_add(4)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                pos = end;
+                valid_fields += 1;
+            }
+            _ => return None,
+        }
+    }
+
+    (valid_fields > 0).then_some(out)
 }
 
 const MAX_PROTOBUF_DEPTH: usize = 6;
@@ -1998,5 +2323,151 @@ mod tests {
         let parsed = parse_message_payload(49, payload.as_bytes(), 0, None, false);
         assert_eq!(parsed.raw_type, 49);
         assert!(matches!(parsed.content, ParsedContent::Unknown { .. }));
+    }
+
+    #[test]
+    fn merged_forward_extracts_sanitized_submedia_metadata_and_strips_urls_and_keys() {
+        let xml = r#"<msg><appmsg><title>群聊记录</title><type>19</type><recorditem><![CDATA[
+<recordinfo><datalist>
+  <dataitem datatype="2" dataid="rec_img_01">
+    <sourcename>Alice</sourcename>
+    <sourcetime>10:15</sourcetime>
+    <fullmd5>AABBCCDDEEFF00112233445566778899</fullmd5>
+    <thumbmd5>11223344556677889900AABBCCDDEEFF</thumbmd5>
+    <datasize>4096</datasize>
+    <datafmt>jpg</datafmt>
+    <cdndataurl>https://example.invalid/img.jpg</cdndataurl>
+    <cdndataaeskey>SECRET_AES_KEY</cdndataaeskey>
+  </dataitem>
+  <dataitem datatype="47" dataid="../bad_id">
+    <sourcename>Bob</sourcename>
+    <sourcetime>10:16</sourcetime>
+    <datatitle>开心</datatitle>
+    <emoji md5="DEADBEAF00112233445566778899AABB" cdnurl="https://example.invalid/emoji" />
+    <datafmt>gif</datafmt>
+  </dataitem>
+</datalist></recordinfo>
+]]></recorditem></appmsg></msg>"#;
+        let parsed = parse_message_payload(49, xml.as_bytes(), 0, None, false);
+        let ParsedContent::MergedForward { items, .. } = parsed.content else {
+            panic!("expected MergedForward");
+        };
+        assert_eq!(items.len(), 2);
+
+        let img = &items[0];
+        assert_eq!(img.kind, MessageKind::Image);
+        assert_eq!(
+            img.media_md5.as_deref(),
+            Some("aabbccddeeff00112233445566778899")
+        );
+        assert_eq!(
+            img.thumb_md5.as_deref(),
+            Some("11223344556677889900aabbccddeeff")
+        );
+        assert_eq!(img.data_id.as_deref(), Some("rec_img_01"));
+        assert_eq!(img.file_size, Some(4096));
+        assert_eq!(img.media_ext.as_deref(), Some("jpg"));
+        let serialized = serde_json::to_string(img).unwrap_or_default();
+        assert!(!serialized.contains("example.invalid"));
+        assert!(!serialized.contains("SECRET_AES_KEY"));
+
+        let em = &items[1];
+        assert_eq!(em.kind, MessageKind::Emoji);
+        assert_eq!(
+            em.media_md5.as_deref(),
+            Some("deadbeaf00112233445566778899aabb")
+        );
+        assert_eq!(em.data_id, None, "非法穿越 dataid 必须被清洗丢弃");
+        assert_eq!(em.media_ext.as_deref(), Some("gif"));
+    }
+
+    fn encode_pb_varint(mut val: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = u8::try_from(val & 0x7F).unwrap_or(0);
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build_voice_packed_info(outer_field: u64, sub_field: u64, text: &str) -> Vec<u8> {
+        let mut inner = Vec::new();
+        // field 1 = varint 1
+        encode_pb_varint(1 << 3, &mut inner);
+        encode_pb_varint(1, &mut inner);
+        // sub_field = UTF-8 bytes
+        encode_pb_varint((sub_field << 3) | 2, &mut inner);
+        encode_pb_varint(u64::try_from(text.len()).unwrap_or(0), &mut inner);
+        inner.extend_from_slice(text.as_bytes());
+
+        let mut outer = Vec::new();
+        encode_pb_varint(1 << 3, &mut outer);
+        encode_pb_varint(2, &mut outer);
+        encode_pb_varint((outer_field << 3) | 2, &mut outer);
+        encode_pb_varint(u64::try_from(inner.len()).unwrap_or(0), &mut outer);
+        outer.extend_from_slice(&inner);
+        outer
+    }
+
+    #[test]
+    fn voice_transcript_extracts_from_packed_info_and_xml_and_rejects_noise() {
+        let voice_xml = r#"<msg><voicemsg voicelength="3200" voiceformat="4" clientmsgid="v_01" /></msg>"#;
+
+        // 1. 标准微信 4.x field 5 -> field 2（含 CRLF 归一化）
+        let pb_5_2 = build_voice_packed_info(5, 2, "  第一行转文字\r\n第二行 ChatFolio  ");
+        let parsed = parse_message_payload(34, voice_xml.as_bytes(), 0, Some(&pb_5_2), false);
+        assert_eq!(parsed.kind, MessageKind::Voice);
+        assert!(parsed.text.contains("[语音 4s] 第一行转文字"));
+        assert_eq!(
+            parsed.content,
+            ParsedContent::Voice {
+                length_ms: Some(3200),
+                voice_format: Some(4),
+                client_msg_id: Some("v_01".to_owned()),
+                transcript: Some("第一行转文字\n第二行 ChatFolio".to_owned()),
+            }
+        );
+
+        // 2. Zstd 压缩 packed_info_data 与兼容 field 14 -> field 2
+        let pb_14_2 = build_voice_packed_info(14, 2, "兼容字段14转文字");
+        let compressed = zstd::bulk::compress(&pb_14_2, 3).unwrap_or_default();
+        let parsed_zstd =
+            parse_message_payload(34, voice_xml.as_bytes(), 0, Some(&compressed), false);
+        assert!(matches!(
+            parsed_zstd.content,
+            ParsedContent::Voice {
+                transcript: Some(ref t),
+                ..
+            } if t == "兼容字段14转文字"
+        ));
+
+        // 3. XML <voicetrans> 兜底
+        let xml_trans = r#"<msg><voicemsg voicelength="1800" voiceformat="4" /><voicetrans transtext="XML 兜底语音转写" /></msg>"#;
+        let parsed_xml = parse_message_payload(34, xml_trans.as_bytes(), 0, None, false);
+        assert!(matches!(
+            parsed_xml.content,
+            ParsedContent::Voice {
+                transcript: Some(ref t),
+                ..
+            } if t == "XML 兜底语音转写"
+        ));
+
+        // 4. 图片 field 3、敏感字段、纯 MD5 与截断畸形字节不得产生误提取
+        let img_pb = build_wechat4_packed_info_with_stem("aabbccddeeff00112233445566778899");
+        assert_eq!(extract_voice_transcript_from_packed_info(&img_pb), None);
+
+        let leak_pb = build_voice_packed_info(5, 2, "aeskey=SECRET_TOKEN_SHOULD_NOT_SHOW");
+        assert_eq!(extract_voice_transcript_from_packed_info(&leak_pb), None);
+
+        let md5_pb = build_voice_packed_info(5, 2, "AABBCCDDEEFF00112233445566778899");
+        assert_eq!(extract_voice_transcript_from_packed_info(&md5_pb), None);
+
+        let truncated = &pb_5_2[..pb_5_2.len() - 3];
+        assert_eq!(extract_voice_transcript_from_packed_info(truncated), None);
     }
 }

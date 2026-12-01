@@ -13,8 +13,9 @@ pub use cache::{
     MediaCacheStats,
 };
 pub use emoji::{
-    EmoticonKeySpec, decrypt_emoticon_bytes, derive_and_verify_emoticon_key_from_kvcomm,
-    resolve_and_verify_emoticon_key, verify_emoticon_key_with_sample,
+    EmoticonKeySource, EmoticonKeySpec, decrypt_emoticon_bytes,
+    derive_and_verify_emoticon_key_from_kvcomm, resolve_and_verify_emoticon_key,
+    resolve_and_verify_emoticon_key_with_fallback, verify_emoticon_key_with_sample,
 };
 pub use error::MediaError;
 pub use image::{
@@ -31,8 +32,8 @@ pub use silk::{
     decode_silk_file_to_wav_file, is_silk_v3, pcm16_mono_to_wav_bytes,
 };
 pub use wxam::{
-    WxamDecodeOptions, WxamOutputFormat, decode_wxam_bytes_to_file, decode_wxam_file,
-    extract_wxam_hevc_annex_b,
+    WxamDecodeOptions, WxamOutputFormat, count_hevc_annex_b_frames, decode_wxam_bytes_to_file,
+    decode_wxam_file, effective_wxam_output_format, extract_wxam_hevc_annex_b, is_wxam_animated,
 };
 
 /// 微信本地媒体类型。
@@ -435,6 +436,8 @@ mod tests {
             ffmpeg_path: Some(tmp.path().join("missing_ffmpeg.exe")),
             thumbnail_path: Some(thumb_path.clone()),
             output_format: WxamOutputFormat::Jpeg,
+            animated_output_format: None,
+            max_frames: None,
         };
         let outcome_missing = must_ok(
             decode_wxam_file(&wxam_path, &out_path, &missing_ffmpeg),
@@ -1296,6 +1299,8 @@ mod tests {
             ffmpeg_path: Some(script_path),
             thumbnail_path: Some(thumb_path.clone()),
             output_format: WxamOutputFormat::Jpeg,
+            animated_output_format: None,
+            max_frames: None,
         };
         let outcome = must_ok(
             wxam::decode_wxam_bytes_to_file_with_timeout(
@@ -1319,5 +1324,120 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".wxam_"))
             .collect();
         assert!(leftover_wxam_temps.is_empty(), "临时文件必须清理干净");
+    }
+
+    fn synthetic_multi_frame_wxam_bytes() -> Vec<u8> {
+        // 含 VPS/SPS/PPS 与两帧 IDR_W_RADL (nal_type=19, first_slice_segment_in_pic_flag=1 -> 0x80)
+        let hevc: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, // VPS
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89, // PPS
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x12, 0x34, 0x56, 0x78, // Frame 1 IDR
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x9E, 0x21, 0x43, 0x65, 0x87, // Frame 2 IDR
+        ];
+        let offset: u32 = 16;
+        let len: u32 = u32::try_from(hevc.len()).unwrap_or(0);
+        let mut wxgf = Vec::with_capacity(16 + hevc.len());
+        wxgf.extend_from_slice(WXAM_HEADER_PREFIX);
+        wxgf.extend_from_slice(&1_u32.to_le_bytes());
+        wxgf.extend_from_slice(&offset.to_le_bytes());
+        wxgf.extend_from_slice(&len.to_le_bytes());
+        wxgf.extend_from_slice(&hevc);
+        wxgf
+    }
+
+    #[test]
+    fn animated_wxam_detection_args_and_webp_to_gif_cache_fallback() {
+        let single = synthetic_wxam_bytes();
+        let multi = synthetic_multi_frame_wxam_bytes();
+        assert!(!is_wxam_animated(&single));
+        assert!(is_wxam_animated(&multi));
+
+        let tmp = must_ok(TempDir::new(), "创建动图 mock ffmpeg 目录");
+        let args_log = tmp.path().join("ffmpeg_args.log");
+
+        // Mock ffmpeg：记录所有命令行参数，写出带魔数头的内容，且当输出以 .webp 结尾时模拟编码器不支持退出非零
+        #[cfg(windows)]
+        let mock_ffmpeg = {
+            let p = tmp.path().join("mock_ffmpeg.cmd");
+            let script = format!(
+                "@echo off\r\nset \"last=\"\r\nfor %%a in (%*) do set \"last=%%~a\"\r\necho %* >> \"{}\"\r\nfor %%f in (\"%last%\") do if /I \"%%~xf\"==\".webp\" exit /b 1\r\necho GIF89aMOCK> \"%last%\"\r\nexit /b 0\r\n",
+                args_log.display()
+            );
+            must_ok(fs::write(&p, script), "写入 mock ffmpeg cmd");
+            p
+        };
+        #[cfg(not(windows))]
+        let mock_ffmpeg = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("mock_ffmpeg.sh");
+            let script = format!(
+                "#!/bin/sh\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$last\" in\n  *.webp) exit 1 ;;\n  *) printf 'GIF89aMOCK' > \"$last\"; exit 0 ;;\nesac\n",
+                args_log.display()
+            );
+            must_ok(fs::write(&p, script), "写入 mock ffmpeg sh");
+            let mut perms = must_ok(fs::metadata(&p), "stat").permissions();
+            perms.set_mode(0o755);
+            must_ok(fs::set_permissions(&p, perms), "chmod");
+            p
+        };
+
+        // 1. 单帧 wxgf 即使启用了 animated_output_format 仍应按静态输出并包含 -frames:v 1
+        let single_opts = WxamDecodeOptions {
+            ffmpeg_path: Some(mock_ffmpeg.clone()),
+            thumbnail_path: None,
+            output_format: WxamOutputFormat::Png,
+            animated_output_format: Some(WxamOutputFormat::Gif),
+            max_frames: Some(300),
+        };
+        assert_eq!(
+            effective_wxam_output_format(&single, &single_opts),
+            WxamOutputFormat::Png
+        );
+        let static_out = tmp.path().join("single.png");
+        let static_res = must_ok(
+            decode_wxam_bytes_to_file(&single, &static_out, &single_opts),
+            "单帧 WxAM 解码",
+        );
+        assert!(matches!(static_res, DecodeOutcome::Decoded { .. }));
+        let logged_single = must_ok(fs::read_to_string(&args_log), "读取单帧 ffmpeg 日志");
+        assert!(logged_single.contains("-frames:v 1"));
+
+        // 2. 多帧 wxgf 且 animated_output_format = Webp 时应自动回退至 .gif 缓存并去掉 -frames:v 1
+        let ws = tmp.path().join("workspace");
+        let cache = must_ok(
+            AccountMediaCache::open(&ws, "wxid_synthetic_anim"),
+            "打开动图缓存",
+        );
+        let anim_webp_opts = WxamDecodeOptions {
+            ffmpeg_path: Some(mock_ffmpeg),
+            thumbnail_path: None,
+            output_format: WxamOutputFormat::Png,
+            animated_output_format: Some(WxamOutputFormat::Webp),
+            max_frames: None,
+        };
+        let cache_res = must_ok(
+            cache.decode_emoji_bytes_cached(&multi, None, None, &anim_webp_opts),
+            "多帧 WxAM WebP 回退 GIF 缓存",
+        );
+        let DecodeOutcome::Decoded { output_path, .. } = cache_res else {
+            panic!("多帧 WxAM 应成功回退输出 GIF");
+        };
+        assert!(
+            Path::new(&output_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gif")),
+            "WebP 失败后应自动回退并缓存为 .gif，实际: {output_path}"
+        );
+        let logged_all = must_ok(fs::read_to_string(&args_log), "读取全部 ffmpeg 日志");
+        let gif_invocations: Vec<&str> = logged_all
+            .lines()
+            .filter(|line| line.contains(".gif"))
+            .collect();
+        assert_ne!(gif_invocations.len(), 0);
+        assert!(
+            gif_invocations.iter().all(|line| !line.contains("-frames:v 1")),
+            "未设 max_frames 的多帧动图绝不能附加 -frames:v 1: {gif_invocations:?}"
+        );
     }
 }

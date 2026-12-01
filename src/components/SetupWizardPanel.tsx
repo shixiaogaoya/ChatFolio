@@ -41,10 +41,13 @@ import {
   discoverSetupAccounts,
   type ExternalProviderItem,
   getAccountSelfAvatar,
+  getKeyRulesDiagnostics,
   type GlobalConfig,
   importManualKey,
+  importPlaintextDbDir,
   inspectAccountVault,
   isDesktopHost,
+  type KeyRulesDiagnosticsDto,
   listExternalProviders,
   type ManualInputMode,
   type ManualKeyMode,
@@ -79,6 +82,7 @@ const SOURCE_KIND_META: Record<
   auto_config: { label: "配置探测", variant: "secondary" },
   manual_offline: { label: "离线目录", variant: "warning" },
   vault_only: { label: "仅保险库", variant: "outline" },
+  plaintext_import: { label: "明文直导", variant: "secondary" },
 };
 
 const KEY_MODE_OPTIONS: {
@@ -144,6 +148,23 @@ export function SetupWizardPanel({
   const [offlineDirInput, setOfflineDirInput] = useState<string>("");
   const [lastOfflineDir, setLastOfflineDir] = useState<string | null>(null);
   const [showOfflineDirForm, setShowOfflineDirForm] = useState<boolean>(false);
+  const [showPlaintextImportForm, setShowPlaintextImportForm] =
+    useState<boolean>(false);
+  const [plaintextSourceDir, setPlaintextSourceDir] = useState<string>("");
+  const [plaintextAccountId, setPlaintextAccountId] = useState<string>("");
+  const [plaintextWxid, setPlaintextWxid] = useState<string>("");
+  const [plaintextSourceAccountDir, setPlaintextSourceAccountDir] =
+    useState<string>("");
+  const [plaintextForceOverwrite, setPlaintextForceOverwrite] =
+    useState<boolean>(false);
+  const [isImportingPlaintext, setIsImportingPlaintext] =
+    useState<boolean>(false);
+  const [rulesDiagnostics, setRulesDiagnostics] =
+    useState<KeyRulesDiagnosticsDto | null>(null);
+  const [rulesDiagnosticsError, setRulesDiagnosticsError] =
+    useState<string | null>(null);
+  const [isDiagnosingRules, setIsDiagnosingRules] = useState<boolean>(false);
+  const [showRulesDetails, setShowRulesDetails] = useState<boolean>(false);
   const [isDiscovering, setIsDiscovering] = useState<boolean>(true);
   const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(
     null,
@@ -183,6 +204,8 @@ export function SetupWizardPanel({
   const [secretPayload, setSecretPayload] = useState<string>("");
   const [offlineV2KeyHex, setOfflineV2KeyHex] = useState<string>("");
   const [offlineV2XorHex, setOfflineV2XorHex] = useState<string>("");
+  const [offlineEmoticonKeyHex, setOfflineEmoticonKeyHex] =
+    useState<string>("");
 
   // 通道 C：外部 KeyProvider CLI
   const [providers, setProviders] = useState<ExternalProviderItem[]>([]);
@@ -218,6 +241,7 @@ export function SetupWizardPanel({
     setSecretPayload("");
     setOfflineV2KeyHex("");
     setOfflineV2XorHex("");
+    setOfflineEmoticonKeyHex("");
   }, []);
 
   const loadAccounts = useCallback(
@@ -303,10 +327,24 @@ export function SetupWizardPanel({
     };
   }, [isScanningMemory]);
 
+  const loadRulesDiagnostics = useCallback(async () => {
+    setIsDiagnosingRules(true);
+    setRulesDiagnosticsError(null);
+    try {
+      const diag = await getKeyRulesDiagnostics(null);
+      setRulesDiagnostics(diag);
+    } catch (err) {
+      setRulesDiagnosticsError(parseSetupError(err).message);
+    } finally {
+      setIsDiagnosingRules(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadAccounts(null, initialActiveAccountIdRef.current);
     void loadProviders();
-  }, [loadAccounts, loadProviders]);
+    void loadRulesDiagnostics();
+  }, [loadAccounts, loadProviders, loadRulesDiagnostics]);
 
   useEffect(() => {
     setAccounts((prev) =>
@@ -411,6 +449,57 @@ export function SetupWizardPanel({
       setDiagnosticError(null);
     }
     setSelectedAccountId(account.account_id);
+  };
+
+  const handlePickPlaintextDir = async () => {
+    setActionSuccessMessage(null);
+    setDiagnosticError(null);
+    try {
+      const picked = await pickDirectory(
+        "选择已解密明文 SQLite 数据库目录",
+        plaintextSourceDir,
+      );
+      if (picked) {
+        setPlaintextSourceDir(picked);
+      }
+    } catch (err) {
+      showDiagnosticError(err);
+    }
+  };
+
+  const handleImportPlaintextDir = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmedDir = plaintextSourceDir.trim();
+    if (!trimmedDir) {
+      showDiagnosticError({
+        code: "INVALID_ARGUMENT",
+        message: "源明文 SQLite 目录路径不能为空。",
+        hint: "请先选择或填写包含 contact.db / session.db / message_0.db 的明文目录。",
+      });
+      return;
+    }
+    setIsImportingPlaintext(true);
+    setDiagnosticError(null);
+    setActionSuccessMessage(null);
+    try {
+      const res = await importPlaintextDbDir({
+        source_db_dir: trimmedDir,
+        account_id: plaintextAccountId.trim() || null,
+        wxid: plaintextWxid.trim() || null,
+        source_account_dir: plaintextSourceAccountDir.trim() || null,
+        force_overwrite: plaintextForceOverwrite,
+      });
+      await loadAccounts(lastOfflineDir, res.account_id);
+      await onAccountActivated();
+      setShowPlaintextImportForm(false);
+      setActionSuccessMessage(
+        `已成功直导明文库至账号 ${res.account_id}（共 ${res.imported_db_count} 个库），无需密钥即可直接浏览、检索与导出。`,
+      );
+    } catch (err) {
+      showDiagnosticError(err);
+    } finally {
+      setIsImportingPlaintext(false);
+    }
   };
 
   const handleRediscoverLocal = async () => {
@@ -533,6 +622,7 @@ export function SetupWizardPanel({
     try {
       const v2Key = offlineV2KeyHex.trim();
       const v2Xor = offlineV2XorHex.trim();
+      const emoticonKey = offlineEmoticonKeyHex.trim();
       const summary = await importManualKey({
         account_id: selectedAccount.account_id,
         wxid: selectedAccount.wxid,
@@ -544,6 +634,7 @@ export function SetupWizardPanel({
         key_mode: manualKeyMode,
         offline_v2_key_hex: v2Key ? v2Key : null,
         offline_v2_xor_hex: v2Xor ? v2Xor : null,
+        offline_emoticon_key_hex: emoticonKey ? emoticonKey : null,
       });
       // 入库成功后立即清空前端明文 state，避免秘钥长期滞留内存
       clearManualSecrets();
@@ -619,11 +710,14 @@ export function SetupWizardPanel({
     isDiscovering ||
     Boolean(switchingAccountId) ||
     isAcquiringKey ||
-    isDecrypting;
+    isDecrypting ||
+    isImportingPlaintext;
 
   const hasSourceDbStorage = Boolean(
     selectedAccount?.has_source_db_storage && selectedAccount.db_storage_dir,
   );
+  const isPlaintextImportAccount =
+    selectedAccount?.source_kind === "plaintext_import";
 
   return (
     <div className="space-y-5">
@@ -703,7 +797,21 @@ export function SetupWizardPanel({
               </Badge>
               <CardTitle>账号探测与切换</CardTitle>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={anyBusy}
+                onClick={() => setShowPlaintextImportForm((prev) => !prev)}
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span>
+                  {showPlaintextImportForm
+                    ? "收起明文直导"
+                    : "导入明文库目录"}
+                </span>
+              </Button>
               <Button
                 type="button"
                 variant="outline"
@@ -765,6 +873,78 @@ export function SetupWizardPanel({
                 >
                   <FolderSearch className="h-4 w-4" />
                   <span>探测</span>
+                </Button>
+              </div>
+            </form>
+          )}
+
+          {showPlaintextImportForm && (
+            <form
+              onSubmit={(e) => void handleImportPlaintextDir(e)}
+              className="space-y-3 rounded-lg border bg-background/50 p-3.5 text-xs"
+            >
+              <div className="font-medium text-foreground">
+                导入已解密明文 SQLite 目录（只读校验后复制至工作区，不写源目录）
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Input
+                  className="font-mono text-xs"
+                  value={plaintextSourceDir}
+                  disabled={anyBusy}
+                  placeholder="已解密明文 SQLite 目录（例如 D:\WeChatPlain\wxid_demo\db）"
+                  onChange={(e) => setPlaintextSourceDir(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={anyBusy}
+                  onClick={() => void handlePickPlaintextDir()}
+                >
+                  <FolderOpen className="h-4 w-4" />
+                  <span>选择目录</span>
+                </Button>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-3">
+                <Input
+                  className="font-mono text-xs"
+                  value={plaintextAccountId}
+                  disabled={anyBusy}
+                  placeholder="账号 ID（可选，默认 plaintext_import）"
+                  onChange={(e) => setPlaintextAccountId(e.target.value)}
+                />
+                <Input
+                  className="font-mono text-xs"
+                  value={plaintextWxid}
+                  disabled={anyBusy}
+                  placeholder="真实 wxid（可选，默认同账号 ID）"
+                  onChange={(e) => setPlaintextWxid(e.target.value)}
+                />
+                <Input
+                  className="font-mono text-xs"
+                  value={plaintextSourceAccountDir}
+                  disabled={anyBusy}
+                  placeholder="关联原账号目录（可选，用于媒体回源）"
+                  onChange={(e) => setPlaintextSourceAccountDir(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-primary"
+                    checked={plaintextForceOverwrite}
+                    disabled={anyBusy}
+                    onChange={(e) =>
+                      setPlaintextForceOverwrite(e.target.checked)
+                    }
+                  />
+                  <span>若目标账号 db/ 已存在数据库则覆盖更新</span>
+                </label>
+                <Button type="submit" disabled={anyBusy}>
+                  <Database className="h-3.5 w-3.5" />
+                  <span>
+                    {isImportingPlaintext ? "正在校验并导入..." : "校验并直导明文库"}
+                  </span>
                 </Button>
               </div>
             </form>
@@ -873,15 +1053,23 @@ export function SetupWizardPanel({
                               : "未解密"}
                           </span>
                           <span>·</span>
-                          <span>
-                            {account.has_vault ? "已存密钥" : "待配置密钥"}
-                          </span>
-                          {!account.has_source_db_storage && (
+                          {account.source_kind === "plaintext_import" ? (
+                            <span className="text-emerald-700 dark:text-emerald-300">
+                              免密钥直导
+                            </span>
+                          ) : (
                             <>
-                              <span>·</span>
-                              <span className="text-amber-700 dark:text-amber-300">
-                                缺源库
+                              <span>
+                                {account.has_vault ? "已存密钥" : "待配置密钥"}
                               </span>
+                              {!account.has_source_db_storage && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-amber-700 dark:text-amber-300">
+                                    缺源库
+                                  </span>
+                                </>
+                              )}
                             </>
                           )}
                         </div>
@@ -933,9 +1121,152 @@ export function SetupWizardPanel({
         </CardHeader>
 
         <CardContent className="space-y-4">
+          <div className="space-y-2.5 rounded-xl border bg-background/60 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-primary" />
+                <span className="text-sm font-medium">
+                  扫 Key 规则包与微信版本只读诊断
+                </span>
+                {rulesDiagnostics && (
+                  <>
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {rulesDiagnostics.packs.length} 个规则包
+                    </Badge>
+                    {rulesDiagnostics.runtime.detected_version && (
+                      <Badge variant="success" className="font-mono text-[11px]">
+                        Weixin v{rulesDiagnostics.runtime.detected_version}
+                      </Badge>
+                    )}
+                    {rulesDiagnostics.runtime.pe_fingerprint && (
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        PE:{rulesDiagnostics.runtime.pe_fingerprint}
+                      </Badge>
+                    )}
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {rulesDiagnostics && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-xs text-muted-foreground"
+                    onClick={() => setShowRulesDetails((prev) => !prev)}
+                  >
+                    <span>{showRulesDetails ? "收起详情" : "规则详情"}</span>
+                    {showRulesDetails ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={anyBusy || isDiagnosingRules}
+                  onClick={() => void loadRulesDiagnostics()}
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3.5 w-3.5",
+                      isDiagnosingRules && "animate-spin",
+                    )}
+                  />
+                  <span>重新诊断</span>
+                </Button>
+              </div>
+            </div>
+            {rulesDiagnosticsError && (
+              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive">
+                规则诊断加载失败：{rulesDiagnosticsError}
+              </div>
+            )}
+            {rulesDiagnostics && (
+              <p className="leading-relaxed text-muted-foreground">
+                {rulesDiagnostics.runtime.hint}
+              </p>
+            )}
+            {rulesDiagnostics &&
+              rulesDiagnostics.warnings.length > 0 && (
+                <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-800 dark:text-amber-200">
+                  外置规则包告警：{rulesDiagnostics.warnings.join("；")}
+                </div>
+              )}
+            {rulesDiagnostics && showRulesDetails && (
+              <div className="space-y-2 border-t border-border/60 pt-2">
+                <div className="grid gap-1.5 rounded border bg-card px-2.5 py-2 font-mono text-[11px] sm:grid-cols-2">
+                  <div>
+                    <span className="text-muted-foreground">探测状态：</span>
+                    <span>{rulesDiagnostics.runtime.status}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground">工作区规则目录：</span>
+                    <span>
+                      {rulesDiagnostics.workspace_rules_dir_exists
+                        ? "已创建 (rules/)"
+                        : "未创建"}
+                    </span>
+                  </div>
+                  <div className="sm:col-span-2 break-all">
+                    <span className="text-muted-foreground">命中 PE 规则：</span>
+                    <span>
+                      {rulesDiagnostics.runtime.matched_pe_rules.length > 0
+                        ? rulesDiagnostics.runtime.matched_pe_rules.join(", ")
+                        : "无"}
+                    </span>
+                  </div>
+                  <div className="sm:col-span-2 break-all">
+                    <span className="text-muted-foreground">
+                      兼容 ConfigCipher 规则：
+                    </span>
+                    <span>
+                      {rulesDiagnostics.runtime.compatible_config_cipher_rules
+                        .length > 0
+                        ? rulesDiagnostics.runtime.compatible_config_cipher_rules.join(
+                            ", ",
+                          )
+                        : "无"}
+                    </span>
+                  </div>
+                </div>
+                {rulesDiagnostics.packs.map((pack) => (
+                  <div
+                    key={`${pack.source}-${pack.pack_id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border bg-card px-2.5 py-1.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-medium">
+                        {pack.pack_id}
+                      </span>
+                      <Badge variant="outline" className="text-[10px]">
+                        {pack.source}
+                      </Badge>
+                    </div>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      ConfigCipher {pack.config_cipher_count} · PE{" "}
+                      {pack.pe_rule_count} · Marker {pack.memory_marker_count}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {!selectedAccount ? (
             <div className="rounded-md border border-dashed p-5 text-center text-xs text-muted-foreground">
               请先在步骤 1 中选择一个目标账号。
+            </div>
+          ) : isPlaintextImportAccount ? (
+            <div className="flex items-start gap-2.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-800 dark:text-emerald-200">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                当前账号已通过外部已解密明文 SQLite 直导就绪（无需密钥、无需再执行步骤
+                2 与步骤 3），可直接切换至左侧「聊天浏览 / 搜索 / 离线导出」。
+              </span>
             </div>
           ) : (
             <>
@@ -1008,6 +1339,16 @@ export function SetupWizardPanel({
                         <div className="mt-1 font-mono text-xs font-semibold">
                           {vaultSummary.has_v2_media_key
                             ? (vaultSummary.v2_media_fingerprint ?? "已配置")
+                            : "未配置"}
+                        </div>
+                      </div>
+                      <div className="rounded-md border bg-card p-2.5">
+                        <div className="text-[11px] text-muted-foreground">
+                          离线表情密钥指纹
+                        </div>
+                        <div className="mt-1 font-mono text-xs font-semibold">
+                          {vaultSummary.has_emoticon_key
+                            ? (vaultSummary.emoticon_key_fingerprint ?? "已配置")
                             : "未配置"}
                         </div>
                       </div>
@@ -1386,6 +1727,26 @@ export function SetupWizardPanel({
                     </div>
                   </div>
 
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="offline-emoticon-key-hex"
+                      className="text-xs font-medium"
+                    >
+                      离线表情包 AES-128 密钥（可选，32 位十六进制，无 kvcomm 时兜底）
+                    </label>
+                    <Input
+                      id="offline-emoticon-key-hex"
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="font-mono text-xs"
+                      disabled={anyBusy}
+                      value={offlineEmoticonKeyHex}
+                      placeholder="可选：32 位 hex（16 字节自定义表情 AES 密钥）"
+                      onChange={(e) => setOfflineEmoticonKeyHex(e.target.value)}
+                    />
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
                     <span className="text-[11px] text-muted-foreground">
                       {!desktopHost
@@ -1607,32 +1968,44 @@ export function SetupWizardPanel({
         </CardHeader>
 
         <CardContent className="space-y-4">
-          <div className="rounded-md border bg-background/60 p-3 text-xs">
-            <div className="text-muted-foreground">源目录（db_storage）</div>
-            <div
-              className="mt-1 truncate font-mono font-medium"
-              title={selectedAccount?.db_storage_dir ?? "未选中有效源目录"}
-            >
-              {selectedAccount?.db_storage_dir ?? "请先在步骤 1 选中包含源 db_storage 的账号"}
+          {isPlaintextImportAccount ? (
+            <div className="flex items-start gap-2.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-800 dark:text-emerald-200">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                当前账号为明文 SQLite 直导账号，工作区已保留完整明文数据库，无需执行 SQLCipher 解密步骤。
+              </span>
             </div>
-          </div>
+          ) : (
+            <div className="rounded-md border bg-background/60 p-3 text-xs">
+              <div className="text-muted-foreground">源目录（db_storage）</div>
+              <div
+                className="mt-1 truncate font-mono font-medium"
+                title={selectedAccount?.db_storage_dir ?? "未选中有效源目录"}
+              >
+                {selectedAccount?.db_storage_dir ??
+                  "请先在步骤 1 选中包含源 db_storage 的账号"}
+              </div>
+            </div>
+          )}
 
-          <div className="flex items-center justify-between gap-4 rounded-md border bg-background/60 p-3">
-            <div className="space-y-0.5">
-              <div className="text-sm font-medium">
-                强制全量重解（忽略增量清单）
+          {!isPlaintextImportAccount && (
+            <div className="flex items-center justify-between gap-4 rounded-md border bg-background/60 p-3">
+              <div className="space-y-0.5">
+                <div className="text-sm font-medium">
+                  强制全量重解（忽略增量清单）
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  默认关闭；开启后将重新全量生成明文副本。
+                </div>
               </div>
-              <div className="text-xs text-muted-foreground">
-                默认关闭；开启后将重新全量生成明文副本。
-              </div>
+              <Switch
+                aria-label="强制全量重解"
+                checked={forceFullDecrypt}
+                disabled={anyBusy}
+                onCheckedChange={setForceFullDecrypt}
+              />
             </div>
-            <Switch
-              aria-label="强制全量重解"
-              checked={forceFullDecrypt}
-              disabled={anyBusy}
-              onCheckedChange={setForceFullDecrypt}
-            />
-          </div>
+          )}
 
           {decryptSummary && (
             <div className="space-y-3 rounded-lg border bg-background/60 p-4">
@@ -1754,9 +2127,11 @@ export function SetupWizardPanel({
           <span className="text-xs text-muted-foreground">
             {!desktopHost
               ? "当前为纯浏览器只读演示模式，真实只读并行解密需在 Tauri 桌面窗口执行。"
-              : !vaultSummary
-                ? "需先完成步骤 2 验真并写入 vault.dpapi 才可执行首次解密。"
-                : "解密期间不会对微信原目录写入或加锁。"}
+              : isPlaintextImportAccount
+                ? "明文直导账号无需密钥与解密，可直接进入浏览与导出。"
+                : !vaultSummary
+                  ? "需先完成步骤 2 验真并写入 vault.dpapi 才可执行首次解密。"
+                  : "解密期间不会对微信原目录写入或加锁。"}
           </span>
           <Button
             type="button"

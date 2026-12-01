@@ -117,3 +117,98 @@
 #### Scenario: 在 ExportWorkspace 切换 Markdown 与增量游标 JSON Tab 完成导出或离线演示
 - **WHEN** 用户在 `ExportWorkspace` 切换到「Markdown 归档」或「增量游标 JSON」Tab，在 JSON Tab 填写或选择 `cursor.json` 路径或 `since` 时间戳并触发导出（桌面端或纯浏览器合成演示模式）
 - **THEN** 两个 Tab 均可正常交互执行导出并实时展示进度，Markdown 导出展示索引与去重资源统计，JSON 导出展示新生成的 `next_since` 与游标文件路径；纯浏览器环境下仅使用 `wxid_synthetic_*` 合成账号模拟两轮续导状态
+
+### Requirement: Extended MediaExportOptions for videos, file attachments, and size budgets
+`MediaExportOptions` MUST 在完全兼容既有序列化与默认行为（`MediaExportOptions::all()` 默认 `include_videos = false`、`include_files = false` 与无体积上限）的前提下，扩展 `include_videos`、`include_files`、`max_single_file_bytes: Option<u64>` 与 `max_total_media_bytes: Option<u64>`；`ExportAssetStore` MUST 支持 64 KiB 分块流式 `SHA-256` 去重与原子写入，命中去重时不重复计入预算上限，超出单文件阈值或总预算时不写入残缺文件并按诚实降级或跳过策略记录原因。
+
+#### Scenario: Export original videos and file attachments with content deduplication and HTML/Markdown links
+- **WHEN** 以开启 `include_videos = true` 与 `include_files = true` 执行导出且不同消息或账号引用相同文件或视频资产
+- **THEN** 原视频与文件附件按内容 `SHA-256` 去重写入 `assets/` 仅一份（不重复扣减预算），离线 HTML 渲染原生 `<video controls>` 与安全下载链接，Markdown/JSON 同步携带对应相对资产引用
+
+#### Scenario: Enforce single-file limit and total media budget with honest fallback or skip
+- **WHEN** 设置 `max_single_file_bytes` 或 `max_total_media_bytes` 并导出包含超出阈值的视频或大文件附件的会话
+- **THEN** 超限视频与附件不会写入破损截断文件（累计写入总资产字节数不超总预算），超限视频在允许图片时诚实降级为缩略图（并记录原因），超限附件标记 `skipped` 且总体导出流程正常完成
+
+### Requirement: Office tabular exports (CSV and XLSX) with formula safety and OOXML compliance
+`core-export` MUST 通过 `export_accounts_office` 支持 `Csv` 与 `Xlsx` 两种表格导出格式，复用账号/会话/时间范围筛选、敏感字段剥离（绝不输出 `aes_key` 与 `Quote` 原始 XML）及输出目录重叠校验；CSV 文件 MUST 携带 UTF-8 BOM（`\u{FEFF}`）并使用 `CRLF` 与 RFC 4180 转义，所有文本单元格首字符命中 `= + - @ \t \r` 时 MUST 前置单引号中和公式注入；XLSX 文件 MUST 生成包含 `[Content_Types].xml`、`_rels/.rels`、`xl/workbook.xml`、`xl/_rels/workbook.xml.rels`、`xl/styles.xml` 与 `xl/worksheets/sheet*.xml` 的合法 ZIP32 OOXML 工作簿，过滤非法 XML 1.0 控制字符、使用 `inlineStr` 存储文本并在单表超出百万行或单格超出 32,767 字符时安全分表或截断。
+
+#### Scenario: Export CSV and XLSX with formula neutralization, control-char sanitization, and zero secret leaks
+- **WHEN** 导出包含公式注入载荷（如 `=CMD|'/C calc'!A0`）、非法 XML 控制字符、图片 `aes_key`、`Quote` 原始 XML 及全部 16 种消息类型的合成会话至 CSV 与 XLSX
+- **THEN** CSV 以 UTF-8 BOM 开头且公式载荷被前缀单引号中和，XLSX 为标准 DEFLATE ZIP32 归档且解压后 XML 部件齐全合法、无控制字符报错，两类产物均不含任何 `aes_key` 或原始 XML 敏感属性
+
+### Requirement: Office document and plaintext exports (DOCX and TXT) covering all 16 message kinds
+`core-export` MUST 支持 `Docx` 与 `Txt` 离线归档导出，按东八区（UTC+8）自然日分组输出会话正文并覆盖全部 16 种 `MessageKind`（包含语音转文字、引用回复、链接安全 URL 与嵌套 `MergedForward` 缩进摘要），同样遵守敏感字段剥离、目录重叠拦截与协作式取消；DOCX 文件 MUST 打包为包含 `[Content_Types].xml`、`_rels/.rels`、`word/document.xml`、`word/styles.xml` 与 `word/_rels/document.xml.rels` 的合法 OOXML Word 文档。
+
+#### Scenario: Export DOCX and TXT archives covering rich messages and cancellation safety
+- **WHEN** 对包含多日消息、语音转文字、引用及多层嵌套合并转发的合成会话执行 `Docx` 与 `Txt` 导出，或导出与工作区 `db/` 重叠路径/触发取消令牌
+- **THEN** `Docx` 产物解压后 `word/document.xml` 结构完整且无控制字符异常，`Txt` 按 `=== YYYY-MM-DD ===` 分组输出清晰对话流；重叠路径被立即拒绝且取消时安全返回 `cancelled = true`
+
+### Requirement: Offline contact directory export in CSV and XLSX formats
+`core-export` MUST 支持 `Contacts` 格式导出离线联系人名录，结合 `AccountDb::list_contacts()` 与 `list_sessions()` 输出账号总表（`contacts.csv`、`contacts.xlsx`）与分账号明细，包含显示名称、备注、昵称、微信号、联系人类型、折叠群标记、头像与会话状态及最近消息时间，并同步应用 CSV 公式注入中和与 XML 1.0 转义。
+
+#### Scenario: Export consolidated contact directory to CSV and XLSX
+- **WHEN** 针对包含备注联系人、含公式字符昵称联系人、普通群聊与折叠群聊的账号执行 `Contacts` 导出
+- **THEN** 目标目录产出结构完整且经公式中和的 `contacts.csv` 与 `contacts.xlsx`，准确反映联系人分类与会话关联状态且严格保持源库只读
+
+### Requirement: Unified office export CLI, desktop host IPC, and ExportWorkspace integration
+`crates/cli` MUST 在 `export` 下提供 `csv`、`xlsx`、`docx`、`txt`、`contacts` 子命令；`src-tauri` MUST 注册受 `ExportState` 防重入与 `ViewerState::acquire_read_guard` 保护的 `run_office_export` 命令并推送 `"export:progress"` 事件；前端 `ExportWorkspace.tsx` MUST 开放上述 5 个导出格式 Tab 并为纯浏览器预览模式提供仅含 `wxid_synthetic_*` 的离线演示实现。
+
+#### Scenario: Run office exports across CLI, Tauri host guard, and ExportWorkspace
+- **WHEN** 通过 `chatfolio-cli export <csv|xlsx|docx|txt|contacts>` 或桌面端 `run_office_export`（含写守卫活跃互斥验证）执行办公导出，或在 `ExportWorkspace` 切换 5 个新格式 Tab 触发导出/预览
+- **THEN** CLI 与桌面端均正确导出并输出脱敏统计报告（并发读写竞争时被写守卫安全拦截），前端展示清晰进度与结果且在非桌面模式仅使用 `wxid_synthetic_*` 合成样本
+
+### Requirement: 离线 HTML 跨月与全会话 JSONP 检索
+离线 HTML 浏览页 MUST 提供基于安全串行 JSONP 队列分片加载的跨月与全会话离线检索能力，兼容 `file://` 双击直开且零网络请求；检索范围 MUST 支持「当前月份」（实时过滤）、「当前会话跨月」与「当前账号全会话」，在多Chunk检索过程中展示分片加载进度并允许随时中止，结果列表 MUST 支持纯 DOM 安全文本与 `<mark>` 高亮摘要展示，点击命中条目后自动切换目标会话与月份并平滑滚动高亮定位到原消息节点。
+
+#### Scenario: 在 file:// HTML 页面跨月及全会话搜索并点击命中结果定位消息
+- **WHEN** 用户在导出的离线 HTML 页面选择「当前会话跨月」或「当前账号全会话」搜索关键词并执行检索，随后点击任意一条命中结果
+- **THEN** 串行 JSONP 队列依次安全加载尚未缓存的目标分片（可随时中止且所有 `<script src>` 均通过 `isSafeChunkPath` 校验），命中结果以纯 DOM 节点展示，点击后自动切换到对应会话和月份分片并将目标消息平滑滚动至视野中央与闪烁高亮
+
+### Requirement: 离线 HTML 日期时间轴、月历跳转与引用定位原文
+`ManifestMonthEntry` MUST 携带按东八区（UTC+8）自然日聚合的 `days`（`date` 与 `count`）列表，离线 HTML 浏览页 MUST 在消息流中插入 `YYYY-MM-DD` 日期分隔线并提供可折叠月历网格与当前月快捷日期条以一键跨月跳转至指定日期；`ManifestSessionEntry` MUST 针对存在导出目标的引用消息构建精确映射 `quote_target_months`，HTML 浏览页 MUST 在引用气泡中提供「定位原文」与「返回引用位置」操作（支持同月及跨月切换与高亮，目标不在导出范围时给出诚实说明）。
+
+#### Scenario: 通过月历跳转日期及跨月点击引用气泡定位原文
+- **WHEN** 用户打开离线 HTML 的日历面板点击含消息的日期，或点击 `2026-12` 月分片中引用 `2026-11` 消息的「定位原文」按钮及之后的「返回引用位置」
+- **THEN** 页面按 `days` 索引加载对应月份分片并精准滚动至目标日期或跨月原消息高亮显示，点击「返回引用位置」可回到原引用气泡；若 `quoted_server_id` 不在导出范围则诚实提示原消息未在导出范围内或缺失
+
+### Requirement: 离线 HTML 微信内置文本表情一致渲染
+离线 HTML 静态模板 MUST 内嵌与桌面端 `wechatEmoticons.tsx` 一致的微信内置中英文 `[表情]` 到 Unicode 字符离线映射表（零外部图片或 CDN 请求），并通过纯 `document.createTextNode` 与受控 `<span>` 节点安全渲染普通文本、引用正文及被引用片段、语音转文字、系统消息、合并转发子摘要与搜索高亮片段，严禁使用 `innerHTML`、`outerHTML` 或 `document.write`。
+
+#### Scenario: 渲染包含内置中英文表情和脚本注入载荷的文本消息
+- **WHEN** 导出消息正文、引用内容或合并转发摘要中同时包含 `[微笑]`、`[捂脸]`、`[Doge]` 等内置表情与 `</script><img onerror=alert(1)>`
+- **THEN** 内置表情以带 `title` 和 `aria-label` 的 `<span class="wx-emoji">` 安全呈现，未映射 `[...]` 与潜在脚本标签全部作为纯文本节点输出且模板中零 `innerHTML` 调用
+
+### Requirement: 离线 HTML 动图表情、视频封面与合并转发子媒体联动
+`ExportMediaRef` MUST 支持向后兼容的 `poster_path` 字段以便在完整视频成功解码且允许图片时附带本地缩略图作为 `<video poster>`；`ExportForwardedItem` MUST 支持可选 `media` 字段并在收集阶段对合并转发内部的图片、表情、视频与文件附件执行受控递归离线解析与去重统计；离线 HTML 浏览页 MUST 为 GIF/WebP 动图标记「动图」徽章与下载链接，支持升级版图片/视频双模式灯箱与当月视觉媒体画廊切换（关闭时立即停止播放），并在合并转发详情弹窗中安全渲染子媒体预览与下载链接。
+
+#### Scenario: 浏览带封面的视频、GIF 动图与包含子媒体的合并转发记录
+- **WHEN** 在开启视频与文件开关导出包含 GIF 动图、带缩略图视频及含图片/附件子项的 `MergedForward` 会话后打开离线 HTML
+- **THEN** GIF 动图带「动图」标识并可放大灯箱及保存；视频 `<video>` 附带本地 `poster` 封面且支持进入/退出灯箱播放；合并转发弹窗直接内嵌安全相对路径的图片缩略图或附件下载链接且不发起任何外部请求
+
+### Requirement: 纯 file:// 单文件离线年度报告 HTML 分享导出
+`crates/core-export` MUST 提供 `export_annual_report_html`，在严格校验 `output_dir` 不得与微信源目录或工作区 `db/` 目录重叠后，通过 `write_bytes_atomic` 原子写出单文件自包含离线页 `annual-report-<year>-<personal|duo>.html`；报告数据载荷 MUST 经 `escape_json_for_script` 转义防脚本逃逸，页面 MUST 全程使用 `textContent` 与纯 DOM API 构造图表、作息分布、关键词词云、微信内置 `[表情]` 及 `@media print` 排版（零网络请求、零外部 CDN、零 `innerHTML`/`outerHTML`/`document.write`）。
+
+#### Scenario: 导出可独立双击浏览的年度报告 HTML 并拦截重叠保护目录
+- **WHEN** 对包含 `</script>` 文本与 `aeskey` 干扰字段的年度报告调用 `export_annual_report_html`，或将输出目录指向工作区 `db/` 受保护目录
+- **THEN** 合法路径原子产出纯离线零外链 HTML（包含安全转义脚本与纯 DOM 渲染逻辑），受保护重叠路径被 `ExportError::PathOverlap` 立即拒绝且不写入文件
+
+### Requirement: 年度报告 CLI、桌面端 IPC 与交互预览面板
+`crates/cli` MUST 提供 `annual-report` 子命令支持工作区查询、`--peer` 双人报告、`--out` 导出离线 HTML 与 `--demo --json` 自测；`src-tauri` MUST 注册受 `ViewerState` 只读守卫与 `validate_host_output_dir` 保护的 `get_annual_report` 和 `export_annual_report_html` `spawn_blocking` 命令；前端 MUST 提供 `AnnualReportPanel.tsx` 集成入 `ChatStatsWorkspace`，支持个人/双人模式与年份切换、直接跳转到与某联系人的双人年报、以及一键导出离线 HTML 分享文件（非桌面环境仅使用 `wxid_synthetic_*` 演示数据）。
+
+#### Scenario: 通过 CLI、桌面 IPC 与前端面板预览并导出年度报告
+- **WHEN** 执行 `chatfolio-cli annual-report --demo --json --out <dir>`、调用桌面端 `get_annual_report`/`export_annual_report_html` 或在前端「数据洞察 -> 年度报告」切换个人/双人模式并触发导出
+- **THEN** CLI 与桌面端输出完整脱敏报告与离线 HTML 文件（并发写锁与受保护路径均被安全拦截），前端交互式呈现年度封面、作息画像、12 月趋势与词云
+
+### Requirement: 纯离线 AI 语料切窗、连发合并与三格式导出
+`crates/core-export` MUST 提供纯离线 AI 语料导出引擎 `export_accounts_ai_corpus`，在不引入网络依赖、不复制二进制媒体且不修改工作区或微信源目录的前提下，按 `session_gap_secs` 切分对话窗口、按 `burst_merge_secs` 合并同一发言人连续短消息、按配置过滤系统通知与纯媒体占位消息，并经 `write_bytes_atomic` 输出以下三种离线格式之一及 `manifest.json`：`chatml_jsonl`（每行含 `messages` 数组）、`sharegpt_jsonl`（每行含 `conversations` 数组）与 `prompt_bundle`（含按约 6,000 Token 分块的 `prompts/<safe_acc>/<safe_session>_partNN.md`），同时严格校验 `output_dir` 不与受保护目录重叠并支持协作式取消。
+
+#### Scenario: 切窗合并连发消息并导出 ChatML、ShareGPT 与 Prompt 包
+- **WHEN** 导出包含 40 秒内同一人连发 3 句、间隔 45 分钟后的新对话以及系统通知消息的会话至 `ChatMlJsonl`、`ShareGptJsonl` 与 `PromptBundle`
+- **THEN** 连发消息被合并为单一轮次且间隔超限对话拆为独立窗口，系统通知被过滤，三类格式均生成合法可读的 JSONL/Markdown 文件与 `manifest.json`，重叠受保护目录请求被 `ExportError::PathOverlap` 拦截
+
+### Requirement: AI 语料 CLI、桌面端守卫 IPC 与工作台接入
+`crates/cli` MUST 提供 `ai-corpus` 子命令支持工作区账号、`--format chatml|sharegpt|prompt`、`--preview` 与 `--demo` 模式；`src-tauri` MUST 注册受 `ViewerState` 只读守卫与 `ExportState` 防重入锁保护的 `preview_ai_corpus` 和 `run_ai_corpus_export` `spawn_blocking` 命令并推送 `"export:progress"` 事件；前端 `ExportWorkspace.tsx` MUST 开放「AI 语料」Tab 以配置切窗/合并/脱敏参数、查看脱敏预览与 Token 估算并执行导出（非桌面环境仅使用 `wxid_synthetic_*` 合成演示样本）。
+
+#### Scenario: 通过 CLI、桌面端守卫 IPC 与 ExportWorkspace 预览并导出 AI 语料
+- **WHEN** 运行 `chatfolio-cli ai-corpus --demo --format chatml --out <dir>`、调用桌面端 `preview_ai_corpus`/`run_ai_corpus_export`（含写守卫与重入互斥测试）或在 `ExportWorkspace` 切换「AI 语料」Tab 预览并导出
+- **THEN** CLI 与桌面端正确输出脱敏语料并执行并发拦截与路径校验，前端实时展示脱敏计数、Token 估算与样本窗口且在非桌面模式仅使用 `wxid_synthetic_*` 数据

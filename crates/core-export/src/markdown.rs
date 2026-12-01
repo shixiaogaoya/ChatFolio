@@ -53,7 +53,11 @@ pub fn export_accounts_markdown(
 
     let output_dir = request.output_dir.clone();
     let readme_path = output_dir.join("README.md");
-    let mut store = ExportAssetStore::new(&output_dir);
+    let mut store = ExportAssetStore::with_limits(
+        &output_dir,
+        request.media.max_single_file_bytes,
+        request.media.max_total_media_bytes,
+    );
     let mut totals = ExportRunTotals::new();
 
     if is_cancelled(cancel) {
@@ -389,21 +393,33 @@ fn render_readme_markdown(
 }
 
 fn describe_media_options(media: MediaExportOptions) -> String {
-    if !media.include_images && !media.include_avatars && !media.include_emojis && !media.include_voices {
+    if media.is_text_only() {
         return "纯文本模式（未导出媒体资产）".to_owned();
     }
     let mut enabled = Vec::new();
     if media.include_images {
-        enabled.push("图片/视频缩略图");
+        enabled.push("图片/视频缩略图".to_owned());
     }
     if media.include_avatars {
-        enabled.push("头像");
+        enabled.push("头像".to_owned());
     }
     if media.include_emojis {
-        enabled.push("表情");
+        enabled.push("表情".to_owned());
     }
     if media.include_voices {
-        enabled.push("语音 WAV");
+        enabled.push("语音 WAV".to_owned());
+    }
+    if media.include_videos {
+        enabled.push("视频原片".to_owned());
+    }
+    if media.include_files {
+        enabled.push("文件附件".to_owned());
+    }
+    if let Some(limit) = media.max_single_file_bytes {
+        enabled.push(format!("单文件上限 {limit}B"));
+    }
+    if let Some(budget) = media.max_total_media_bytes {
+        enabled.push(format!("总媒体预算 {budget}B"));
     }
     enabled.join("、")
 }
@@ -474,8 +490,16 @@ fn render_message_content(out: &mut String, content: &ExportMessageContent) {
             render_media_line(out, "图片", media, true);
             write_optional_meta(out, md5.as_deref(), *length, None);
         }
-        ExportMessageContent::Voice { length_ms, media, .. } => {
+        ExportMessageContent::Voice {
+            length_ms,
+            media,
+            transcript,
+            ..
+        } => {
             render_voice_media(out, media, *length_ms);
+            if let Some(trans) = transcript.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = writeln!(out, "> 转文字：{}", escape_markdown_inline(trans));
+            }
         }
         ExportMessageContent::Video {
             md5,
@@ -491,8 +515,9 @@ fn render_message_content(out: &mut String, content: &ExportMessageContent) {
             file_name,
             size_bytes,
             ext,
+            media,
             ..
-        } => render_file_content(out, file_name, *size_bytes, ext.as_deref()),
+        } => render_file_content(out, file_name, *size_bytes, ext.as_deref(), media.as_ref()),
         ExportMessageContent::Link {
             title,
             description,
@@ -546,8 +571,10 @@ fn render_file_content(
     file_name: &str,
     size_bytes: Option<u64>,
     ext: Option<&str>,
+    media: Option<&ExportMediaRef>,
 ) {
-    let _ = write!(out, "- [文件] {}", escape_markdown_inline(file_name));
+    let safe_name = escape_markdown_inline(file_name);
+    let _ = write!(out, "- [文件] {safe_name}");
     if let Some(e) = ext.filter(|s| !s.trim().is_empty()) {
         let _ = write!(out, "（格式：{}）", escape_markdown_inline(e));
     }
@@ -555,6 +582,22 @@ fn render_file_content(
         let _ = write!(out, "（大小：{sz} 字节）");
     }
     let _ = writeln!(out);
+    if let Some(m) = media {
+        match m.status {
+            ExportMediaStatus::Decoded => {
+                if let Some(asset) = m.asset_path.as_deref() {
+                    let rel = session_relative_asset_path(asset);
+                    let _ = writeln!(out, "  - 离线附件：[{safe_name}]({rel})");
+                }
+            }
+            ExportMediaStatus::Missing | ExportMediaStatus::Skipped => {
+                if let Some(reason) = m.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let _ = writeln!(out, "  - 附件状态：{}", escape_markdown_inline(reason));
+                }
+            }
+            ExportMediaStatus::FallbackThumbnail => {}
+        }
+    }
 }
 
 fn render_quote_content(
@@ -765,6 +808,39 @@ fn render_forwarded_item(out: &mut String, item: &ExportForwardedItem, depth: us
     } else {
         let _ = writeln!(out, "{indent}- **{sender}**（{ts}）：{summary}");
     }
+    if let Some(media) = item.media.as_ref() {
+        let child_indent = "  ".repeat(depth.saturating_add(1));
+        if let Some(asset_path) = media.asset_path.as_deref() {
+            let rel = session_relative_asset_path(asset_path);
+            let is_img = media
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("image/"));
+            if is_img {
+                let _ = writeln!(out, "{child_indent}- ![子图片]({rel})");
+            } else {
+                let _ = writeln!(out, "{child_indent}- [子媒体附件]({rel})");
+            }
+            if media.status == ExportMediaStatus::FallbackThumbnail
+                && let Some(reason) = media.reason.as_deref()
+            {
+                let _ = writeln!(
+                    out,
+                    "{child_indent}- 降级说明：{}",
+                    escape_markdown_inline(reason)
+                );
+            }
+        } else if let Some(reason) = media.reason.as_deref()
+            && !reason.trim().is_empty()
+            && media.status != ExportMediaStatus::Skipped
+        {
+            let _ = writeln!(
+                out,
+                "{child_indent}- [子媒体未导出] {}",
+                escape_markdown_inline(reason)
+            );
+        }
+    }
     for child in &item.children {
         render_forwarded_item(out, child, depth.saturating_add(1));
     }
@@ -912,4 +988,37 @@ fn sanitize_markdown_url(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExportMessageKind;
+
+    #[test]
+    fn forwarded_item_renders_relative_sub_media_and_fallback_note() {
+        let mut out = String::new();
+        let item = ExportForwardedItem {
+            sender_name: "Alice".to_owned(),
+            timestamp_label: "2025-11-28 12:00".to_owned(),
+            data_type: 2,
+            kind: ExportMessageKind::Image,
+            summary: "[图片]".to_owned(),
+            media_md5: None,
+            thumb_md5: None,
+            data_id: None,
+            file_size: None,
+            media_ext: None,
+            media: Some(ExportMediaRef {
+                status: ExportMediaStatus::Decoded,
+                asset_path: Some("assets/01/sub.jpg".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                reason: None,
+                poster_path: None,
+            }),
+            children: Vec::new(),
+        };
+        render_forwarded_item(&mut out, &item, 0);
+        assert!(out.contains("![子图片](../../assets/01/sub.jpg)"));
+    }
 }

@@ -1,24 +1,36 @@
 //! `add-chat-viewer` 桌面只读聊天浏览状态管理、脱敏 DTO 映射、并发守卫与受控媒体懒解码服务。
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chatfolio_core_crypto::KeySet;
 use chatfolio_core_db::{
-    AccountBinding, AccountDb, AttachmentCategory, CardCategory, ContactInfo, ForwardedItem,
-    HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord, SessionKind,
-    TimelineCursor, read_account_self_avatar,
+    AccountBinding, AccountDb, AttachmentCategory, CardCategory, ContactInfo, EmoticonRecord,
+    ForwardedItem, HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord,
+    SessionKind, TimelineCursor, read_account_self_avatar,
 };
 use chatfolio_core_key::{
-    VaultMetadata, read_vault_metadata_and_v2_key, validate_account_id,
+    VaultMetadata, read_vault_metadata_and_media_keys, validate_account_id,
 };
 use chatfolio_core_media::{
     AccountMediaCache, DecodeOutcome, EmoticonKeySpec, V2_HEADER_PREFIX, V2ImageKeySpec,
     WXAM_HEADER_PREFIX, WxamDecodeOptions, WxamOutputFormat, detect_plaintext_image_format,
-    find_kvcomm_statistic_files, resolve_and_verify_emoticon_key, resolve_and_verify_v2_key,
+    effective_wxam_output_format, find_kvcomm_statistic_files,
+    resolve_and_verify_emoticon_key_with_fallback, resolve_and_verify_v2_key,
 };
+
+static SAVE_MEDIA_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static VIDEO_STREAM_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MAX_VIDEO_STREAM_TOKENS: usize = 64;
+const VIDEO_STREAM_MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const VIDEO_FULL_GET_MAX_BYTES: u64 = 32 * 1024 * 1024;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, ConfigPaths, GlobalConfig};
@@ -155,6 +167,7 @@ struct ViewerSession {
     verified_v2_key: Option<V2ImageKeySpec>,
     verified_emoticon_key: Option<EmoticonKeySpec>,
     has_vault_v2_key: bool,
+    has_vault_emoticon_key: bool,
     has_kvcomm_files: bool,
 }
 
@@ -172,6 +185,7 @@ struct SessionHandle {
     verified_v2_key: Option<V2ImageKeySpec>,
     verified_emoticon_key: Option<EmoticonKeySpec>,
     has_vault_v2_key: bool,
+    has_vault_emoticon_key: bool,
     has_kvcomm_files: bool,
 }
 
@@ -190,6 +204,7 @@ impl ViewerSession {
             verified_v2_key: self.verified_v2_key.clone(),
             verified_emoticon_key: self.verified_emoticon_key.clone(),
             has_vault_v2_key: self.has_vault_v2_key,
+            has_vault_emoticon_key: self.has_vault_emoticon_key,
             has_kvcomm_files: self.has_kvcomm_files,
         }
     }
@@ -210,11 +225,69 @@ impl ViewerSession {
     }
 }
 
+#[derive(Clone)]
+struct VideoStreamEntry {
+    account_id: String,
+    file_path: PathBuf,
+    allowed_root: Option<PathBuf>,
+    mime_type: &'static str,
+}
+
+#[derive(Default)]
+struct VideoStreamRegistry {
+    entries: HashMap<String, VideoStreamEntry>,
+    order: VecDeque<String>,
+}
+
+impl VideoStreamRegistry {
+    fn insert(&mut self, entry: VideoStreamEntry) -> String {
+        while self.entries.len() >= MAX_VIDEO_STREAM_TOKENS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let seq = VIDEO_STREAM_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_nanos());
+        let seed = format!(
+            "{pid}:{seq}:{nanos}:{}:{}",
+            entry.account_id,
+            entry.file_path.display()
+        );
+        let full_hash = AccountMediaCache::sha256_hex(seed.as_bytes());
+        let token = full_hash[..32.min(full_hash.len())].to_owned();
+        self.order.push_back(token.clone());
+        self.entries.insert(token.clone(), entry);
+        token
+    }
+
+    fn get(&self, token: &str) -> Option<VideoStreamEntry> {
+        self.entries.get(token).cloned()
+    }
+
+    fn remove_account(&mut self, account_id: &str) {
+        self.entries
+            .retain(|_, entry| entry.account_id != account_id);
+        let entries = &self.entries;
+        self.order.retain(|token| entries.contains_key(token));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 #[derive(Default)]
 struct ViewerStateInner {
     session: Option<ViewerSession>,
     busy_accounts: HashSet<String>,
     active_readers: HashMap<String, usize>,
+    video_streams: VideoStreamRegistry,
 }
 
 struct ViewerStateShared {
@@ -387,6 +460,23 @@ impl ViewerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// 尝试获取目标账号的只读守卫（非阻塞检查；若该账号正在执行解密则返回 `None`）。
+    #[must_use]
+    pub fn try_acquire_read_guard(&self, account_id: &str) -> Option<AccountReadGuard> {
+        let mut guard = self.lock_inner();
+        if guard.busy_accounts.contains(account_id) {
+            return None;
+        }
+        *guard
+            .active_readers
+            .entry(account_id.to_owned())
+            .or_insert(0) += 1;
+        Some(AccountReadGuard {
+            shared: Arc::clone(&self.shared),
+            account_id: account_id.to_owned(),
+        })
+    }
+
     /// 获取目标账号的只读守卫；若该账号正在执行解密则返回 `ACCOUNT_BUSY`。
     pub fn acquire_read_guard(&self, account_id: &str) -> Result<AccountReadGuard, AppError> {
         let mut guard = self.lock_inner();
@@ -405,7 +495,7 @@ impl ViewerState {
 
     /// 获取目标账号的排他写守卫：
     /// 1. 若目标账号已忙碌（重入解密），立即返回 `ACCOUNT_BUSY`；
-    /// 2. 标记目标账号忙碌后经 `Condvar` 等待该账号全部在途只读请求归零；
+    /// 2. 标记目标账号忙碌并清空该账号关联的视频流令牌后经 `Condvar` 等待在途只读请求归零；
     /// 3. 显式调用 `AccountDb::close_connections()` 并释放对应 `ViewerSession` 后返回守卫。
     pub fn acquire_write_guard(&self, account_id: &str) -> Result<AccountWriteGuard, AppError> {
         let mut guard = self.lock_inner();
@@ -413,6 +503,7 @@ impl ViewerState {
             return Err(AppError::account_busy());
         }
         guard.busy_accounts.insert(account_id.to_owned());
+        guard.video_streams.remove_account(account_id);
         // 立刻构造 RAII 守卫，确保后续即使在等待阶段发生意外 unwind 也会清理 busy_accounts。
         let write_guard = AccountWriteGuard {
             shared: Arc::clone(&self.shared),
@@ -450,6 +541,7 @@ impl ViewerState {
     pub fn invalidate_all(&self) {
         let old_session = {
             let mut guard = self.lock_inner();
+            guard.video_streams.clear();
             let taken = guard.session.take();
             if let Some(ref session) = taken {
                 let account_id = session.account_id.clone();
@@ -473,6 +565,7 @@ impl ViewerState {
     pub fn invalidate_account(&self, account_id: &str) {
         let old_session = {
             let mut guard = self.lock_inner();
+            guard.video_streams.remove_account(account_id);
             let taken = if guard
                 .session
                 .as_ref()
@@ -497,6 +590,16 @@ impl ViewerState {
             session.db.close_connections();
             drop(session);
         }
+    }
+
+    fn register_video_stream_token(&self, entry: VideoStreamEntry) -> String {
+        let mut guard = self.lock_inner();
+        guard.video_streams.insert(entry)
+    }
+
+    fn lookup_video_stream_token(&self, token: &str) -> Option<VideoStreamEntry> {
+        let guard = self.lock_inner();
+        guard.video_streams.get(token)
     }
 
     /// 获取一个受控媒体解码并发许可。
@@ -635,8 +738,10 @@ pub struct ViewerAccountContextDto {
     pub has_contact_db: bool,
     pub has_head_image_db: bool,
     pub has_hardlink_db: bool,
+    pub has_emoticon_db: bool,
     pub has_media_shards: bool,
     pub has_v2_media_key: bool,
+    pub has_emoticon_key: bool,
     pub has_ffmpeg_configured: bool,
     pub ffmpeg_source: FfmpegSource,
 }
@@ -766,6 +871,16 @@ pub struct ViewerForwardedItemDto {
     pub data_type: i32,
     pub kind: ViewerMessageKind,
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_md5: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb_md5: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_ext: Option<String>,
     pub children: Vec<ViewerForwardedItemDto>,
 }
 
@@ -777,6 +892,11 @@ impl From<ForwardedItem> for ViewerForwardedItemDto {
             data_type: item.data_type,
             kind: item.kind.into(),
             summary: item.summary,
+            media_md5: item.media_md5,
+            thumb_md5: item.thumb_md5,
+            data_id: item.data_id,
+            file_size: item.file_size,
+            media_ext: item.media_ext,
             children: item.children.into_iter().map(Self::from).collect(),
         }
     }
@@ -799,6 +919,8 @@ pub enum ViewerMessageContentDto {
         length_ms: Option<u64>,
         voice_format: Option<i32>,
         client_msg_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
     },
     Video {
         md5: Option<String>,
@@ -840,6 +962,7 @@ pub enum ViewerMessageContentDto {
         local_cache_key: Option<String>,
         width: Option<u32>,
         height: Option<u32>,
+        caption: Option<String>,
         card: ViewerInfoCardDto,
     },
     RedPacket {
@@ -959,10 +1082,35 @@ pub struct ResolveViewerImageInput {
     #[serde(default)]
     pub local_file_stem: Option<String>,
     #[serde(default)]
+    pub thumb_md5: Option<String>,
+    #[serde(default)]
+    pub record_data_id: Option<String>,
+    #[serde(default)]
     pub timestamp: Option<i64>,
     pub session_id: String,
     pub kind: ViewerImageKind,
     pub variant: ViewerImageVariant,
+}
+
+/// 将已缓存解码媒体安全另存为受控本地文件的入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveCachedMediaInput {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    pub cache_key: String,
+    #[serde(default)]
+    pub destination_path: Option<String>,
+    #[serde(default)]
+    pub suggested_file_name: Option<String>,
+}
+
+/// 安全另存为缓存媒体文件的执行结果 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SaveCachedMediaResult {
+    pub saved: bool,
+    pub cancelled: bool,
+    pub saved_path: Option<String>,
+    pub byte_len: u64,
 }
 
 /// 语音按需转 `WAV` 入参。
@@ -991,6 +1139,72 @@ pub struct ResolvedMediaDto {
     pub mime_type: Option<String>,
     pub cache_hit: bool,
     pub fallback_reason: Option<String>,
+}
+
+/// 视频按需解析与令牌注册入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveViewerVideoInput {
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+}
+
+/// 视频按需解析与流地址 DTO（仅返回 `chatfolio-media` 不透明令牌 URL 或回退缩略图 `cache_key`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedVideoDto {
+    pub status: String,
+    pub stream_url: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_size: Option<u64>,
+    pub thumb_cache_key: Option<String>,
+    pub thumb_mime_type: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// 本地文件附件探测与操作入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolveViewerAttachmentInput {
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+}
+
+/// 本地文件附件脱敏解析 DTO（含危险可执行扩展名拦截标志，绝不返回盘符绝对路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedAttachmentDto {
+    pub exists_locally: bool,
+    pub file_name: String,
+    pub relative_path: Option<String>,
+    pub file_size: Option<u64>,
+    pub extension: Option<String>,
+    pub can_direct_open: bool,
+    pub open_block_reason: Option<String>,
+}
+
+/// 本地附件桌面操作回执 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttachmentActionResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 将只读源目录内的本地文件附件流式另存为外部受控路径入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveViewerAttachmentInput {
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub suggested_file_name: Option<String>,
+    #[serde(default)]
+    pub destination_path: Option<String>,
 }
 
 /// 将 `core-db` 的 [`RichMessageRecord`] 转换为剥离 `aes_key` 的 [`ViewerMessageDto`]（模块内复用别名）。
@@ -1089,10 +1303,14 @@ fn map_parsed_content_to_dto(
             length_ms,
             voice_format,
             client_msg_id,
+            transcript,
         } => ViewerMessageContentDto::Voice {
             length_ms,
             voice_format,
             client_msg_id,
+            transcript: transcript
+                .as_deref()
+                .and_then(chatfolio_core_db::sanitize_voice_transcript),
         },
         ParsedContent::Video {
             md5,
@@ -1165,6 +1383,7 @@ fn map_parsed_content_to_dto(
             local_cache_key,
             width,
             height,
+            caption: None,
             card: card.into(),
         },
         ParsedContent::Card(card) => map_info_card_to_dto(card, raw_type, fallback_text),
@@ -1210,6 +1429,7 @@ fn map_info_card_to_dto(
             local_cache_key: None,
             width: None,
             height: None,
+            caption: None,
             card: dto,
         },
         CardCategory::Unknown => {
@@ -1259,12 +1479,56 @@ fn build_account_context_dto(handle: &SessionHandle) -> ViewerAccountContextDto 
         has_contact_db: inv.contact_db.is_some(),
         has_head_image_db: inv.head_image_db.is_some(),
         has_hardlink_db: inv.hardlink_db.is_some(),
+        has_emoticon_db: inv.emoticon_db.is_some(),
         has_media_shards: !inv.media_shards.is_empty(),
         has_v2_media_key: handle.verified_v2_key.is_some()
             || handle.has_vault_v2_key
             || handle.has_kvcomm_files,
+        has_emoticon_key: handle.verified_emoticon_key.is_some()
+            || handle.has_vault_emoticon_key
+            || handle.has_kvcomm_files,
         has_ffmpeg_configured: handle.ffmpeg_source != FfmpegSource::None,
         ffmpeg_source: handle.ffmpeg_source,
+    }
+}
+
+/// 利用账号只读 `emoticon.db` 为表情消息补充脱敏标题、宽高与包分组标识（按 `md5` 去重查询，失败静默降级）。
+pub(crate) fn enrich_viewer_messages_with_emoticon_db(
+    db: &AccountDb,
+    messages: &mut [ViewerMessageDto],
+) {
+    if db.inventory().emoticon_db.is_none() {
+        return;
+    }
+    let mut cache: HashMap<String, Option<EmoticonRecord>> = HashMap::new();
+    for msg in messages {
+        if let ViewerMessageContentDto::Emoji {
+            md5: Some(md5_hex),
+            product_id,
+            width,
+            height,
+            caption,
+            ..
+        } = &mut msg.content
+        {
+            let record_opt = cache
+                .entry(md5_hex.clone())
+                .or_insert_with(|| db.lookup_emoticon_by_md5(md5_hex).ok().flatten());
+            if let Some(rec) = record_opt.as_ref() {
+                if caption.is_none() {
+                    caption.clone_from(&rec.caption);
+                }
+                if width.is_none() {
+                    *width = rec.width;
+                }
+                if height.is_none() {
+                    *height = rec.height;
+                }
+                if product_id.is_none() {
+                    product_id.clone_from(&rec.product_id);
+                }
+            }
+        }
     }
 }
 
@@ -1391,11 +1655,12 @@ fn get_session_messages_in_handle(
         }
     }
 
-    let messages = page
+    let mut messages: Vec<ViewerMessageDto> = page
         .messages
         .into_iter()
         .map(map_rich_message_to_dto)
         .collect();
+    enrich_viewer_messages_with_emoticon_db(&handle.db, &mut messages);
 
     Ok(ViewerMessagePageDto {
         messages,
@@ -1530,17 +1795,20 @@ pub fn get_account_self_avatar_bytes_with_paths(
         ));
     }
 
-    let wxid = match read_vault_metadata_and_v2_key(&workspace_dir, clean_account_id) {
-        Ok((meta, opt_v2)) => {
-            drop(opt_v2);
-            let trimmed = meta.wxid.trim();
-            if trimmed.is_empty() {
-                extract_wxid_from_account_id(clean_account_id)
-            } else {
-                trimmed.to_owned()
-            }
+    let wxid = if let Ok((meta, media_keys)) =
+        read_vault_metadata_and_media_keys(&workspace_dir, clean_account_id)
+    {
+        drop(media_keys);
+        let trimmed = meta.wxid.trim();
+        if trimmed.is_empty() {
+            extract_wxid_from_account_id(clean_account_id)
+        } else {
+            trimmed.to_owned()
         }
-        Err(_) => extract_wxid_from_account_id(clean_account_id),
+    } else {
+        let (plain_wxid, _, _) =
+            crate::setup::resolve_fallback_plaintext_identity(&workspace_dir, clean_account_id);
+        plain_wxid.unwrap_or_else(|| extract_wxid_from_account_id(clean_account_id))
     };
 
     let Some(entry) = read_account_self_avatar(&db_dir, &wxid)? else {
@@ -1562,6 +1830,8 @@ struct ValidatedImageRequest<'a> {
     session_id: &'a str,
     md5: Option<String>,
     local_file_stem: Option<String>,
+    thumb_md5: Option<String>,
+    record_data_id: Option<String>,
     timestamp: Option<i64>,
     kind: ViewerImageKind,
     variant: ViewerImageVariant,
@@ -1594,10 +1864,16 @@ fn resolve_viewer_image_inner(
     let md5 = validate_optional_hex_identifier(input.md5.as_deref(), "MD5")?;
     let local_file_stem =
         validate_optional_hex_identifier(input.local_file_stem.as_deref(), "local_file_stem")?;
-    if md5.is_none() && local_file_stem.is_none() {
+    let thumb_md5 = validate_optional_hex_identifier(input.thumb_md5.as_deref(), "thumb_md5")?;
+    let record_data_id = validate_optional_record_data_id(input.record_data_id.as_deref())?;
+    if md5.is_none()
+        && local_file_stem.is_none()
+        && thumb_md5.is_none()
+        && record_data_id.is_none()
+    {
         return Err(AppError::invalid_argument(
-            "媒体 MD5 与 local_file_stem 不能同时为空。",
-            "请至少提供合法的十六进制 MD5 或 local_file_stem 标识。",
+            "媒体 MD5、local_file_stem、thumb_md5 与 record_data_id 不能同时为空。",
+            "请至少提供合法的十六进制 MD5、local_file_stem 或子媒体 record_data_id 标识。",
         ));
     }
     let session_id = validate_non_empty_identifier(&input.session_id, "session_id")?;
@@ -1610,6 +1886,8 @@ fn resolve_viewer_image_inner(
         session_id,
         md5,
         local_file_stem,
+        thumb_md5,
+        record_data_id,
         timestamp: input.timestamp,
         kind: input.kind,
         variant: input.variant,
@@ -1627,6 +1905,8 @@ fn resolve_viewer_image_in_handle(
         req.session_id,
         req.md5.as_deref(),
         req.local_file_stem.as_deref(),
+        req.thumb_md5.as_deref(),
+        req.record_data_id.as_deref(),
         req.timestamp,
         req.kind,
     )?;
@@ -1695,20 +1975,28 @@ fn not_found_image_dto(kind: ViewerImageKind) -> ResolvedMediaDto {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn locate_image_candidates(
     handle: &SessionHandle,
     session_id: &str,
     md5: Option<&str>,
     local_file_stem: Option<&str>,
+    thumb_md5: Option<&str>,
+    record_data_id: Option<&str>,
     timestamp: Option<i64>,
     kind: ViewerImageKind,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), AppError> {
     let mut thumb_path: Option<PathBuf> = None;
     let mut original_path: Option<PathBuf> = None;
 
-    if let Some(md5_hex) = md5 {
-        let hardlinks = handle.db.resolve_hardlinks_by_md5(md5_hex)?;
-        thumb_path = handle.db.probe_local_thumbnail_by_md5(md5_hex)?;
+    for probe_md5 in [md5, thumb_md5].into_iter().flatten() {
+        if original_path.is_some() && thumb_path.is_some() {
+            break;
+        }
+        let hardlinks = handle.db.resolve_hardlinks_by_md5(probe_md5)?;
+        if thumb_path.is_none() {
+            thumb_path = handle.db.probe_local_thumbnail_by_md5(probe_md5)?;
+        }
 
         for att in &hardlinks {
             if !att.exists_locally {
@@ -1717,7 +2005,7 @@ fn locate_image_candidates(
             let Some(path) = att.resolved_path.as_ref() else {
                 continue;
             };
-            if is_thumbnail_filename(&att.file_name) {
+            if is_thumbnail_filename(&att.file_name) || thumb_md5 == Some(probe_md5) {
                 if thumb_path.is_none() {
                     thumb_path = Some(path.clone());
                 }
@@ -1730,7 +2018,7 @@ fn locate_image_candidates(
     }
 
     if kind == ViewerImageKind::Image && (original_path.is_none() || thumb_path.is_none()) {
-        let mut stems: Vec<&str> = Vec::with_capacity(2);
+        let mut stems: Vec<&str> = Vec::with_capacity(3);
         if let Some(stem) = local_file_stem {
             stems.push(stem);
         }
@@ -1738,6 +2026,11 @@ fn locate_image_candidates(
             && !stems.contains(&md5_hex)
         {
             stems.push(md5_hex);
+        }
+        if let Some(tmd5) = thumb_md5
+            && !stems.contains(&tmd5)
+        {
+            stems.push(tmd5);
         }
         for stem in stems {
             if original_path.is_some() && thumb_path.is_some() {
@@ -1755,35 +2048,76 @@ fn locate_image_candidates(
         }
     }
 
+    if record_data_id.is_some() && (original_path.is_none() || thumb_path.is_none()) {
+        let (rec_orig, rec_thumb) = handle.db.probe_record_media_candidates(
+            session_id,
+            record_data_id,
+            md5,
+            thumb_md5,
+            timestamp,
+        )?;
+        if original_path.is_none() {
+            original_path = rec_orig;
+        }
+        if thumb_path.is_none() {
+            thumb_path = rec_thumb;
+        }
+    }
+
     if kind == ViewerImageKind::Emoji
         && (original_path.is_none() || thumb_path.is_none())
         && let Some(source_root) = handle.source_account_dir.as_deref()
     {
-        let mut keys: Vec<&str> = Vec::with_capacity(2);
-        if let Some(md5_hex) = md5 {
-            keys.push(md5_hex);
-        }
-        if let Some(stem) = local_file_stem
-            && !keys.contains(&stem)
-        {
-            keys.push(stem);
-        }
-        for emoji_key in keys {
-            if original_path.is_some() && thumb_path.is_some() {
-                break;
-            }
-            let (probed_orig, probed_thumb) =
-                probe_local_emoji_candidates(source_root, emoji_key, timestamp);
-            if original_path.is_none() {
-                original_path = probed_orig;
-            }
-            if thumb_path.is_none() {
-                thumb_path = probed_thumb;
-            }
-        }
+        probe_emoji_candidates_for_keys(
+            source_root,
+            md5,
+            local_file_stem,
+            thumb_md5,
+            timestamp,
+            &mut original_path,
+            &mut thumb_path,
+        );
     }
 
     Ok((original_path, thumb_path))
+}
+
+fn probe_emoji_candidates_for_keys(
+    source_root: &Path,
+    md5: Option<&str>,
+    local_file_stem: Option<&str>,
+    thumb_md5: Option<&str>,
+    timestamp: Option<i64>,
+    original_path: &mut Option<PathBuf>,
+    thumb_path: &mut Option<PathBuf>,
+) {
+    let mut keys: Vec<&str> = Vec::with_capacity(3);
+    if let Some(md5_hex) = md5 {
+        keys.push(md5_hex);
+    }
+    if let Some(stem) = local_file_stem
+        && !keys.contains(&stem)
+    {
+        keys.push(stem);
+    }
+    if let Some(tmd5) = thumb_md5
+        && !keys.contains(&tmd5)
+    {
+        keys.push(tmd5);
+    }
+    for emoji_key in keys {
+        if original_path.is_some() && thumb_path.is_some() {
+            break;
+        }
+        let (probed_orig, probed_thumb) =
+            probe_local_emoji_candidates(source_root, emoji_key, timestamp);
+        if original_path.is_none() {
+            *original_path = probed_orig;
+        }
+        if thumb_path.is_none() {
+            *thumb_path = probed_thumb;
+        }
+    }
 }
 
 fn decode_media_bytes_with_keys(
@@ -1881,11 +2215,8 @@ fn decode_image_file_into_dto(
         )
     })?;
 
-    let wxam_options = WxamDecodeOptions {
-        ffmpeg_path: handle.ffmpeg_path.clone(),
-        thumbnail_path: fallback_thumb.map(Path::to_path_buf),
-        output_format: WxamOutputFormat::Jpeg,
-    };
+    let wxam_options =
+        build_viewer_wxam_options(handle, kind, fallback_thumb.map(Path::to_path_buf));
 
     let (outcome, cache_hit) =
         decode_media_bytes_with_keys(state, handle, kind, &raw, &wxam_options)?;
@@ -1926,6 +2257,25 @@ fn decode_image_file_into_dto(
     }
 }
 
+fn build_viewer_wxam_options(
+    handle: &SessionHandle,
+    kind: ViewerImageKind,
+    thumbnail_path: Option<PathBuf>,
+) -> WxamDecodeOptions {
+    match kind {
+        ViewerImageKind::Emoji => {
+            WxamDecodeOptions::for_emoji(handle.ffmpeg_path.clone(), thumbnail_path)
+        }
+        ViewerImageKind::Image => WxamDecodeOptions {
+            ffmpeg_path: handle.ffmpeg_path.clone(),
+            thumbnail_path,
+            output_format: WxamOutputFormat::Jpeg,
+            animated_output_format: Some(WxamOutputFormat::Gif),
+            max_frames: Some(300),
+        },
+    }
+}
+
 /// 以 `thumbnail_path = None`（严格防递归）解码本地降级缩略图，同时保留 `fallback_thumbnail` 状态与原因。
 fn decode_fallback_thumbnail_file(
     state: &ViewerState,
@@ -1950,11 +2300,7 @@ fn decode_fallback_thumbnail_file(
         return fallback_none(reason);
     };
 
-    let no_recurse_opts = WxamDecodeOptions {
-        ffmpeg_path: handle.ffmpeg_path.clone(),
-        thumbnail_path: None,
-        output_format: WxamOutputFormat::Jpeg,
-    };
+    let no_recurse_opts = build_viewer_wxam_options(handle, kind, None);
 
     match decode_media_bytes_with_keys(state, handle, kind, &raw, &no_recurse_opts) {
         Ok((DecodeOutcome::Decoded { output_path, .. }, cache_hit)) => {
@@ -1982,9 +2328,15 @@ fn is_image_already_cached(
     wxam_options: &WxamDecodeOptions,
 ) -> bool {
     if raw.starts_with(WXAM_HEADER_PREFIX) {
-        return cache
-            .lookup_cached(raw_hash, wxam_options.output_format.extension())
-            .is_some();
+        let effective_fmt = effective_wxam_output_format(raw, wxam_options);
+        if cache
+            .lookup_cached(raw_hash, effective_fmt.extension())
+            .is_some()
+        {
+            return true;
+        }
+        return effective_fmt == WxamOutputFormat::Webp
+            && cache.lookup_cached(raw_hash, "gif").is_some();
     }
     if kind == ViewerImageKind::Emoji
         && let Some(fmt) = detect_plaintext_image_format(raw)
@@ -2016,9 +2368,20 @@ fn resolve_or_verify_session_emoticon_key(
         handle.source_account_dir.as_deref(),
         &handle.system_kvcomm_roots,
     );
-    let verified = resolve_and_verify_emoticon_key(
+    let mut offline_key_set: Option<KeySet> = None;
+    if let Ok((_, media_keys)) =
+        read_vault_metadata_and_media_keys(&handle.workspace_dir, &handle.account_id)
+        && let Some(offline_emoticon) = media_keys.emoticon_key
+    {
+        let mut ks = KeySet::new();
+        ks.emoticon_key = Some(offline_emoticon);
+        offline_key_set = Some(ks);
+    }
+
+    let (verified, _source) = resolve_and_verify_emoticon_key_with_fallback(
         kvcomm_dir.as_deref(),
         Some(&handle.wxid),
+        offline_key_set.as_ref(),
         sample_cipher,
     )?;
 
@@ -2042,8 +2405,9 @@ fn resolve_or_verify_session_v2_key(
         &handle.system_kvcomm_roots,
     );
     let mut offline_key_set: Option<KeySet> = None;
-    if let Ok((_, Some(offline_v2))) =
-        read_vault_metadata_and_v2_key(&handle.workspace_dir, &handle.account_id)
+    if let Ok((_, media_keys)) =
+        read_vault_metadata_and_media_keys(&handle.workspace_dir, &handle.account_id)
+        && let Some(offline_v2) = media_keys.v2_media_key
     {
         let mut ks = KeySet::new();
         ks.v2_media_key = Some(offline_v2);
@@ -2233,6 +2597,1075 @@ pub fn read_cached_media_bytes_with_paths(
     let (_read_guard, handle) = acquire_session_with_paths(paths, state, None, false)?;
     let (bytes, _mime) = handle.media_cache.read_cached_bytes(cache_key)?;
     Ok(bytes)
+}
+
+/// 将已缓存解码媒体安全另存为受控外部本地路径（使用默认全局配置路径）。
+pub fn save_cached_media_to_path(
+    state: &ViewerState,
+    input: &SaveCachedMediaInput,
+) -> Result<SaveCachedMediaResult, AppError> {
+    let paths = resolve_paths_or_err()?;
+    save_cached_media_to_path_with_paths(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 将账号 `media-cache/` 内已解码媒体原子另存为受控外部路径，
+/// 严格拒绝写入 `workspace`（含 `db/`、`vault.dpapi`、`fts.db`、`media-cache/`）、`xwechat_files` 等受保护目录。
+pub fn save_cached_media_to_path_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &SaveCachedMediaInput,
+    allow_system_kvcomm: bool,
+) -> Result<SaveCachedMediaResult, AppError> {
+    let account_override = match input.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            validate_account_id(id)?;
+            Some(id)
+        }
+        None => None,
+    };
+
+    let dest_raw = input
+        .destination_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::invalid_argument(
+                "未指定另存为目标文件路径。",
+                "请选择有效的本地保存路径。",
+            )
+        })?;
+    if dest_raw.contains('\0') {
+        return Err(AppError::invalid_argument(
+            "目标文件路径包含非法空字符。",
+            "请选择有效的本地保存路径。",
+        ));
+    }
+
+    let (_read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    if let Some(expected_id) = account_override
+        && handle.account_id != expected_id
+    {
+        return Err(AppError::invalid_argument(
+            "请求的账号标识与当前激活浏览账号不一致。",
+            "请先切换激活账号后再执行缓存媒体另存为。",
+        ));
+    }
+    let (bytes, _mime) = handle.media_cache.read_cached_bytes(&input.cache_key)?;
+
+    let protected_roots = collect_protected_roots(&handle);
+    let target = validate_safe_save_destination(Path::new(dest_raw), &protected_roots)?;
+    let parent = target.parent().ok_or_else(|| {
+        AppError::invalid_argument(
+            "目标保存路径缺少有效父目录。",
+            "请选择包含有效上级目录的保存路径。",
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
+        AppError::media_error(
+            format!("创建另存为目标目录失败: {err}"),
+            "请检查目标文件夹写入权限。",
+        )
+    })?;
+
+    write_saved_media_atomic(&target, &bytes)?;
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok(SaveCachedMediaResult {
+        saved: true,
+        cancelled: false,
+        saved_path: Some(target.to_string_lossy().into_owned()),
+        byte_len,
+    })
+}
+
+fn collect_protected_roots(handle: &SessionHandle) -> Vec<PathBuf> {
+    let mut protected_roots: Vec<PathBuf> = vec![handle.workspace_dir.clone()];
+    if let Some(src_dir) = handle.source_account_dir.as_ref() {
+        protected_roots.push(src_dir.clone());
+    }
+    if let Ok((meta, _)) =
+        read_vault_metadata_and_media_keys(&handle.workspace_dir, &handle.account_id)
+    {
+        let db_raw = meta.db_storage_dir.trim();
+        if !db_raw.is_empty() {
+            protected_roots.push(PathBuf::from(db_raw));
+        }
+        if let Some(xw_raw) = meta
+            .xwechat_files_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            protected_roots.push(PathBuf::from(xw_raw));
+        }
+    }
+    protected_roots
+}
+
+fn ensure_no_forbidden_wechat_segment(path: &Path) -> Result<(), AppError> {
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().trim().to_ascii_lowercase();
+            if lower == "xwechat_files" || lower == "db_storage" {
+                return Err(AppError::invalid_argument(
+                    "红线拦截：严禁将缓存媒体另存到 `xwechat_files` 或 `db_storage` 微信源数据目录内。",
+                    "请选择微信数据目录与工作区之外的独立目录（如桌面或下载目录）。",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_save_destination(
+    dest: &Path,
+    protected_roots: &[PathBuf],
+) -> Result<PathBuf, AppError> {
+    let raw_str = dest.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(AppError::invalid_argument(
+            "另存为目标路径不能为空或包含非法空字符。",
+            "请选择明确的本地绝对保存路径。",
+        ));
+    }
+    if trimmed.starts_with(r"\\.\")
+        || trimmed
+            .to_ascii_uppercase()
+            .starts_with(r"\\?\GLOBALROOT")
+    {
+        return Err(AppError::invalid_argument(
+            format!("另存为目标路径不允许使用 Win32 设备命名空间：{trimmed}"),
+            "请选择常规本地磁盘文件夹。",
+        ));
+    }
+    if !dest.is_absolute() {
+        return Err(AppError::invalid_argument(
+            "另存为目标路径必须为绝对路径。",
+            "请选择桌面或下载文件夹等完整绝对路径。",
+        ));
+    }
+    if dest
+        .components()
+        .any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == ".."))
+    {
+        return Err(AppError::invalid_argument(
+            "另存为目标路径不允许包含 `..` 路径穿越段。",
+            "请选择明确的目标文件夹与文件名。",
+        ));
+    }
+    ensure_no_forbidden_wechat_segment(dest)?;
+
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| {
+            AppError::invalid_argument(
+                "另存为目标路径缺少合法文件名。",
+                "请为保存文件指定有效文件名与扩展名。",
+            )
+        })?;
+    let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(AppError::invalid_argument(
+            "另存为目标路径必须包含明确目录。",
+            "请选择桌面或图片文件夹等独立输出目录。",
+        ));
+    };
+
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_argument(
+                "安全拦截：拒绝覆盖符号链接目标文件。",
+                "请选择普通实体文件或新文件名。",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(AppError::invalid_argument(
+                "另存为目标路径指向目录而非文件。",
+                "请在目录后补全保存文件名。",
+            ));
+        }
+    }
+
+    let resolved_dest = resolve_lexical_or_canonical_dest(parent, file_name)?;
+    ensure_no_forbidden_wechat_segment(&resolved_dest)?;
+    let norm_dest = normalize_compare_path(&resolved_dest);
+
+    for protected in protected_roots {
+        if protected.as_os_str().is_empty() {
+            continue;
+        }
+        let norm_prot = normalize_compare_path(protected);
+        if norm_dest == norm_prot || norm_dest.starts_with(&norm_prot) {
+            return Err(AppError::invalid_argument(
+                "红线拦截：严禁将缓存媒体另存到 workspace、db、vault.dpapi、fts.db 或 xwechat_files 受保护目录内。",
+                "请选择微信数据目录与工作区之外的独立目录（如桌面或下载目录）。",
+            ));
+        }
+    }
+
+    Ok(resolved_dest)
+}
+
+fn resolve_lexical_or_canonical_dest(parent: &Path, file_name: &str) -> Result<PathBuf, AppError> {
+    let mut probe = parent.to_path_buf();
+    let mut suffix_parts: Vec<String> = Vec::new();
+    while !probe.exists() {
+        if let Some(part) = probe.file_name().and_then(|s| s.to_str()) {
+            suffix_parts.push(part.to_owned());
+        }
+        let Some(next) = probe.parent() else {
+            break;
+        };
+        probe = next.to_path_buf();
+    }
+
+    if probe.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&probe)
+            && meta.file_type().is_symlink()
+        {
+            return Err(AppError::invalid_argument(
+                "安全拦截：拒绝通过符号链接目录写入文件。",
+                "请选择非符号链接的真实目标目录。",
+            ));
+        }
+        if let Ok(mut canonical_base) = fs::canonicalize(&probe) {
+            for part in suffix_parts.iter().rev() {
+                canonical_base.push(part);
+            }
+            canonical_base.push(file_name);
+            return Ok(canonical_base);
+        }
+    }
+
+    Ok(parent.join(file_name))
+}
+
+fn normalize_compare_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_cow = resolved.to_string_lossy();
+    let mut raw = if let Some(stripped) = raw_cow.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{stripped}")
+    } else if let Some(stripped) = raw_cow.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw_cow.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        raw = raw.replace('/', "\\").to_ascii_lowercase();
+    }
+    PathBuf::from(raw)
+}
+
+fn open_exclusive_save_temp_file(target: &Path) -> Result<(PathBuf, File), AppError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+
+    for _ in 0..64_u8 {
+        let seq = SAVE_MEDIA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".chatfolio_save_{pid}_{seq}_{nanos}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(AppError::media_error(
+                    format!("创建临时保存文件失败: {err}"),
+                    "请检查目标目录写入权限。",
+                ));
+            }
+        }
+    }
+
+    Err(AppError::media_error(
+        "分配唯一临时保存文件名失败。",
+        "请稍后重试另存为操作。",
+    ))
+}
+
+fn write_saved_media_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let (tmp_path, mut file) = open_exclusive_save_temp_file(target)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::media_error(
+            format!("写入临时保存文件失败: {err}"),
+            "请检查目标磁盘剩余空间与写入权限。",
+        ));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::media_error(
+            format!("落盘保存文件失败: {err}"),
+            "请检查目标文件是否被其他程序占用。",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_saved_file_streaming_atomic(src: &Path, target: &Path) -> Result<u64, AppError> {
+    let mut reader = File::open(src).map_err(|err| {
+        AppError::media_error(
+            format!("只读打开源附件文件失败: {err}"),
+            "请确认源文件未被其他程序独占或清理。",
+        )
+    })?;
+    let (tmp_path, mut tmp_file) = open_exclusive_save_temp_file(target)?;
+    let mut buf = vec![0_u8; 65_536];
+    let mut copied = 0_u64;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(err) = tmp_file.write_all(&buf[..n]) {
+                    drop(tmp_file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(AppError::media_error(
+                        format!("流式写入临时保存文件失败: {err}"),
+                        "请检查目标磁盘剩余空间与写入权限。",
+                    ));
+                }
+                copied = copied.saturating_add(u64::try_from(n).unwrap_or(0));
+            }
+            Err(err) => {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(AppError::media_error(
+                    format!("流式读取源附件文件失败: {err}"),
+                    "请检查源文件磁盘读取状态。",
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = tmp_file.sync_all() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::media_error(
+            format!("同步临时保存文件失败: {err}"),
+            "请检查目标磁盘写入权限。",
+        ));
+    }
+    drop(tmp_file);
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::media_error(
+            format!("落盘保存附件文件失败: {err}"),
+            "请检查目标文件是否被其他程序占用。",
+        ));
+    }
+    Ok(copied)
+}
+
+// ---------------------------------------------------------------------------
+// 4b. add-video-file 受控视频流协议（chatfolio-media://）与文件附件安全操作
+// ---------------------------------------------------------------------------
+
+const DANGEROUS_ATTACHMENT_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "psd1", "vbs", "vbe",
+    "js", "jse", "wsf", "wsh", "hta", "cpl", "msc", "lnk", "url", "reg", "inf", "jar", "appx",
+    "msix", "dll", "sys", "drv", "ocx", "chm", "iso", "img", "vhd", "vhdx", "scf", "library-ms",
+    "search-ms", "settingcontent-ms", "application", "svg", "html", "htm", "py", "pyw",
+];
+
+/// 按需探测本地视频原文件并注册一次性受控流令牌；若原片缺失则自动回退本地缩略图解码。
+pub fn resolve_viewer_video(
+    state: &ViewerState,
+    input: &ResolveViewerVideoInput,
+) -> Result<ResolvedVideoDto, AppError> {
+    let paths = resolve_paths_or_err()?;
+    resolve_viewer_video_with_paths(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 解析本地视频原片与流媒体令牌（或回退缩略图）。
+pub fn resolve_viewer_video_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerVideoInput,
+    allow_system_kvcomm: bool,
+) -> Result<ResolvedVideoDto, AppError> {
+    let clean_md5 = validate_optional_hex_identifier(input.md5.as_deref(), "MD5")?;
+    if clean_md5.is_none() {
+        return Err(AppError::invalid_argument(
+            "视频消息缺少合法 MD5 标识，无法探测本地视频文件。",
+            "请确认消息记录中包含有效的十六进制视频 MD5。",
+        ));
+    }
+    let (_read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    let (video_opt, mut thumb_opt) = handle
+        .db
+        .probe_local_video_candidates(clean_md5.as_deref(), input.timestamp)?;
+
+    if let Some(video_path) = video_opt
+        && let Ok(meta) = fs::symlink_metadata(&video_path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        let mime = infer_video_mime_type(&video_path);
+        let file_size = meta.len();
+        let token = state.register_video_stream_token(VideoStreamEntry {
+            account_id: handle.account_id.clone(),
+            file_path: video_path,
+            allowed_root: handle.source_account_dir.clone(),
+            mime_type: mime,
+        });
+        let stream_url = build_video_stream_url(&token);
+        return Ok(ResolvedVideoDto {
+            status: "stream_ready".to_owned(),
+            stream_url: Some(stream_url),
+            mime_type: Some(mime.to_owned()),
+            file_size: Some(file_size),
+            thumb_cache_key: None,
+            thumb_mime_type: None,
+            reason: None,
+        });
+    }
+
+    if thumb_opt.is_none()
+        && let Some(md5_hex) = clean_md5.as_deref()
+    {
+        thumb_opt = handle.db.probe_local_thumbnail_by_md5(md5_hex)?;
+    }
+
+    if let Some(thumb_path) = thumb_opt {
+        let _decode_permit = state.acquire_decode_permit();
+        let fallback = decode_fallback_thumbnail_file(
+            state,
+            &handle,
+            ViewerImageKind::Image,
+            &thumb_path,
+            "本地未找到视频源文件（可能已被微信清理），已降级展示本地缩略图。".to_owned(),
+        );
+        return Ok(ResolvedVideoDto {
+            status: "fallback_thumbnail".to_owned(),
+            stream_url: None,
+            mime_type: None,
+            file_size: None,
+            thumb_cache_key: fallback.cache_key,
+            thumb_mime_type: fallback.mime_type,
+            reason: fallback.fallback_reason,
+        });
+    }
+
+    Ok(ResolvedVideoDto {
+        status: "not_found".to_owned(),
+        stream_url: None,
+        mime_type: None,
+        file_size: None,
+        thumb_cache_key: None,
+        thumb_mime_type: None,
+        reason: Some("本地未找到该视频文件与缩略图（纯离线只读，不请求远端视频）。".to_owned()),
+    })
+}
+
+fn build_video_stream_url(token: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("http://chatfolio-media.localhost/video/{token}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("chatfolio-media://localhost/video/{token}")
+    }
+}
+
+fn infer_video_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        _ => "video/mp4",
+    }
+}
+
+/// 处理自定义 `chatfolio-media://` 视频流协议请求（强制校验令牌、读守卫与有界 HTTP `Range` 分片）。
+pub fn handle_video_protocol_request(
+    state: &ViewerState,
+    req: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Method, StatusCode, header};
+
+    let method = req.method();
+    if method != Method::GET && method != Method::HEAD {
+        return build_video_status_response(StatusCode::METHOD_NOT_ALLOWED, None);
+    }
+
+    let raw_path = req.uri().path();
+    let trimmed = raw_path.split('?').next().unwrap_or(raw_path);
+    let Some(token) = trimmed.strip_prefix("/video/") else {
+        return build_video_status_response(StatusCode::NOT_FOUND, None);
+    };
+    if token.len() != 32 || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return build_video_status_response(StatusCode::BAD_REQUEST, None);
+    }
+
+    let Some(entry) = state.lookup_video_stream_token(token) else {
+        return build_video_status_response(StatusCode::NOT_FOUND, None);
+    };
+
+    let Some(_read_guard) = state.try_acquire_read_guard(&entry.account_id) else {
+        return build_video_status_response(StatusCode::SERVICE_UNAVAILABLE, None);
+    };
+
+    let Ok(meta) = fs::symlink_metadata(&entry.file_path) else {
+        return build_video_status_response(StatusCode::NOT_FOUND, None);
+    };
+    let file_size = meta.len();
+    if meta.file_type().is_symlink() || !meta.is_file() || file_size == 0 {
+        return build_video_status_response(StatusCode::NOT_FOUND, None);
+    }
+    if let Some(root) = entry.allowed_root.as_deref() {
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            return build_video_status_response(StatusCode::NOT_FOUND, None);
+        };
+        let Ok(canon_file) = fs::canonicalize(&entry.file_path) else {
+            return build_video_status_response(StatusCode::NOT_FOUND, None);
+        };
+        if !canon_file.starts_with(&canon_root) {
+            return build_video_status_response(StatusCode::FORBIDDEN, None);
+        }
+    }
+
+    let is_head = method == Method::HEAD;
+    if let Some(range_val) = req.headers().get(header::RANGE) {
+        let Ok(range_str) = range_val.to_str() else {
+            return build_video_status_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Some(format!("bytes */{file_size}")),
+            );
+        };
+        let Ok(Some((start, raw_end))) = parse_single_byte_range(range_str, file_size) else {
+            return build_video_status_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Some(format!("bytes */{file_size}")),
+            );
+        };
+        let max_end = start
+            .saturating_add(VIDEO_STREAM_MAX_CHUNK_BYTES.saturating_sub(1))
+            .min(file_size - 1);
+        let end = raw_end.min(max_end);
+        let chunk_len = end.saturating_sub(start).saturating_add(1);
+        let body = if is_head {
+            Vec::new()
+        } else {
+            let Ok(bytes) = read_file_slice(&entry.file_path, start, chunk_len) else {
+                return build_video_status_response(StatusCode::NOT_FOUND, None);
+            };
+            bytes
+        };
+        return build_video_data_response(
+            StatusCode::PARTIAL_CONTENT,
+            entry.mime_type,
+            body,
+            Some(format!("bytes {start}-{end}/{file_size}")),
+            chunk_len,
+        );
+    }
+
+    if is_head || file_size <= VIDEO_FULL_GET_MAX_BYTES {
+        let body = if is_head {
+            Vec::new()
+        } else {
+            let Ok(bytes) = read_file_slice(&entry.file_path, 0, file_size) else {
+                return build_video_status_response(StatusCode::NOT_FOUND, None);
+            };
+            bytes
+        };
+        return build_video_data_response(
+            StatusCode::OK,
+            entry.mime_type,
+            body,
+            None,
+            file_size,
+        );
+    }
+
+    build_video_status_response(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        Some(format!("bytes */{file_size}")),
+    )
+}
+
+fn parse_single_byte_range(header_val: &str, file_size: u64) -> Result<Option<(u64, u64)>, ()> {
+    if file_size == 0 {
+        return Err(());
+    }
+    let trimmed = header_val.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return Err(());
+    };
+    if spec.contains(',') {
+        return Err(());
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return Err(());
+    };
+    let start_str = start_raw.trim();
+    let end_str = end_raw.trim();
+
+    if start_str.is_empty() {
+        let suffix_len = end_str.parse::<u64>().map_err(|_| ())?;
+        if suffix_len == 0 {
+            return Err(());
+        }
+        let start = file_size.saturating_sub(suffix_len);
+        return Ok(Some((start, file_size - 1)));
+    }
+
+    let start = start_str.parse::<u64>().map_err(|_| ())?;
+    if start >= file_size {
+        return Err(());
+    }
+    let end = if end_str.is_empty() {
+        file_size - 1
+    } else {
+        let parsed_end = end_str.parse::<u64>().map_err(|_| ())?;
+        if parsed_end < start {
+            return Err(());
+        }
+        parsed_end.min(file_size - 1)
+    };
+    Ok(Some((start, end)))
+}
+
+fn read_file_slice(path: &Path, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let target_len = usize::try_from(len).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidInput, "video chunk length exceeds platform usize")
+    })?;
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0_u8; target_len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn build_video_status_response(
+    status: tauri::http::StatusCode,
+    content_range: Option<String>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Response, header};
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    builder.body(Vec::new()).unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn build_video_data_response(
+    status: tauri::http::StatusCode,
+    mime_type: &str,
+    body: Vec<u8>,
+    content_range: Option<String>,
+    content_len: u64,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Response, header};
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, content_len.to_string());
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    builder.body(body).unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+/// 探测当前账号只读源目录内的文件附件元信息与安全可打开状态（绝不返回盘符绝对路径）。
+pub fn resolve_viewer_attachment(
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+) -> Result<ResolvedAttachmentDto, AppError> {
+    let paths = resolve_paths_or_err()?;
+    resolve_viewer_attachment_with_paths(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 探测当前账号只读源目录内的文件附件元信息与可执行扩展名拦截状态。
+pub fn resolve_viewer_attachment_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+    allow_system_kvcomm: bool,
+) -> Result<ResolvedAttachmentDto, AppError> {
+    let (_read_guard, handle, probed_opt, display_name) =
+        locate_viewer_attachment_file(paths, state, input, allow_system_kvcomm)?;
+
+    let Some(file_path) = probed_opt else {
+        let (_, _, _) = check_attachment_open_safety(Path::new(&display_name), &display_name);
+        return Ok(ResolvedAttachmentDto {
+            exists_locally: false,
+            file_name: display_name,
+            relative_path: None,
+            file_size: None,
+            extension: None,
+            can_direct_open: false,
+            open_block_reason: Some("本地未找到该文件附件（纯离线只读，不联网下载）。".to_owned()),
+        });
+    };
+
+    let rel_path = compute_sanitized_relative_path(handle.source_account_dir.as_deref(), &file_path);
+    let file_size = fs::metadata(&file_path).ok().map(|m| m.len());
+    let (ext, can_direct_open, open_block_reason) =
+        check_attachment_open_safety(&file_path, &display_name);
+
+    Ok(ResolvedAttachmentDto {
+        exists_locally: true,
+        file_name: display_name,
+        relative_path: rel_path,
+        file_size,
+        extension: ext,
+        can_direct_open,
+        open_block_reason,
+    })
+}
+
+/// 在系统资源管理器中选中定位本地只读文件附件所在位置（不触发执行）。
+pub fn reveal_viewer_attachment(
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+) -> Result<AttachmentActionResult, AppError> {
+    let paths = resolve_paths_or_err()?;
+    reveal_viewer_attachment_with_paths(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 在系统资源管理器中定位文件附件。
+pub fn reveal_viewer_attachment_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+    allow_system_kvcomm: bool,
+) -> Result<AttachmentActionResult, AppError> {
+    let (_read_guard, _handle, probed_opt, display_name) =
+        locate_viewer_attachment_file(paths, state, input, allow_system_kvcomm)?;
+    let Some(file_path) = probed_opt else {
+        return Err(AppError::media_not_found(
+            format!("本地未找到文件附件 `{display_name}`。"),
+            "ChatFolio 坚持纯离线只读原则，无法自动下载缺失附件。",
+        ));
+    };
+
+    let clean_path = prepare_clean_shell_path(&file_path)?;
+    spawn_explorer_reveal(&clean_path)?;
+    Ok(AttachmentActionResult {
+        ok: true,
+        message: format!("已在系统文件管理器中定位：{display_name}"),
+    })
+}
+
+/// 经危险可执行扩展名黑名单二次校验后，使用系统默认查看程序安全打开只读文件附件（禁用 `cmd /C start`）。
+pub fn open_viewer_attachment(
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+) -> Result<AttachmentActionResult, AppError> {
+    let paths = resolve_paths_or_err()?;
+    open_viewer_attachment_with_paths(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 对附件执行黑名单校验并按条件交由系统打开。
+pub fn open_viewer_attachment_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+    allow_system_kvcomm: bool,
+) -> Result<AttachmentActionResult, AppError> {
+    let (_read_guard, _handle, probed_opt, display_name) =
+        locate_viewer_attachment_file(paths, state, input, allow_system_kvcomm)?;
+    let Some(file_path) = probed_opt else {
+        return Err(AppError::media_not_found(
+            format!("本地未找到文件附件 `{display_name}`。"),
+            "ChatFolio 坚持纯离线只读原则，无法自动下载缺失附件。",
+        ));
+    };
+
+    let (_, can_open, block_reason) = check_attachment_open_safety(&file_path, &display_name);
+    if !can_open {
+        return Err(AppError::invalid_argument(
+            block_reason.unwrap_or_else(|| "安全策略拦截：该文件类型禁止直接运行或打开。".to_owned()),
+            "为防止执行潜在恶意脚本或二进制程序，请改用「在资源管理器中定位」或「另存副本」查看。",
+        ));
+    }
+
+    let clean_path = prepare_clean_shell_path(&file_path)?;
+    spawn_safe_default_open(&clean_path)?;
+    Ok(AttachmentActionResult {
+        ok: true,
+        message: format!("已交由系统默认程序打开：{display_name}"),
+    })
+}
+
+/// 将只读源目录内的文件附件流式原子另存到 `xwechat_files` 与 `workspace` 之外的受控目标路径。
+pub fn save_viewer_attachment_to_path(
+    state: &ViewerState,
+    input: &SaveViewerAttachmentInput,
+) -> Result<SaveCachedMediaResult, AppError> {
+    let paths = resolve_paths_or_err()?;
+    save_viewer_attachment_to_path_with_paths(&paths, state, input, true)
+}
+
+/// 使用指定 [`ConfigPaths`] 流式原子另存文件附件副本到安全外部路径。
+pub fn save_viewer_attachment_to_path_with_paths(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &SaveViewerAttachmentInput,
+    allow_system_kvcomm: bool,
+) -> Result<SaveCachedMediaResult, AppError> {
+    let dest_raw = input
+        .destination_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::invalid_argument(
+                "未指定附件另存为目标路径。",
+                "请选择有效的本地保存路径。",
+            )
+        })?;
+    if dest_raw.contains('\0') {
+        return Err(AppError::invalid_argument(
+            "目标文件路径包含非法空字符。",
+            "请选择有效的本地保存路径。",
+        ));
+    }
+
+    let probe_input = ResolveViewerAttachmentInput {
+        md5: input.md5.clone(),
+        file_name: input.file_name.clone(),
+        timestamp: input.timestamp,
+    };
+    let (_read_guard, handle, probed_opt, display_name) =
+        locate_viewer_attachment_file(paths, state, &probe_input, allow_system_kvcomm)?;
+    let Some(src_path) = probed_opt else {
+        return Err(AppError::media_not_found(
+            format!("本地未找到文件附件 `{display_name}`。"),
+            "ChatFolio 坚持纯离线只读原则，无法另存缺失附件。",
+        ));
+    };
+
+    let protected_roots = collect_protected_roots(&handle);
+    let target = validate_safe_save_destination(Path::new(dest_raw), &protected_roots)?;
+    let parent = target.parent().ok_or_else(|| {
+        AppError::invalid_argument(
+            "目标保存路径缺少有效父目录。",
+            "请选择包含有效上级目录的保存路径。",
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
+        AppError::media_error(
+            format!("创建另存为目标目录失败: {err}"),
+            "请检查目标文件夹写入权限。",
+        )
+    })?;
+
+    let byte_len = copy_saved_file_streaming_atomic(&src_path, &target)?;
+    Ok(SaveCachedMediaResult {
+        saved: true,
+        cancelled: false,
+        saved_path: Some(target.to_string_lossy().into_owned()),
+        byte_len,
+    })
+}
+
+fn locate_viewer_attachment_file(
+    paths: &ConfigPaths,
+    state: &ViewerState,
+    input: &ResolveViewerAttachmentInput,
+    allow_system_kvcomm: bool,
+) -> Result<(AccountReadGuard, SessionHandle, Option<PathBuf>, String), AppError> {
+    let clean_md5 = validate_optional_hex_identifier(input.md5.as_deref(), "MD5")?;
+    let raw_name = input
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if clean_md5.is_none() && raw_name.is_none() {
+        return Err(AppError::invalid_argument(
+            "文件附件的 MD5 与文件名不能同时为空。",
+            "请至少提供有效的文件 MD5 或原始文件名。",
+        ));
+    }
+
+    let (read_guard, handle) =
+        acquire_session_with_paths(paths, state, None, allow_system_kvcomm)?;
+    let probed = handle.db.probe_local_file_attachment(
+        clean_md5.as_deref(),
+        raw_name,
+        input.timestamp,
+    )?;
+
+    let display_name = raw_name
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            probed
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "未命名附件".to_owned());
+
+    Ok((read_guard, handle, probed, display_name))
+}
+
+fn compute_sanitized_relative_path(
+    source_root: Option<&Path>,
+    resolved_file: &Path,
+) -> Option<String> {
+    let root = source_root?;
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_file = fs::canonicalize(resolved_file).unwrap_or_else(|_| resolved_file.to_path_buf());
+    let rel = canon_file.strip_prefix(&canon_root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn check_attachment_open_safety(
+    file_path: &Path,
+    display_name: &str,
+) -> (Option<String>, bool, Option<String>) {
+    let path_ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let name_ext = Path::new(display_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let primary_ext = path_ext.clone().or_else(|| name_ext.clone());
+    for candidate in [path_ext.as_deref(), name_ext.as_deref()].into_iter().flatten() {
+        if DANGEROUS_ATTACHMENT_EXTENSIONS.contains(&candidate) {
+            return (
+                primary_ext,
+                false,
+                Some(format!(
+                    "安全拦截：可执行/脚本高风险扩展名 `.{candidate}` 禁止从应用内直接打开。"
+                )),
+            );
+        }
+    }
+
+    if let Some(ext) = primary_ext {
+        (Some(ext), true, None)
+    } else {
+        (
+            None,
+            false,
+            Some("安全拦截：无扩展名的未知附件文件禁止从应用内直接打开。".to_owned()),
+        )
+    }
+}
+
+fn prepare_clean_shell_path(path: &Path) -> Result<PathBuf, AppError> {
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        AppError::media_not_found(
+            format!("规范化目标路径失败: {err}"),
+            "请确认本地附件文件真实存在且未被移除。",
+        )
+    })?;
+    let raw_cow = canonical.to_string_lossy();
+    let clean_str = if let Some(rest) = raw_cow.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw_cow.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw_cow.into_owned()
+    };
+    if clean_str.contains(['"', '\0', '\r', '\n']) {
+        return Err(AppError::invalid_argument(
+            "安全拦截：目标路径包含非法引号或控制字符。",
+            "请改用「另存副本」将附件保存到标准文件夹后打开。",
+        ));
+    }
+    Ok(PathBuf::from(clean_str))
+}
+
+#[cfg(windows)]
+fn spawn_explorer_reveal(clean_path: &Path) -> Result<(), AppError> {
+    use std::os::windows::process::CommandExt as _;
+
+    let path_str = clean_path.to_string_lossy();
+    let mut cmd = Command::new("explorer.exe");
+    cmd.raw_arg(format!("/select,\"{path_str}\""));
+    cmd.spawn().map(|_| ()).map_err(|err| {
+        AppError::media_error(
+            format!("拉起系统资源管理器失败: {err}"),
+            "请检查 Windows 资源管理器状态或改用另存副本。",
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_explorer_reveal(clean_path: &Path) -> Result<(), AppError> {
+    let parent = clean_path.parent().unwrap_or(clean_path);
+    Command::new("xdg-open")
+        .arg(parent)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| {
+            AppError::media_error(
+                format!("打开所在目录失败: {err}"),
+                "请检查桌面环境文件管理器。",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn spawn_safe_default_open(clean_path: &Path) -> Result<(), AppError> {
+    Command::new("explorer.exe")
+        .arg(clean_path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| {
+            AppError::media_error(
+                format!("调起系统默认查看程序失败: {err}"),
+                "请改用「在资源管理器中定位」或「另存副本」。",
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn spawn_safe_default_open(clean_path: &Path) -> Result<(), AppError> {
+    Command::new("xdg-open")
+        .arg(clean_path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| {
+            AppError::media_error(
+                format!("调起默认打开程序失败: {err}"),
+                "请改用「在资源管理器中定位」或「另存副本」。",
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -2428,30 +3861,41 @@ fn open_viewer_session(
         return Err(AppError::decrypted_db_missing());
     }
 
-    let (vault_meta, has_vault_v2_key) =
-        match read_vault_metadata_and_v2_key(workspace_dir, account_id) {
-            Ok((meta, opt_v2)) => {
-                let has_v2 = opt_v2.is_some();
-                drop(opt_v2);
-                (Some(meta), has_v2)
+    let (vault_meta, has_vault_v2_key, has_vault_emoticon_key) =
+        match read_vault_metadata_and_media_keys(workspace_dir, account_id) {
+            Ok((meta, media_keys)) => {
+                let has_v2 = media_keys.v2_media_key.is_some();
+                let has_em = media_keys.emoticon_key.is_some();
+                drop(media_keys);
+                (Some(meta), has_v2, has_em)
             }
-            Err(_) => (None, false),
+            Err(_) => (None, false, false),
         };
+
+    let (plain_wxid, plain_src_dir, _) = if vault_meta.is_none() {
+        crate::setup::resolve_fallback_plaintext_identity(workspace_dir, account_id)
+    } else {
+        (None, None, false)
+    };
 
     let wxid = vault_meta
         .as_ref()
         .map(|m| m.wxid.trim())
         .filter(|s| !s.is_empty())
         .map_or_else(
-            || extract_wxid_from_account_id(account_id),
+            || {
+                plain_wxid.unwrap_or_else(|| extract_wxid_from_account_id(account_id))
+            },
             ToOwned::to_owned,
         );
 
-    let source_account_dir = source_account_dir_override.or_else(|| {
-        vault_meta
-            .as_ref()
-            .and_then(|meta| resolve_source_account_dir_from_vault(meta, account_id))
-    });
+    let source_account_dir = source_account_dir_override
+        .or_else(|| {
+            vault_meta
+                .as_ref()
+                .and_then(|meta| resolve_source_account_dir_from_vault(meta, account_id))
+        })
+        .or(plain_src_dir);
 
     let has_kvcomm_files = find_candidate_kvcomm_dir_with_roots(
         source_account_dir.as_deref(),
@@ -2473,7 +3917,8 @@ fn open_viewer_session(
         || !inv.message_shards.is_empty()
         || !inv.media_shards.is_empty()
         || inv.head_image_db.is_some()
-        || inv.hardlink_db.is_some();
+        || inv.hardlink_db.is_some()
+        || inv.emoticon_db.is_some();
     if !has_any_db {
         db.close_connections();
         return Err(AppError::decrypted_db_missing());
@@ -2494,6 +3939,7 @@ fn open_viewer_session(
         verified_v2_key: None,
         verified_emoticon_key: None,
         has_vault_v2_key,
+        has_vault_emoticon_key,
         has_kvcomm_files,
     })
 }
@@ -2696,6 +4142,26 @@ fn validate_optional_hex_identifier(
         ));
     }
     Ok(Some(lower))
+}
+
+fn validate_optional_record_data_id(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.len() > 64
+        || trimmed.contains("..")
+        || lower.contains("://")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(AppError::invalid_argument(
+            "合并转发子媒体 record_data_id 格式非法。",
+            "仅允许 64 位以内的字母、数字、`_- .` 安全标识，禁止路径穿越符。",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn is_thumbnail_filename(file_name: &str) -> bool {
@@ -3568,6 +5034,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(synth.existing_image_md5.clone()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -3597,6 +5065,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(synth.existing_image_md5.clone()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -3626,6 +5096,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(synth.existing_image_md5.clone()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -3649,6 +5121,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(synth.existing_image_md5.clone()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -3675,6 +5149,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some("eeee4444eeee4444eeee4444eeee4444".to_owned()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Emoji,
@@ -3800,6 +5276,7 @@ mod tests {
                     length_ms: Some(2500),
                     voice_format: Some(4),
                     client_msg_id: Some("c1".to_owned()),
+                    transcript: Some("合成语音转写".to_owned()),
                 },
             ),
             (
@@ -3857,6 +5334,7 @@ mod tests {
                     local_cache_key: None,
                     width: Some(120),
                     height: Some(120),
+                    caption: None,
                     card: dummy_card(ViewerInfoCardCategory::Emoji),
                 },
             ),
@@ -3988,6 +5466,7 @@ mod tests {
                     key_mode: "passphrase".to_owned(),
                     offline_v2_key_hex: None,
                     offline_v2_xor_hex: None,
+                    offline_emoticon_key_hex: None,
                 },
             ),
             "导入密钥",
@@ -4177,6 +5656,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some("   ".to_owned()),
                     local_file_stem: Some(stem.to_owned()),
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: Some(1_764_316_850),
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -4205,6 +5686,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(String::new()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -4223,6 +5706,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: None,
                     local_file_stem: Some("../evil_stem".to_owned()),
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id,
                     kind: ViewerImageKind::Image,
@@ -4304,6 +5789,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(target_md5.to_owned()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Image,
@@ -4332,6 +5819,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(target_md5.to_owned()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id,
                     kind: ViewerImageKind::Image,
@@ -4694,6 +6183,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(md5.to_owned()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp,
                     session_id: session_id.to_owned(),
                     kind: ViewerImageKind::Emoji,
@@ -4878,6 +6369,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some(md5_nov.to_owned()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: Some(1_764_319_000),
                     session_id: synth.direct_session_id.clone(),
                     kind: ViewerImageKind::Emoji,
@@ -5094,6 +6587,8 @@ mod tests {
                 &ResolveViewerImageInput {
                     md5: Some("../secret".to_owned()),
                     local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: None,
                     timestamp: None,
                     session_id: synth.direct_session_id,
                     kind: ViewerImageKind::Emoji,
@@ -5271,5 +6766,709 @@ mod tests {
         must_ok(handle.join(), "等待失效线程结束");
         assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!viewer.has_cached_session());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn offline_emoticon_key_fallback_and_safe_save_cached_media_as() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace = temp.path().join("workspace");
+        let scratch = temp.path().join("_em_vault_scratch");
+        must_ok(fs::create_dir_all(&scratch), "mkdir vault scratch");
+
+        let key = must_ok(KeyHex::from_passphrase_hex(SYNTHETIC_HEX_A), "parse master key");
+        let enc_db = synth.source_account_dir.join("db_storage").join("contact.db");
+        must_ok(
+            write_synthetic_encrypted_db(
+                &scratch,
+                &enc_db,
+                &key,
+                [0x35_u8; SALT_SIZE],
+                &["CREATE TABLE contact(username TEXT PRIMARY KEY);"],
+            ),
+            "write encrypted contact.db",
+        );
+
+        let em_key_bytes = [0x42_u8; 16];
+        let mut ks = KeySet::with_master_key(key);
+        ks.emoticon_key = Some(chatfolio_core_crypto::OfflineEmoticonKey::from_raw(
+            em_key_bytes,
+        ));
+        let meta = VaultMetadata::new(
+            &synth.account_id,
+            &synth.wxid,
+            AccountSourceKind::OfflineDirectory,
+            synth
+                .source_account_dir
+                .join("db_storage")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .with_xwechat_files_dir(synth.source_account_dir.to_string_lossy().as_ref());
+        must_ok(save_verified_vault(&workspace, &meta, &ks, &[]), "save vault");
+
+        // 无 kvcomm 目录时，应通过 vault.dpapi 离线 emoticon_key 兜底解码并经样本魔数头校验
+        let em_md5 = "cc33dd44ee5500112233445566778899";
+        let persist_dir = synth
+            .source_account_dir
+            .join("business")
+            .join("emoticon")
+            .join("Persist")
+            .join("cc");
+        must_ok(fs::create_dir_all(&persist_dir), "mkdir persist");
+        let gif_plain = synthetic_gif_bytes();
+        let gif_cipher = aes128_cbc_encrypt_pkcs7(&em_key_bytes, &gif_plain);
+        must_ok(fs::write(persist_dir.join(em_md5), &gif_cipher), "write encrypted emoji");
+
+        let state = ViewerState::default();
+        let ctx = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "获取浏览上下文",
+        );
+        assert!(ctx.has_emoticon_key);
+
+        let resolved = resolve_emoji_for_test(
+            &paths,
+            &state,
+            &synth.direct_session_id,
+            em_md5,
+            None,
+            ViewerImageVariant::Original,
+            "无 kvcomm 时离线 emoticon_key 兜底解码",
+        );
+        assert_eq!(resolved.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(resolved.mime_type.as_deref(), Some("image/gif"));
+        let cache_key = resolved
+            .cache_key
+            .clone()
+            .unwrap_or_else(|| panic!("应返回表情 cache_key"));
+
+        // 另存为到安全外部路径应成功原子落盘
+        let safe_export_file = temp.path().join("user_exports").join("sticker.gif");
+        let save_res = must_ok(
+            save_cached_media_to_path_with_paths(
+                &paths,
+                &state,
+                &SaveCachedMediaInput {
+                    account_id: Some(synth.account_id.clone()),
+                    cache_key: cache_key.clone(),
+                    destination_path: Some(safe_export_file.to_string_lossy().into_owned()),
+                    suggested_file_name: None,
+                },
+                false,
+            ),
+            "安全外部路径另存为应成功",
+        );
+        assert!(save_res.saved);
+        assert!(!save_res.cancelled);
+        assert_eq!(
+            must_ok(fs::read(&safe_export_file), "读取另存为文件"),
+            gif_plain
+        );
+
+        // 红线拦截：禁止保存到 workspace（含 db/、vault.dpapi、fts.db）与 xwechat_files
+        let forbidden_targets = [
+            workspace.join("config.json"),
+            workspace
+                .join("accounts")
+                .join(&synth.account_id)
+                .join("db")
+                .join("hijack.gif"),
+            workspace
+                .join("accounts")
+                .join(&synth.account_id)
+                .join("vault.dpapi"),
+            workspace
+                .join("accounts")
+                .join(&synth.account_id)
+                .join("fts.db"),
+            synth.source_account_dir.join("msg").join("hijack.gif"),
+        ];
+        for bad_dest in forbidden_targets {
+            let err = must_err(
+                save_cached_media_to_path_with_paths(
+                    &paths,
+                    &state,
+                    &SaveCachedMediaInput {
+                        account_id: None,
+                        cache_key: cache_key.clone(),
+                        destination_path: Some(bad_dest.to_string_lossy().into_owned()),
+                        suggested_file_name: None,
+                    },
+                    false,
+                ),
+                &format!("受保护路径 `{}` 必须被拦截", bad_dest.display()),
+            );
+            assert_eq!(err.code, "INVALID_ARGUMENT");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rec_submedia_probe_and_emoticon_db_enrichment_work_end_to_end() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace = temp.path().join("workspace");
+        save_vault_for_synthetic_account(&workspace, &synth, None);
+
+        // 1. 构造只读 emoticon.db 与 message_0.db 中的一条无 productid 表情（应由 emoticon.db 回填标题与宽高）
+        let em_md5 = "11112222333344445555666677778888";
+        let emoticon_sql = format!(
+            "CREATE TABLE kNonStoreEmoticonTable (md5 TEXT PRIMARY KEY, caption TEXT, width INTEGER, height INTEGER, product_id TEXT, cdn_url TEXT, aes_key TEXT);
+             INSERT INTO kNonStoreEmoticonTable VALUES ('{em_md5}', '开心转圈', 180, 180, 'com.synthetic.emote', 'https://example.invalid/cdn', 'SECRET_KEY');"
+        );
+        let em_scratch = temp.path().join("_em_db_scratch");
+        must_ok(fs::create_dir_all(&em_scratch), "mkdir em scratch");
+        let em_db_bytes = must_ok(
+            build_plaintext_sqlite_with_reserve(&em_scratch, "emoticon.db", &[&emoticon_sql]),
+            "build emoticon.db",
+        );
+        must_ok(
+            fs::write(
+                workspace
+                    .join("accounts")
+                    .join(&synth.account_id)
+                    .join("db")
+                    .join("emoticon.db"),
+                em_db_bytes,
+            ),
+            "write emoticon.db into workspace",
+        );
+
+        // 写入该 MD5 的 synthetic emoji 消息进 synthetic message_0.db（如果尚不存在，仅通过 Rec 测试验证 emoticon.db flag 与 lookup）
+        let rec_dir = synth
+            .source_account_dir
+            .join("msg")
+            .join("attach")
+            .join(format!("{:032x}", 0_u128));
+        // 计算精确 session_id MD5 路径：直接借助 AccountDb::probe_record_media_candidates 验证或通过 attach/<sess_md5>/2026-11/Rec
+        let sess_digest = test_md5_digest(synth.direct_session_id.as_bytes());
+        let mut sess_hex = String::with_capacity(32);
+        for b in sess_digest {
+            use core::fmt::Write as _;
+            let _ = write!(sess_hex, "{b:02x}");
+        }
+        let _ = rec_dir;
+        let real_rec_dir = synth
+            .source_account_dir
+            .join("msg")
+            .join("attach")
+            .join(sess_hex)
+            .join("2026-11")
+            .join("Rec");
+        must_ok(fs::create_dir_all(&real_rec_dir), "mkdir Rec dir");
+        let png_bytes = synthetic_png_bytes();
+        let v1_rec: Vec<u8> = png_bytes.iter().map(|&b| b ^ 0x41).collect();
+        must_ok(
+            fs::write(real_rec_dir.join("rec_item_99.dat"), v1_rec),
+            "write Rec submedia file",
+        );
+
+        let state = ViewerState::default();
+        let ctx = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state),
+            "获取含 emoticon.db 上下文",
+        );
+        assert!(ctx.has_emoticon_db);
+
+        // 通过 record_data_id 解析 Rec 子目录合并转发图片
+        let rec_res = must_ok(
+            resolve_viewer_image_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerImageInput {
+                    md5: None,
+                    local_file_stem: None,
+                    thumb_md5: None,
+                    record_data_id: Some("rec_item_99".to_owned()),
+                    timestamp: Some(1_764_316_850),
+                    session_id: synth.direct_session_id.clone(),
+                    kind: ViewerImageKind::Image,
+                    variant: ViewerImageVariant::Original,
+                },
+            ),
+            "通过 record_data_id 解析合并转发 Rec 子媒体",
+        );
+        assert_eq!(rec_res.status, ResolvedMediaStatus::Decoded);
+        assert_eq!(rec_res.mime_type.as_deref(), Some("image/png"));
+        let rec_bytes = must_ok(
+            read_cached_media_bytes_with_paths(
+                &paths,
+                &state,
+                rec_res.cache_key.as_deref().unwrap_or_default(),
+            ),
+            "读取 Rec 子媒体缓存",
+        );
+        assert_eq!(rec_bytes, png_bytes);
+
+        // 验证 enrich_viewer_messages_with_emoticon_db 能从只读 emoticon.db 补齐标题与尺寸且不泄露 URL/密钥
+        let db = must_ok(
+            AccountDb::open_db_dir(
+                &workspace
+                    .join("accounts")
+                    .join(&synth.account_id)
+                    .join("db"),
+                &synth.wxid,
+                Some(&synth.source_account_dir),
+            ),
+            "打开含 emoticon.db 的 AccountDb",
+        );
+        let mut dtos = vec![ViewerMessageDto {
+            local_id: 9001,
+            server_id: 9001,
+            session_id: synth.direct_session_id,
+            sender_id: "wxid_synthetic_alice".to_owned(),
+            sender_name: "Alice".to_owned(),
+            is_self: false,
+            timestamp: 1_764_316_850,
+            text: "[表情]".to_owned(),
+            shard: "message_0.db".to_owned(),
+            raw_type: 47,
+            full_local_type: 47,
+            compress_flag: 0,
+            was_zstd_compressed: false,
+            content: ViewerMessageContentDto::Emoji {
+                md5: Some(em_md5.to_owned()),
+                product_id: None,
+                local_cache_key: None,
+                width: None,
+                height: None,
+                caption: None,
+                card: ViewerInfoCardDto {
+                    category: ViewerInfoCardCategory::Emoji,
+                    title: "[表情]".to_owned(),
+                    subtitle: None,
+                    details: Vec::new(),
+                },
+            },
+        }];
+        enrich_viewer_messages_with_emoticon_db(&db, &mut dtos);
+        let ViewerMessageContentDto::Emoji {
+            caption,
+            width,
+            height,
+            product_id,
+            ..
+        } = &dtos[0].content
+        else {
+            panic!("expected Emoji DTO");
+        };
+        assert_eq!(caption.as_deref(), Some("开心转圈"));
+        assert_eq!(*width, Some(180));
+        assert_eq!(*height, Some(180));
+        assert_eq!(product_id.as_deref(), Some("com.synthetic.emote"));
+    }
+
+    fn encode_test_pb_varint(mut val: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = u8::try_from(val & 0x7F).unwrap_or(0);
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build_test_voice_packed_info_5_2(text: &str) -> Vec<u8> {
+        let mut inner = Vec::new();
+        encode_test_pb_varint(1 << 3, &mut inner);
+        encode_test_pb_varint(1, &mut inner);
+        encode_test_pb_varint((2 << 3) | 2, &mut inner);
+        encode_test_pb_varint(u64::try_from(text.len()).unwrap_or(0), &mut inner);
+        inner.extend_from_slice(text.as_bytes());
+
+        let mut outer = Vec::new();
+        encode_test_pb_varint(1 << 3, &mut outer);
+        encode_test_pb_varint(2, &mut outer);
+        encode_test_pb_varint((5 << 3) | 2, &mut outer);
+        encode_test_pb_varint(u64::try_from(inner.len()).unwrap_or(0), &mut outer);
+        outer.extend_from_slice(&inner);
+        outer
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn voice_transcript_dto_and_save_wav_respects_protected_paths() {
+        use core::fmt::Write as _;
+
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace = temp.path().join("workspace");
+        save_vault_for_synthetic_account(&workspace, &synth, None);
+
+        let db_dir = workspace.join("accounts").join(&synth.account_id).join("db");
+        let msg0_path = db_dir.join("message_0.db");
+        let direct_table = {
+            let conn = must_ok(
+                chatfolio_core_db::open_readonly_sqlite(&msg0_path),
+                "open message_0.db readonly",
+            );
+            must_ok(
+                conn.query_row(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%' ORDER BY name LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                ),
+                "find direct table",
+            )
+        };
+        let pb_transcript = build_test_voice_packed_info_5_2("明早十点同步语音转文字");
+        let mut pb_hex = String::with_capacity(pb_transcript.len() * 2);
+        for b in &pb_transcript {
+            let _ = write!(pb_hex, "{b:02X}");
+        }
+        let voice_xml = r#"<msg><voicemsg voicelength="4200" voiceformat="4" clientmsgid="voice_trans_01" /></msg>"#;
+        let sql = format!(
+            "CREATE TABLE Name2Id (id INTEGER PRIMARY KEY, user_name TEXT NOT NULL);
+             INSERT INTO Name2Id (id, user_name) VALUES (1, '{wxid}');
+             INSERT INTO Name2Id (id, user_name) VALUES (2, '{direct}');
+             CREATE TABLE \"{direct_table}\" (
+                 local_id INTEGER PRIMARY KEY,
+                 server_id INTEGER,
+                 local_type INTEGER,
+                 real_sender_id INTEGER,
+                 create_time INTEGER,
+                 WCDB_CT_message_content INTEGER DEFAULT 0,
+                 message_content BLOB,
+                 packed_info_data BLOB
+             );
+             INSERT INTO \"{direct_table}\" VALUES (911, 790911, 34, 2, 1764400500, 0, CAST('{voice_xml}' AS BLOB), X'{pb_hex}');",
+            wxid = synth.wxid,
+            direct = synth.direct_session_id,
+        );
+        must_ok(
+            build_plaintext_sqlite_with_reserve(&db_dir, "message_2.db", &[&sql]),
+            "build message_2.db with voice transcript",
+        );
+
+        let voice_dir = synth.source_account_dir.join("msg").join("voice");
+        must_ok(fs::create_dir_all(&voice_dir), "mkdir msg/voice");
+        must_ok(
+            fs::write(voice_dir.join("voice_trans_01.silk"), synthetic_valid_silk_v3_bytes()),
+            "write synthetic silk file",
+        );
+
+        let state = ViewerState::default();
+        let page = must_ok(
+            get_session_messages_with_paths(
+                &paths,
+                &state,
+                &GetSessionMessagesInput {
+                    session_id: synth.direct_session_id.clone(),
+                    before: None,
+                    limit: 20,
+                },
+            ),
+            "load messages with voice transcript",
+        );
+        let Some(voice_msg) = page.messages.iter().find(|m| m.local_id == 911) else {
+            panic!("expected synthetic voice msg 911");
+        };
+        let ViewerMessageContentDto::Voice {
+            length_ms,
+            transcript,
+            client_msg_id,
+            ..
+        } = &voice_msg.content
+        else {
+            panic!("expected ViewerMessageContentDto::Voice");
+        };
+        assert_eq!(*length_ms, Some(4200));
+        assert_eq!(client_msg_id.as_deref(), Some("voice_trans_01"));
+        assert_eq!(transcript.as_deref(), Some("明早十点同步语音转文字"));
+
+        let resolved = must_ok(
+            resolve_viewer_voice_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVoiceInput {
+                    session_id: synth.direct_session_id,
+                    local_id: 911,
+                    server_id: 790_911,
+                    client_msg_id: Some("voice_trans_01".to_owned()),
+                },
+            ),
+            "decode voice to wav",
+        );
+        let Some(cache_key) = resolved.cache_key else {
+            panic!("expected decoded wav cache_key");
+        };
+        assert!(
+            Path::new(&cache_key)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        );
+
+        let safe_wav = temp.path().join("exports").join("saved_voice.wav");
+        let saved = must_ok(
+            save_cached_media_to_path_with_paths(
+                &paths,
+                &state,
+                &SaveCachedMediaInput {
+                    account_id: Some(synth.account_id.clone()),
+                    cache_key: cache_key.clone(),
+                    destination_path: Some(safe_wav.to_string_lossy().into_owned()),
+                    suggested_file_name: Some("voice.wav".to_owned()),
+                },
+                false,
+            ),
+            "save wav to safe destination",
+        );
+        assert!(saved.saved);
+        let wav_bytes = must_ok(fs::read(&safe_wav), "read exported wav");
+        assert!(wav_bytes.starts_with(b"RIFF"));
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+
+        for bad_dest in [
+            workspace.join("voice.wav"),
+            workspace
+                .join("accounts")
+                .join(&synth.account_id)
+                .join("db")
+                .join("bad.wav"),
+            workspace
+                .join("accounts")
+                .join(&synth.account_id)
+                .join("vault.dpapi"),
+            synth.source_account_dir.join("msg").join("bad.wav"),
+            temp.path().join("exports").join("..").join("bad.wav"),
+        ] {
+            let err = must_err(
+                save_cached_media_to_path_with_paths(
+                    &paths,
+                    &state,
+                    &SaveCachedMediaInput {
+                        account_id: None,
+                        cache_key: cache_key.clone(),
+                        destination_path: Some(bad_dest.to_string_lossy().into_owned()),
+                        suggested_file_name: None,
+                    },
+                    false,
+                ),
+                &format!("受保护路径 `{}` 必须拦截 WAV 写出", bad_dest.display()),
+            );
+            assert_eq!(err.code, "INVALID_ARGUMENT");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn video_protocol_range_streaming_and_attachment_guards() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        let workspace = temp.path().join("workspace");
+        save_vault_for_synthetic_account(&workspace, &synth, None);
+
+        // 1. 写入视频文件与可执行高风险文件（.exe / .ps1）到只读源目录
+        let video_dir = synth.source_account_dir.join("msg").join("video").join("2025-11");
+        must_ok(fs::create_dir_all(&video_dir), "创建视频目录");
+        let mut video_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+        for idx in 12_u8..=120 {
+            video_bytes.push(idx);
+        }
+        must_ok(
+            fs::write(video_dir.join(format!("{}.mp4", synth.missing_video_md5)), &video_bytes),
+            "写入测试 MP4",
+        );
+
+        let file_dir = synth.source_account_dir.join("msg").join("file").join("2026-11");
+        must_ok(fs::create_dir_all(&file_dir), "创建附件目录");
+        must_ok(fs::write(file_dir.join("payload_installer.exe"), b"MZ_STUB"), "写入测试 EXE");
+
+        let state = ViewerState::default();
+
+        // 2. 解析视频应签发受控令牌 URL，且协议支持 Range 206 / 416 / HEAD
+        let resolved_video = must_ok(
+            resolve_viewer_video_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVideoInput {
+                    md5: Some(synth.missing_video_md5.clone()),
+                    timestamp: Some(1_764_317_400),
+                },
+                false,
+            ),
+            "解析视频流令牌",
+        );
+        assert_eq!(resolved_video.status, "stream_ready");
+        let Some(stream_url) = resolved_video.stream_url.as_deref() else {
+            panic!("应返回视频流 URL");
+        };
+        let token = stream_url
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(token.len(), 32);
+
+        let range_req = must_ok(
+            tauri::http::Request::builder()
+                .method("GET")
+                .uri(format!("http://chatfolio-media.localhost/video/{token}"))
+                .header("Range", "bytes=10-25")
+                .body(Vec::new()),
+            "构造 Range 请求",
+        );
+        let range_resp = handle_video_protocol_request(&state, &range_req);
+        assert_eq!(range_resp.status(), tauri::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_resp.body().as_slice(), &video_bytes[10..=25]);
+        assert_eq!(
+            range_resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 10-25/{}", video_bytes.len()).as_str())
+        );
+
+        let oob_req = must_ok(
+            tauri::http::Request::builder()
+                .method("GET")
+                .uri(format!("http://chatfolio-media.localhost/video/{token}"))
+                .header("Range", "bytes=99999-")
+                .body(Vec::new()),
+            "构造越界 Range 请求",
+        );
+        let oob_resp = handle_video_protocol_request(&state, &oob_req);
+        assert_eq!(oob_resp.status(), tauri::http::StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let head_req = must_ok(
+            tauri::http::Request::builder()
+                .method("HEAD")
+                .uri(format!("http://chatfolio-media.localhost/video/{token}"))
+                .body(Vec::new()),
+            "构造 HEAD 请求",
+        );
+        let head_resp = handle_video_protocol_request(&state, &head_req);
+        assert_eq!(head_resp.status(), tauri::http::StatusCode::OK);
+        assert_eq!(head_resp.body().as_slice(), b"");
+
+        // 3. 写入期间必须即时清零令牌，且未失效检查时若忙碌返回 503
+        {
+            let _wg = must_ok(state.acquire_write_guard(&synth.account_id), "获取账号写锁");
+            let post_write = handle_video_protocol_request(&state, &range_req);
+            assert_eq!(post_write.status(), tauri::http::StatusCode::NOT_FOUND);
+
+            let t2 = state.register_video_stream_token(VideoStreamEntry {
+                account_id: synth.account_id.clone(),
+                file_path: video_dir.join(format!("{}.mp4", synth.missing_video_md5)),
+                allowed_root: Some(synth.source_account_dir.clone()),
+                mime_type: "video/mp4",
+            });
+            let busy_req = must_ok(
+                tauri::http::Request::builder()
+                    .method("GET")
+                    .uri(format!("http://chatfolio-media.localhost/video/{t2}"))
+                    .body(Vec::new()),
+                "构造忙碌期间流请求",
+            );
+            let busy_resp = handle_video_protocol_request(&state, &busy_req);
+            assert_eq!(busy_resp.status(), tauri::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // 4. PDF 附件允许打开且可安全流式另存；.exe 可执行文件严格禁止打开；受保护路径禁止写出
+        let pdf_meta = must_ok(
+            resolve_viewer_attachment_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerAttachmentInput {
+                    md5: Some(synth.existing_file_md5.clone()),
+                    file_name: Some("report.pdf".to_owned()),
+                    timestamp: Some(1_764_316_950),
+                },
+                false,
+            ),
+            "解析 PDF 附件",
+        );
+        assert!(pdf_meta.exists_locally);
+        assert!(pdf_meta.can_direct_open);
+        assert_eq!(pdf_meta.extension.as_deref(), Some("pdf"));
+
+        let exe_meta = must_ok(
+            resolve_viewer_attachment_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerAttachmentInput {
+                    md5: None,
+                    file_name: Some("payload_installer.exe".to_owned()),
+                    timestamp: Some(1_764_316_950),
+                },
+                false,
+            ),
+            "解析 EXE 附件",
+        );
+        assert!(exe_meta.exists_locally);
+        assert!(!exe_meta.can_direct_open);
+        let open_exe_err = must_err(
+            open_viewer_attachment_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerAttachmentInput {
+                    md5: None,
+                    file_name: Some("payload_installer.exe".to_owned()),
+                    timestamp: Some(1_764_316_950),
+                },
+                false,
+            ),
+            "禁止打开 .exe 附件",
+        );
+        assert_eq!(open_exe_err.code, "INVALID_ARGUMENT");
+
+        let safe_pdf_dest = temp.path().join("exports").join("copied_report.pdf");
+        let saved_pdf = must_ok(
+            save_viewer_attachment_to_path_with_paths(
+                &paths,
+                &state,
+                &SaveViewerAttachmentInput {
+                    md5: Some(synth.existing_file_md5.clone()),
+                    file_name: Some("report.pdf".to_owned()),
+                    timestamp: Some(1_764_316_950),
+                    suggested_file_name: None,
+                    destination_path: Some(safe_pdf_dest.to_string_lossy().into_owned()),
+                },
+                false,
+            ),
+            "流式另存 PDF 附件",
+        );
+        assert!(saved_pdf.saved);
+        assert!(must_ok(fs::read(&safe_pdf_dest), "读取另存 PDF").starts_with(b"%PDF-1.4"));
+
+        let blocked_save_err = must_err(
+            save_viewer_attachment_to_path_with_paths(
+                &paths,
+                &state,
+                &SaveViewerAttachmentInput {
+                    md5: Some(synth.existing_file_md5),
+                    file_name: Some("report.pdf".to_owned()),
+                    timestamp: Some(1_764_316_950),
+                    suggested_file_name: None,
+                    destination_path: Some(
+                        synth
+                            .source_account_dir
+                            .join("msg")
+                            .join("forbidden.pdf")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                },
+                false,
+            ),
+            "禁止写入 xwechat_files 源目录",
+        );
+        assert_eq!(blocked_save_err.code, "INVALID_ARGUMENT");
+
+        let rel_err = must_err(
+            validate_safe_save_destination(Path::new("relative/out.jpg"), &[]),
+            "拒绝相对路径另存为",
+        );
+        assert_eq!(rel_err.code, "INVALID_ARGUMENT");
+        let xw_seg_err = must_err(
+            validate_safe_save_destination(
+                &temp.path().join("xwechat_files").join("acc").join("out.jpg"),
+                &[],
+            ),
+            "拒绝 xwechat_files 路径段",
+        );
+        assert_eq!(xw_seg_err.code, "INVALID_ARGUMENT");
     }
 }

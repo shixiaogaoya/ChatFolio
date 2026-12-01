@@ -193,3 +193,46 @@ Tauri 桌面宿主配置 `src-tauri/tauri.conf.json` 的 `app.security.csp` 必�
 #### Scenario: CSP 放行 ipc 协议且前端正确归一字节数组与 ArrayBuffer
 - **WHEN** 桌面端加载头像或解码缓存媒体返回原生 `ArrayBuffer`、TypedArray 视图或 `postMessage` 回退数字数组
 - **THEN** `normalizeBinaryResponse` 均能还原为合法 `ArrayBuffer` 生成可用媒体 Blob URL，不再因数组缺少 `.buffer` 属性导致图片/头像/语音全链路加载失败
+
+### Requirement: Read-only emoticon.db discovery and safe metadata lookup
+`core-db` SHALL 在不改变既有 `missing_auxiliary` 语义的前提下于 `AccountDbInventory` 独立发现 `emoticon.db`，并提供只读接口按 MD5 检索或列举表情标题、尺寸、扩展名与分组标识，且 MUST NOT 读取或透传任何外链 CDN URL 或内嵌解密密钥。
+
+#### Scenario: Lookup emoticon metadata without leaking URLs or keys
+- **WHEN** 工作区只读 `db/` 目录包含有效 `emoticon.db` 且表内同时存有 `md5`、`caption`、`width`、`height`、`product_id` 与敏感列（如 `cdn_url`、`aes_key`）
+- **THEN** `lookup_emoticon_by_md5` 与 `list_emoticon_records` MUST 仅返回脱敏后的展示元数据，且不会向源库写入任何数据
+
+### Requirement: Sanitized sub-media metadata in merged-forward items
+`core-db` 解析合并转发 `recordinfo` XML 时 SHALL 为图片与表情类 `ForwardedItem` 提取清洗后的子媒体定位字段（`media_md5`、`thumb_md5`、`data_id`、`file_size`、`media_ext`），同时过滤掉任何 `http(s)://` 外链或密钥属性。
+
+#### Scenario: Extract safe forwarded sub-media fields from recordinfo XML
+- **WHEN** 合并转发消息包含嵌套图片或表情 `dataitem` 节点
+- **THEN** 对应的 `ForwardedItem` MUST 保留规范化十六进制 `media_md5`/`thumb_md5` 与安全 `data_id`/`file_size`/`media_ext`，以便桌面端直接定位并预览本地或已解码媒体
+
+### Requirement: WeChat 4.x local voice transcript extraction and sanitization
+`core-db` MUST 在不发起任何网络请求或不调用外部 ASR 的前提下，仅从消息行本地 `packed_info_data`（Protobuf `field 5 -> field 2` 为主、`field 14 -> field 2` 兼容）或语音 XML（`<voicetrans>` / `<voicemsg>` 属性）提取微信已缓存的语音转文字至 `ParsedContent::Voice.transcript`，并过滤密钥、外链属性、控制字符、原始 XML 与纯 MD5 十六进制串。
+
+#### Scenario: Extract sanitized voice transcript from 4.x packed_info_data and XML fallback
+- **WHEN** 语音消息（`local_type = 34`）在 `packed_info_data` 的 Protobuf `field 5 -> field 2`（或 `field 14 -> field 2`）包含本地转文字，或 XML 包含 `<voicetrans transtext="...">`
+- **THEN** `parse_message_payload` 将清洗后的转文字写入 `ParsedContent::Voice.transcript` 并在消息摘要附带截断预览，同时误包含于图片 `field 3` 哈希或未转写消息均不误判
+
+#### Scenario: Reject sensitive tokens or malformed payloads without failing message parsing
+- **WHEN** `packed_info_data` 载荷截断畸形，或转文字字段仅含纯 32 位十六进制 MD5、原始 XML 标签或 `aeskey=`/`cdnurl=` 敏感属性
+- **THEN** 提取器安全丢弃敏感或畸形值并将 `transcript` 设为 `None`，不中断同批其它消息读取
+
+### Requirement: FTS5 indexing and search of voice transcripts
+独立 `fts.db` 检索索引 MUST 通过 `extract_searchable_text` 收录非空且脱敏后的 `ParsedContent::Voice.transcript`（记录类型为 `"voice"`），并支持中英短词检索与 `kind = "voice"` 过滤；无转文字语音保持不写入空检索文档且不阻碍游标推进。
+
+#### Scenario: Index voice transcript into fts.db and match CJK or prefix queries
+- **WHEN** `FtsIndex::sync_incremental` 扫描同时包含“已转文字语音”与“无转文字语音”的账号消息表
+- **THEN** 含转文字语音写入 `fts_docs`（`kind = "voice"`）并可通过 `FtsIndex::search_readonly` 命中及返回安全 `snippet_segments`，无转文字语音仅推进游标而不污染检索结果，且 `xwechat_files` 全程保持未写入状态
+
+### Requirement: Read-only local video and file attachment probing within source boundary
+`core-db` MUST 提供 `AccountDb::probe_local_video_candidates` 与 `AccountDb::probe_local_file_attachment`：优先通过 `hardlink.db` 检索，缺失时仅在 `msg/video`、`msg/file`、`FileStorage/Video` 与 `FileStorage/File` 的时间戳优先月份子目录或根目录受限深度只读探测；所有候选路径均 MUST 经 `verify_existing_file_within_root` 拦截符号链接、重解析点与 `..` 路径穿越，并全程保持源目录只读。
+
+#### Scenario: Probe local video and attachment via hardlink or monthly directory fallback
+- **WHEN** 仅存在 `hardlink.db` 映射记录，或缺失 `hardlink.db` 但文件位于 `msg/video/<YYYY-MM>/` 或 `msg/file/<YYYY-MM>/`
+- **THEN** 探测接口返回位于当前账号源目录边界内的 `(video_path, thumb_path)` 或 `file_path` 供受控预览与导出复用，且源目录未发生任何写入
+
+#### Scenario: Reject traversal filenames and symlinks escaping source root
+- **WHEN** 传入包含 `../`、路径分隔符的 `file_name` 或目标文件为指向源目录外部的符号链接
+- **THEN** 探测接口安全忽略或返回 `None`，绝不返回源目录边界之外的文件路径

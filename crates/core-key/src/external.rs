@@ -11,7 +11,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chatfolio_core_crypto::{KeyHex, KeyMode, KeySet, OfflineV2MediaKey, normalize_rel_path};
+use chatfolio_core_crypto::{
+    KeyHex, KeyMode, KeySet, OfflineEmoticonKey, OfflineV2MediaKey, normalize_rel_path,
+};
 use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -518,6 +520,8 @@ struct ExternalResponseRaw {
     #[serde(default)]
     v2_media_key: Option<ExternalV2MediaRaw>,
     #[serde(default)]
+    emoticon_key: Option<ExternalEmoticonKeyRaw>,
+    #[serde(default)]
     key_set: Option<ExternalKeySetRaw>,
     #[serde(default)]
     error_code: Option<String>,
@@ -539,6 +543,9 @@ impl Drop for ExternalResponseRaw {
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
         }
+        if let Some(ref mut em) = self.emoticon_key {
+            em.zeroize();
+        }
         if let Some(ref mut ks) = self.key_set {
             ks.zeroize();
         }
@@ -553,6 +560,37 @@ impl Drop for ExternalResponseRaw {
 struct ExternalV2MediaRaw {
     aes_key_hex: String,
     xor_key: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExternalEmoticonKeyRaw {
+    Hex(String),
+    Object { aes_key_hex: String },
+}
+
+impl ExternalEmoticonKeyRaw {
+    fn aes_key_hex(&self) -> &str {
+        match self {
+            Self::Hex(hex) => hex,
+            Self::Object { aes_key_hex } => aes_key_hex,
+        }
+    }
+}
+
+impl Zeroize for ExternalEmoticonKeyRaw {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Hex(hex) => hex.zeroize(),
+            Self::Object { aes_key_hex } => aes_key_hex.zeroize(),
+        }
+    }
+}
+
+impl Drop for ExternalEmoticonKeyRaw {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Deserialize)]
@@ -571,6 +609,8 @@ struct ExternalKeySetRaw {
     db_key_modes: BTreeMap<String, KeyMode>,
     #[serde(default)]
     v2_media_key: Option<ExternalV2MediaRaw>,
+    #[serde(default)]
+    emoticon_key: Option<ExternalEmoticonKeyRaw>,
 }
 
 impl Zeroize for ExternalKeySetRaw {
@@ -586,6 +626,9 @@ impl Zeroize for ExternalKeySetRaw {
         }
         if let Some(ref mut v2) = self.v2_media_key {
             v2.zeroize();
+        }
+        if let Some(ref mut em) = self.emoticon_key {
+            em.zeroize();
         }
     }
 }
@@ -678,6 +721,23 @@ fn parse_external_stdout_keyset(
         None => None,
     };
 
+    let raw_emoticon = raw
+        .key_set
+        .as_ref()
+        .and_then(|ks| ks.emoticon_key.as_ref())
+        .or(raw.emoticon_key.as_ref());
+    let emoticon_key = match raw_emoticon
+        .map(|em| em.aes_key_hex().trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex) => Some(
+            OfflineEmoticonKey::from_aes_hex(hex).map_err(|_| KeyError::InvalidKeyFormat {
+                detail: "外部 KeyProvider 返回的 emoticon_key 格式非法".to_owned(),
+            })?,
+        ),
+        None => None,
+    };
+
     if master_key.is_none() && db_keys.is_empty() {
         return Err(KeyError::MissingKey {
             detail: format!("外部 KeyProvider ({provider_id}) 未返回任何 master_key 或 db_keys"),
@@ -688,6 +748,7 @@ fn parse_external_stdout_keyset(
         master_key,
         db_keys,
         v2_media_key,
+        emoticon_key,
     })
 }
 

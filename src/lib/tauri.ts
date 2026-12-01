@@ -1,13 +1,29 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  cancelSyntheticAiAnalysis,
+  getSyntheticAiAnalysisConfig,
+  prepareSyntheticAiAnalysisPreview,
+  runSyntheticAiAnalysis,
+  saveSyntheticAiAnalysisConfig,
+  testSyntheticAiConnection,
+} from "@/lib/syntheticAiAnalysisDemo";
+import {
+  buildSyntheticAnnualReport,
+  runSyntheticAnnualReportExport,
+} from "@/lib/syntheticAnnualReportDemo";
+import { buildSyntheticChatStats } from "@/lib/syntheticStatsDemo";
+import {
   cancelSyntheticExport,
   listSyntheticExportableAccounts,
   listSyntheticExportAccountSessions,
   onSyntheticExportProgress,
+  previewSyntheticAiCorpus,
+  runSyntheticAiCorpusExport,
   runSyntheticHtmlExport,
   runSyntheticJsonExport,
   runSyntheticMarkdownExport,
+  runSyntheticOfficeExport,
 } from "@/lib/syntheticExportDemo";
 import {
   cancelSyntheticFtsIndex,
@@ -32,8 +48,13 @@ import {
   getSyntheticSessionMessages,
   getSyntheticViewerAccountContext,
   listSyntheticViewerSessions,
+  openSyntheticViewerAttachment,
+  resolveSyntheticViewerAttachment,
   resolveSyntheticViewerImage,
+  resolveSyntheticViewerVideo,
   resolveSyntheticViewerVoice,
+  revealSyntheticViewerAttachment,
+  saveSyntheticViewerAttachmentAs,
 } from "@/lib/syntheticViewerDemo";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -120,7 +141,8 @@ export type SetupSourceKind =
   | "auto_registry"
   | "auto_config"
   | "manual_offline"
-  | "vault_only";
+  | "vault_only"
+  | "plaintext_import";
 
 export interface SetupAccountItem {
   account_id: string;
@@ -160,6 +182,8 @@ export interface VaultSummaryDto {
   per_db_key_count: number;
   has_v2_media_key: boolean;
   v2_media_fingerprint: string | null;
+  has_emoticon_key: boolean;
+  emoticon_key_fingerprint: string | null;
   verified_dbs: string[];
   anchor_db: string | null;
   saved_at_unix: number;
@@ -201,6 +225,65 @@ export interface ScanAccountKeyInput {
   is_offline: boolean;
 }
 
+export type RulePackSource =
+  | "built_in"
+  | "install_dir"
+  | "workspace"
+  | "explicit";
+
+export interface LoadedRulePackSummaryDto {
+  pack_id: string;
+  description: string | null;
+  source: RulePackSource;
+  config_cipher_count: number;
+  pe_rule_count: number;
+  memory_marker_count: number;
+}
+
+export type WechatProbeStatus =
+  | "ready"
+  | "pe_file_probed"
+  | "process_not_running"
+  | "access_denied"
+  | "module_not_found"
+  | "unsupported_platform";
+
+export interface WechatRuntimeDiagnosticsDto {
+  status: WechatProbeStatus;
+  process_count: number;
+  is_64bit: boolean | null;
+  pe_fingerprint: string | null;
+  detected_version: string | null;
+  matched_pe_rules: string[];
+  compatible_config_cipher_rules: string[];
+  hint: string;
+}
+
+export interface KeyRulesDiagnosticsDto {
+  packs: LoadedRulePackSummaryDto[];
+  warnings: string[];
+  runtime: WechatRuntimeDiagnosticsDto;
+  workspace_rules_dir_exists: boolean;
+}
+
+export interface ImportPlaintextDbDirInput {
+  source_db_dir: string;
+  account_id?: string | null;
+  wxid?: string | null;
+  source_account_dir?: string | null;
+  force_overwrite?: boolean;
+}
+
+export interface ImportPlaintextDbResultDto {
+  account_id: string;
+  wxid: string;
+  target_db_dir: string;
+  metadata_path: string;
+  imported_db_count: number;
+  imported_files: string[];
+  imported_at_unix: number;
+}
+
 export type ManualInputMode = "master_hex" | "keyset_json";
 export type ManualKeyMode = "auto" | "raw_enc_key" | "passphrase";
 
@@ -215,6 +298,7 @@ export interface ImportManualKeyInput {
   key_mode: ManualKeyMode;
   offline_v2_key_hex: string | null;
   offline_v2_xor_hex: string | null;
+  offline_emoticon_key_hex?: string | null;
 }
 
 export interface RunExternalProviderInput {
@@ -261,8 +345,10 @@ export interface ViewerAccountContextDto {
   has_contact_db: boolean;
   has_head_image_db: boolean;
   has_hardlink_db: boolean;
+  has_emoticon_db: boolean;
   has_media_shards: boolean;
   has_v2_media_key: boolean;
+  has_emoticon_key: boolean;
   has_ffmpeg_configured: boolean;
   ffmpeg_source?: FfmpegSource;
 }
@@ -326,6 +412,11 @@ export interface ViewerForwardedItemDto {
   data_type: number;
   kind: ViewerMessageKind;
   summary: string;
+  media_md5?: string | null;
+  thumb_md5?: string | null;
+  data_id?: string | null;
+  file_size?: number | null;
+  media_ext?: string | null;
   children: ViewerForwardedItemDto[];
 }
 
@@ -343,6 +434,7 @@ export type ViewerMessageContentDto =
       length_ms: number | null;
       voice_format: number | null;
       client_msg_id: string | null;
+      transcript?: string | null;
     }
   | {
       type: "video";
@@ -388,6 +480,7 @@ export type ViewerMessageContentDto =
       local_cache_key: string | null;
       width: number | null;
       height: number | null;
+      caption?: string | null;
       card: ViewerInfoCardDto;
     }
   | { type: "red_packet"; card: ViewerInfoCardDto }
@@ -435,10 +528,26 @@ export type ViewerImageVariant = "thumb" | "original";
 export interface ResolveViewerImageInput {
   md5: string | null;
   local_file_stem?: string | null;
+  thumb_md5?: string | null;
+  record_data_id?: string | null;
   timestamp?: number | null;
   session_id: string;
   kind: ViewerImageKind;
   variant: ViewerImageVariant;
+}
+
+export interface SaveCachedMediaInput {
+  account_id?: string | null;
+  cache_key: string;
+  destination_path?: string | null;
+  suggested_file_name?: string | null;
+}
+
+export interface SaveCachedMediaResult {
+  saved: boolean;
+  cancelled: boolean;
+  saved_path: string | null;
+  byte_len: number;
 }
 
 export interface ResolveViewerVoiceInput {
@@ -456,6 +565,50 @@ export interface ResolvedMediaDto {
   mime_type: string | null;
   cache_hit: boolean;
   fallback_reason: string | null;
+}
+
+export interface ResolveViewerVideoInput {
+  md5: string | null;
+  timestamp?: number | null;
+}
+
+export interface ResolvedVideoDto {
+  status: "stream_ready" | "fallback_thumbnail" | "not_found";
+  stream_url: string | null;
+  mime_type: string | null;
+  file_size: number | null;
+  thumb_cache_key: string | null;
+  thumb_mime_type: string | null;
+  reason: string | null;
+}
+
+export interface ResolveViewerAttachmentInput {
+  md5: string | null;
+  file_name?: string | null;
+  timestamp?: number | null;
+}
+
+export interface ResolvedAttachmentDto {
+  exists_locally: boolean;
+  file_name: string;
+  relative_path: string | null;
+  file_size: number | null;
+  extension: string | null;
+  can_direct_open: boolean;
+  open_block_reason: string | null;
+}
+
+export interface AttachmentActionResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface SaveViewerAttachmentInput {
+  md5: string | null;
+  file_name?: string | null;
+  timestamp?: number | null;
+  suggested_file_name?: string | null;
+  destination_path?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +1033,8 @@ const DEMO_VAULT_SUMMARY: VaultSummaryDto = {
   per_db_key_count: 2,
   has_v2_media_key: true,
   v2_media_fingerprint: "4d8e01c7",
+  has_emoticon_key: true,
+  emoticon_key_fingerprint: "fp:7e2b9104",
   verified_dbs: [
     "session.db",
     "contact.db",
@@ -1169,21 +1324,21 @@ export async function getAppShellStatus(): Promise<AppShellStatus> {
 }
 
 export async function getDefaultWorkspaceDir(): Promise<string> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return DEMO_WORKSPACE_DIR;
   }
   return invoke<string>("get_default_workspace_dir");
 }
 
 export async function getDefaultExportDir(): Promise<string> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return "";
   }
   return invoke<string>("get_default_export_dir");
 }
 
 export async function loadGlobalConfig(): Promise<GlobalConfig> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return { ...DEMO_GLOBAL_CONFIG };
   }
   return invoke<GlobalConfig>("load_global_config");
@@ -1192,7 +1347,7 @@ export async function loadGlobalConfig(): Promise<GlobalConfig> {
 export async function saveGlobalConfig(
   config: GlobalConfig,
 ): Promise<GlobalConfig> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw new Error(
       "当前运行在纯浏览器只读演示模式（未连接 Tauri 桌面宿主），无法写入 config.json。",
     );
@@ -1204,7 +1359,7 @@ export async function discoverSetupAccounts(
   offlineDir: string | null = null,
 ): Promise<SetupAccountItem[]> {
   const normalizedOfflineDir = offlineDir?.trim() ? offlineDir.trim() : null;
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     const base = DEMO_SETUP_ACCOUNTS.map((item) => ({ ...item }));
     if (normalizedOfflineDir) {
       base.push({
@@ -1230,7 +1385,7 @@ export async function discoverSetupAccounts(
 }
 
 export async function listExternalProviders(): Promise<ExternalProviderItem[]> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return DEMO_EXTERNAL_PROVIDERS.map((item) => ({ ...item }));
   }
   return invoke<ExternalProviderItem[]>("list_external_providers");
@@ -1239,14 +1394,14 @@ export async function listExternalProviders(): Promise<ExternalProviderItem[]> {
 export async function scanAccountKey(
   input: ScanAccountKeyInput,
 ): Promise<VaultSummaryDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw createDemoHostRequiredError("本机 0x0410 只读扫 Key");
   }
   return invoke<VaultSummaryDto>("scan_account_key", { input });
 }
 
 export async function cancelAccountKeyScan(): Promise<boolean> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return false;
   }
   return invoke<boolean>("cancel_account_key_scan");
@@ -1255,7 +1410,7 @@ export async function cancelAccountKeyScan(): Promise<boolean> {
 export async function onScanProgress(
   handler: (progress: ScanProgressDto) => void,
 ): Promise<() => void> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return () => {};
   }
   return listen<ScanProgressDto>("setup:scan-progress", (event) => {
@@ -1267,7 +1422,7 @@ export async function pickDirectory(
   title?: string,
   initialDir?: string | null,
 ): Promise<string | null> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw createDemoHostRequiredError("打开系统文件夹选择器");
   }
   return invoke<string | null>("pick_directory", {
@@ -1279,7 +1434,7 @@ export async function pickDirectory(
 export async function importManualKey(
   input: ImportManualKeyInput,
 ): Promise<VaultSummaryDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw createDemoHostRequiredError("手动导入密钥并写入 DPAPI 保险库");
   }
   return invoke<VaultSummaryDto>("import_manual_key", { input });
@@ -1288,17 +1443,69 @@ export async function importManualKey(
 export async function runExternalKeyProvider(
   input: RunExternalProviderInput,
 ): Promise<VaultSummaryDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw createDemoHostRequiredError("执行外部 KeyProvider CLI 扩展");
   }
   return invoke<VaultSummaryDto>("run_external_key_provider", { input });
+}
+
+export async function getKeyRulesDiagnostics(
+  pePathOverride: string | null = null,
+): Promise<KeyRulesDiagnosticsDto> {
+  const normalized = pePathOverride?.trim() ? pePathOverride.trim() : null;
+  if (!isTauriRuntime()) {
+    return {
+      packs: [
+        {
+          pack_id: "built-in-wechat4",
+          description: "内置微信 PC 4.1.10+/4.2+ 默认规则集（浏览器预览样例）",
+          source: "built_in",
+          config_cipher_count: 2,
+          pe_rule_count: 3,
+          memory_marker_count: 2,
+        },
+      ],
+      warnings: [],
+      runtime: {
+        status: "process_not_running",
+        process_count: 0,
+        is_64bit: true,
+        pe_fingerprint: null,
+        detected_version: null,
+        matched_pe_rules: [],
+        compatible_config_cipher_rules: ["wx4_config_cipher_v42", "wx4_config_cipher_v41"],
+        hint: "当前为纯浏览器只读演示模式，微信进程探测需在 Tauri 桌面窗口执行。",
+      },
+      workspace_rules_dir_exists: false,
+    };
+  }
+  return invoke<KeyRulesDiagnosticsDto>("get_key_rules_diagnostics", {
+    pePathOverride: normalized,
+  });
+}
+
+export async function importPlaintextDbDir(
+  input: ImportPlaintextDbDirInput,
+): Promise<ImportPlaintextDbResultDto> {
+  if (!isTauriRuntime()) {
+    throw createDemoHostRequiredError("导入外部已解密明文 SQLite 目录");
+  }
+  return invoke<ImportPlaintextDbResultDto>("import_plaintext_db_dir", {
+    input: {
+      source_db_dir: input.source_db_dir,
+      account_id: input.account_id ?? null,
+      wxid: input.wxid ?? null,
+      source_account_dir: input.source_account_dir ?? null,
+      force_overwrite: input.force_overwrite ?? false,
+    },
+  });
 }
 
 export async function inspectAccountVault(
   accountId: string,
   dbStorageDir: string | null = null,
 ): Promise<VaultSummaryDto | null> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     if (accountId === DEMO_VAULT_SUMMARY.account_id) {
       return {
         ...DEMO_VAULT_SUMMARY,
@@ -1316,7 +1523,7 @@ export async function inspectAccountVault(
 export async function runInitialDecrypt(
   input: RunInitialDecryptInput,
 ): Promise<DecryptRunSummaryDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw createDemoHostRequiredError("首次只读并行解密初始化");
   }
   return invoke<DecryptRunSummaryDto>("run_initial_decrypt", { input });
@@ -1325,7 +1532,7 @@ export async function runInitialDecrypt(
 export async function switchActiveAccount(
   accountId: string,
 ): Promise<GlobalConfig> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     throw createDemoHostRequiredError("切换当前激活账号并写入 config.json");
   }
   return invoke<GlobalConfig>("switch_active_account", { accountId });
@@ -1338,7 +1545,7 @@ export async function switchActiveAccount(
 const CACHE_KEY_REGEX = /^[0-9a-f]{64}\.(jpg|png|gif|webp|bmp|wav)$/;
 
 export async function getViewerAccountContext(): Promise<ViewerAccountContextDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     const ctx = getSyntheticViewerAccountContext();
     return {
       ...ctx,
@@ -1356,7 +1563,7 @@ export async function listViewerSessions(
   query: string | null = null,
 ): Promise<ViewerSessionDto[]> {
   const normalizedQuery = query?.trim() ? query.trim() : null;
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return listSyntheticViewerSessions(normalizedQuery);
   }
   return invoke<ViewerSessionDto[]>("list_viewer_sessions", {
@@ -1367,7 +1574,7 @@ export async function listViewerSessions(
 export async function getSessionMessages(
   input: GetSessionMessagesInput,
 ): Promise<ViewerMessagePageDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticSessionMessages(input);
   }
   return invoke<ViewerMessagePageDto>("get_session_messages", { input });
@@ -1376,7 +1583,7 @@ export async function getSessionMessages(
 export async function getViewerContact(
   username: string,
 ): Promise<ContactInfo | null> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticContact(username);
   }
   return invoke<ContactInfo | null>("get_viewer_contact", { username });
@@ -1385,7 +1592,7 @@ export async function getViewerContact(
 export async function getAttachmentMetadata(
   md5: string,
 ): Promise<AttachmentMetaDto | null> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticAttachmentMetadata(md5);
   }
   return invoke<AttachmentMetaDto | null>("get_attachment_metadata", { md5 });
@@ -1394,7 +1601,7 @@ export async function getAttachmentMetadata(
 export async function getContactAvatar(
   username: string,
 ): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
-  const raw = !isTauri()
+  const raw = !isTauriRuntime()
     ? getSyntheticAvatarBytes(username)
     : await invoke<unknown>("get_contact_avatar", { username });
   const bytes = normalizeBinaryResponse(raw);
@@ -1407,7 +1614,7 @@ export async function getContactAvatar(
 export async function getAccountSelfAvatar(
   accountId: string,
 ): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
-  const raw = !isTauri()
+  const raw = !isTauriRuntime()
     ? getSyntheticAvatarBytes(accountId)
     : await invoke<unknown>("get_account_self_avatar", { accountId });
   const bytes = normalizeBinaryResponse(raw);
@@ -1420,7 +1627,7 @@ export async function getAccountSelfAvatar(
 export async function resolveViewerImage(
   input: ResolveViewerImageInput,
 ): Promise<ResolvedMediaDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return resolveSyntheticViewerImage(input);
   }
   return invoke<ResolvedMediaDto>("resolve_viewer_image", { input });
@@ -1429,10 +1636,55 @@ export async function resolveViewerImage(
 export async function resolveViewerVoice(
   input: ResolveViewerVoiceInput,
 ): Promise<ResolvedMediaDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return resolveSyntheticViewerVoice(input);
   }
   return invoke<ResolvedMediaDto>("resolve_viewer_voice", { input });
+}
+
+export async function resolveViewerVideo(
+  input: ResolveViewerVideoInput,
+): Promise<ResolvedVideoDto> {
+  if (!isTauriRuntime()) {
+    return resolveSyntheticViewerVideo(input);
+  }
+  return invoke<ResolvedVideoDto>("resolve_viewer_video", { input });
+}
+
+export async function resolveViewerAttachment(
+  input: ResolveViewerAttachmentInput,
+): Promise<ResolvedAttachmentDto> {
+  if (!isTauriRuntime()) {
+    return resolveSyntheticViewerAttachment(input);
+  }
+  return invoke<ResolvedAttachmentDto>("resolve_viewer_attachment", { input });
+}
+
+export async function revealViewerAttachment(
+  input: ResolveViewerAttachmentInput,
+): Promise<AttachmentActionResult> {
+  if (!isTauriRuntime()) {
+    return revealSyntheticViewerAttachment(input);
+  }
+  return invoke<AttachmentActionResult>("reveal_viewer_attachment", { input });
+}
+
+export async function openViewerAttachment(
+  input: ResolveViewerAttachmentInput,
+): Promise<AttachmentActionResult> {
+  if (!isTauriRuntime()) {
+    return openSyntheticViewerAttachment(input);
+  }
+  return invoke<AttachmentActionResult>("open_viewer_attachment", { input });
+}
+
+export async function saveViewerAttachmentAs(
+  input: SaveViewerAttachmentInput,
+): Promise<SaveCachedMediaResult> {
+  if (!isTauriRuntime()) {
+    return saveSyntheticViewerAttachmentAs(input);
+  }
+  return invoke<SaveCachedMediaResult>("save_viewer_attachment_as", { input });
 }
 
 export async function readCachedMedia(cacheKey: string): Promise<ArrayBuffer> {
@@ -1443,11 +1695,48 @@ export async function readCachedMedia(cacheKey: string): Promise<ArrayBuffer> {
       hint: "仅允许 <64位小写hex>.<jpg|png|gif|webp|bmp|wav>。",
     } satisfies AppError;
   }
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return normalizeBinaryResponse(getSyntheticCachedMediaBytes(cacheKey));
   }
   const raw = await invoke<unknown>("read_cached_media", { cacheKey });
   return normalizeBinaryResponse(raw);
+}
+
+export async function saveCachedMediaAs(
+  input: SaveCachedMediaInput,
+): Promise<SaveCachedMediaResult> {
+  if (!CACHE_KEY_REGEX.test(input.cache_key)) {
+    throw {
+      code: "INVALID_ARGUMENT",
+      message: `非法媒体缓存键格式：${input.cache_key}`,
+      hint: "仅允许 <64位小写hex>.<jpg|png|gif|webp|bmp|wav>。",
+    } satisfies AppError;
+  }
+  if (!isTauriRuntime()) {
+    const buffer = normalizeBinaryResponse(
+      getSyntheticCachedMediaBytes(input.cache_key),
+    );
+    const fileName = input.suggested_file_name?.trim() || input.cache_key;
+    if (typeof document !== "undefined" && typeof URL !== "undefined") {
+      const blob = new Blob([buffer]);
+      const objUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objUrl;
+      anchor.download = fileName;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(objUrl);
+    }
+    return {
+      saved: true,
+      cancelled: false,
+      saved_path: fileName,
+      byte_len: buffer.byteLength,
+    };
+  }
+  return invoke<SaveCachedMediaResult>("save_cached_media_as", { input });
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,7 +1841,7 @@ export async function getFtsStatus(
   accountId: string | null = null,
 ): Promise<FtsStatusDto> {
   const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticFtsStatus(normalizedAccountId);
   }
   return invoke<FtsStatusDto>("get_fts_status", {
@@ -1563,7 +1852,7 @@ export async function getFtsStatus(
 export async function syncFtsIndex(
   input: SyncFtsIndexInput = {},
 ): Promise<FtsSyncSummaryDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return syncSyntheticFtsIndex(input);
   }
   return invoke<FtsSyncSummaryDto>("sync_fts_index", { input });
@@ -1573,7 +1862,7 @@ export async function cancelFtsIndex(
   accountId: string | null = null,
 ): Promise<boolean> {
   const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return cancelSyntheticFtsIndex(normalizedAccountId);
   }
   return invoke<boolean>("cancel_fts_index", {
@@ -1584,7 +1873,7 @@ export async function cancelFtsIndex(
 export async function onFtsIndexProgress(
   handler: (progress: FtsIndexProgressDto) => void,
 ): Promise<() => void> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return onSyntheticFtsIndexProgress(handler);
   }
   return listen<FtsIndexProgressDto>("fts:index-progress", (event) => {
@@ -1595,7 +1884,7 @@ export async function onFtsIndexProgress(
 export async function searchFtsMessages(
   input: SearchFtsMessagesInput,
 ): Promise<FtsSearchResponseDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return searchSyntheticFtsMessages(input);
   }
   return invoke<FtsSearchResponseDto>("search_fts_messages", { input });
@@ -1604,7 +1893,7 @@ export async function searchFtsMessages(
 export async function getSessionMessagesAround(
   input: GetSessionMessagesAroundInput,
 ): Promise<ViewerMessageAroundDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticSessionMessagesAround(input);
   }
   return invoke<ViewerMessageAroundDto>("get_session_messages_around", {
@@ -1724,7 +2013,7 @@ export async function getSyncOverview(
   accountId: string | null = null,
 ): Promise<SyncOverviewDto> {
   const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticSyncOverview(normalizedAccountId);
   }
   return invoke<SyncOverviewDto>("get_sync_overview", {
@@ -1735,7 +2024,7 @@ export async function getSyncOverview(
 export async function runIncrementalSync(
   input: RunIncrementalSyncInput = {},
 ): Promise<IncrementalSyncReportDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return runSyntheticIncrementalSync(input);
   }
   return invoke<IncrementalSyncReportDto>("run_incremental_sync", { input });
@@ -1744,7 +2033,7 @@ export async function runIncrementalSync(
 export async function onSyncProgress(
   handler: (progress: SyncProgressDto) => void,
 ): Promise<() => void> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return onSyntheticSyncProgress(handler);
   }
   return listen<SyncProgressDto>("sync:progress", (event) => {
@@ -1756,7 +2045,7 @@ export async function getMediaCacheStats(
   accountId: string | null = null,
 ): Promise<MediaCacheStatsDto> {
   const normalizedAccountId = accountId?.trim() ? accountId.trim() : null;
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return getSyntheticMediaCacheStats(normalizedAccountId);
   }
   return invoke<MediaCacheStatsDto>("get_media_cache_stats", {
@@ -1767,7 +2056,7 @@ export async function getMediaCacheStats(
 export async function cleanMediaCache(
   input: CleanMediaCacheInput,
 ): Promise<MediaCacheCleanReportDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return cleanSyntheticMediaCache(input);
   }
   return invoke<MediaCacheCleanReportDto>("clean_media_cache", { input });
@@ -1799,6 +2088,10 @@ export interface ExportMediaOptionsInput {
   include_avatars: boolean;
   include_emojis: boolean;
   include_voices: boolean;
+  include_videos: boolean;
+  include_files: boolean;
+  max_single_file_bytes: number | null;
+  max_total_media_bytes: number | null;
 }
 
 export interface RunHtmlExportInput {
@@ -1841,7 +2134,7 @@ export interface ExportProgressDto {
 export async function listExportableAccounts(): Promise<
   ExportableAccountDto[]
 > {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return listSyntheticExportableAccounts();
   }
   return invoke<ExportableAccountDto[]>("list_exportable_accounts");
@@ -1850,7 +2143,7 @@ export async function listExportableAccounts(): Promise<
 export async function listExportAccountSessions(
   accountId: string,
 ): Promise<ExportSessionItemDto[]> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return listSyntheticExportAccountSessions(accountId);
   }
   return invoke<ExportSessionItemDto[]>("list_export_account_sessions", {
@@ -1861,7 +2154,7 @@ export async function listExportAccountSessions(
 export async function runHtmlExport(
   input: RunHtmlExportInput,
 ): Promise<HtmlExportReportDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return runSyntheticHtmlExport(input);
   }
   return invoke<HtmlExportReportDto>("run_html_export", { input });
@@ -1929,10 +2222,175 @@ export interface JsonExportReportDto {
   warnings: string[];
 }
 
+export type OfficeExportFormat =
+  | "csv"
+  | "xlsx"
+  | "docx"
+  | "txt"
+  | "contacts";
+
+export interface RunOfficeExportInput {
+  format: OfficeExportFormat;
+  account_ids: string[];
+  session_ids?: string[] | null;
+  output_dir: string;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  media: ExportMediaOptionsInput;
+}
+
+export interface OfficeExportReportDto {
+  format: OfficeExportFormat;
+  output_dir: string;
+  index_path: string;
+  account_count: number;
+  session_count: number;
+  contact_count: number;
+  total_messages: number;
+  files_written: number;
+  assets_written: number;
+  assets_deduplicated: number;
+  asset_bytes: number;
+  decoded_media: number;
+  fallback_media: number;
+  missing_media: number;
+  cancelled: boolean;
+  elapsed_ms: number;
+  warnings: string[];
+}
+
+export type AiCorpusFormat =
+  | "chatml_jsonl"
+  | "sharegpt_jsonl"
+  | "prompt_bundle";
+
+export interface PrivacyRedactionConfig {
+  redact_phones: boolean;
+  redact_emails: boolean;
+  redact_id_cards: boolean;
+  redact_bank_cards: boolean;
+  redact_wxids: boolean;
+  redact_urls: boolean;
+  anonymize_names: boolean;
+  custom_keywords: string[];
+}
+
+export interface PrivacyRedactionStats {
+  phones_redacted: number;
+  emails_redacted: number;
+  id_cards_redacted: number;
+  bank_cards_redacted: number;
+  wxids_redacted: number;
+  urls_redacted: number;
+  names_anonymized: number;
+  custom_keywords_redacted: number;
+}
+
+export interface AiCorpusOptions {
+  format: AiCorpusFormat;
+  session_gap_secs: number;
+  burst_merge_secs: number;
+  max_turns_per_window: number;
+  min_turns_per_window: number;
+  filter_system_noise: boolean;
+  filter_media_only: boolean;
+  system_prompt: string | null;
+  redaction: PrivacyRedactionConfig;
+}
+
+export interface AiCorpusTurn {
+  role: string;
+  speaker_label: string;
+  content: string;
+  start_timestamp: number;
+  end_timestamp: number;
+  merged_count: number;
+}
+
+export interface AiCorpusWindow {
+  account_id: string;
+  session_id: string;
+  session_title: string;
+  is_group: boolean;
+  start_date: string;
+  end_date: string;
+  turns: AiCorpusTurn[];
+  estimated_tokens: number;
+}
+
+export interface AiCorpusPreviewDto {
+  windows_preview: AiCorpusWindow[];
+  total_windows: number;
+  total_turns: number;
+  total_source_messages: number;
+  filtered_noise_count: number;
+  merged_burst_count: number;
+  estimated_tokens: number;
+  estimated_chars: number;
+  redaction_stats: PrivacyRedactionStats;
+  cancelled: boolean;
+}
+
+export interface PreviewAiCorpusInput {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  max_preview_windows?: number | null;
+  options: AiCorpusOptions;
+}
+
+export interface RunAiCorpusExportInput {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  output_dir: string;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  options: AiCorpusOptions;
+}
+
+export interface AiCorpusExportReportDto {
+  format: AiCorpusFormat;
+  output_dir: string;
+  primary_output_path: string;
+  manifest_path: string;
+  account_count: number;
+  session_count: number;
+  window_count: number;
+  turn_count: number;
+  source_message_count: number;
+  filtered_noise_count: number;
+  merged_burst_count: number;
+  estimated_tokens: number;
+  files_written: number;
+  redaction_stats: PrivacyRedactionStats;
+  cancelled: boolean;
+  elapsed_ms: number;
+  warnings: string[];
+}
+
+export async function previewAiCorpus(
+  input: PreviewAiCorpusInput,
+): Promise<AiCorpusPreviewDto> {
+  if (!isTauriRuntime()) {
+    return previewSyntheticAiCorpus(input);
+  }
+  return invoke<AiCorpusPreviewDto>("preview_ai_corpus", { input });
+}
+
+export async function runAiCorpusExport(
+  input: RunAiCorpusExportInput,
+): Promise<AiCorpusExportReportDto> {
+  if (!isTauriRuntime()) {
+    return runSyntheticAiCorpusExport(input);
+  }
+  return invoke<AiCorpusExportReportDto>("run_ai_corpus_export", { input });
+}
+
 export async function runMarkdownExport(
   input: RunMarkdownExportInput,
 ): Promise<MarkdownExportReportDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return runSyntheticMarkdownExport(input);
   }
   return invoke<MarkdownExportReportDto>("run_markdown_export", { input });
@@ -1941,14 +2399,23 @@ export async function runMarkdownExport(
 export async function runJsonExport(
   input: RunJsonExportInput,
 ): Promise<JsonExportReportDto> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return runSyntheticJsonExport(input);
   }
   return invoke<JsonExportReportDto>("run_json_export", { input });
 }
 
+export async function runOfficeExport(
+  input: RunOfficeExportInput,
+): Promise<OfficeExportReportDto> {
+  if (!isTauriRuntime()) {
+    return runSyntheticOfficeExport(input);
+  }
+  return invoke<OfficeExportReportDto>("run_office_export", { input });
+}
+
 export async function cancelExport(): Promise<boolean> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return cancelSyntheticExport();
   }
   return invoke<boolean>("cancel_export");
@@ -1957,7 +2424,7 @@ export async function cancelExport(): Promise<boolean> {
 export async function onExportProgress(
   handler: (progress: ExportProgressDto) => void,
 ): Promise<() => void> {
-  if (!isTauri()) {
+  if (!isTauriRuntime()) {
     return onSyntheticExportProgress(handler);
   }
   return listen<ExportProgressDto>("export:progress", (event) => {
@@ -2117,4 +2584,385 @@ export async function listenUpdateProgress(
   return listen<UpdateProgressDto>("updater://progress", (event) => {
     cb(event.payload);
   });
+}
+
+// ---------------------------------------------------------------------------
+// add-chat-stats 纯离线聊天统计与数据洞察 IPC 契约
+// ---------------------------------------------------------------------------
+
+export interface ChatStatsQueryInput {
+  account_id?: string | null;
+  session_ids?: string[] | null;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  include_folded_groups?: boolean;
+  top_contacts_limit?: number | null;
+  top_words_limit?: number | null;
+}
+
+export interface ChatStatsOverviewDto {
+  total_messages: number;
+  sent_messages: number;
+  received_messages: number;
+  system_messages: number;
+  sent_ratio_x10: number;
+  active_sessions: number;
+  direct_sessions: number;
+  group_sessions: number;
+  active_days: number;
+  total_text_chars: number;
+  first_timestamp: number | null;
+  last_timestamp: number | null;
+  first_date: string | null;
+  last_date: string | null;
+  peak_hour: number | null;
+  peak_weekday: number | null;
+}
+
+export interface DailyMessageCountDto {
+  date: string;
+  count: number;
+}
+
+export interface ChatStreakStatsDto {
+  longest_streak_days: number;
+  longest_streak_start: string | null;
+  longest_streak_end: string | null;
+  current_streak_days: number;
+  current_streak_start: string | null;
+  current_streak_end: string | null;
+  busiest_day: DailyMessageCountDto | null;
+}
+
+export interface ContactInteractionRankDto {
+  session_id: string;
+  title: string;
+  is_group: boolean;
+  total_messages: number;
+  sent_messages: number;
+  received_messages: number;
+  active_days: number;
+  last_timestamp: number;
+}
+
+export interface GroupMemberRankDto {
+  session_id: string;
+  session_title: string;
+  sender_id: string;
+  sender_name: string;
+  is_self: boolean;
+  message_count: number;
+  text_chars: number;
+}
+
+export interface MonthlyMessageTrendDto {
+  month: string;
+  total: number;
+  sent: number;
+  received: number;
+}
+
+export interface MediaKindStatDto {
+  kind_key: string;
+  label: string;
+  count: number;
+  percent_x10: number;
+}
+
+export interface WordCloudEntryDto {
+  word: string;
+  count: number;
+  weight: number;
+}
+
+export interface ChatStatsReportDto {
+  account_id: string;
+  overview: ChatStatsOverviewDto;
+  streaks: ChatStreakStatsDto;
+  heatmap_24x7: number[][];
+  heatmap_max: number;
+  hourly_totals: number[];
+  weekday_totals: number[];
+  top_contacts: ContactInteractionRankDto[];
+  top_group_members: GroupMemberRankDto[];
+  monthly_trend: MonthlyMessageTrendDto[];
+  media_distribution: MediaKindStatDto[];
+  word_cloud: WordCloudEntryDto[];
+  top_emoticons: WordCloudEntryDto[];
+  cancelled: boolean;
+}
+
+export async function getChatStats(
+  input: ChatStatsQueryInput = {},
+): Promise<ChatStatsReportDto> {
+  if (!isTauriRuntime()) {
+    return buildSyntheticChatStats(input.account_id, input);
+  }
+  return invoke<ChatStatsReportDto>("get_chat_stats", { input });
+}
+
+// ---------------------------------------------------------------------------
+// add-annual-report 个人/双人年度报告与静态 HTML 分享导出 IPC 契约
+// ---------------------------------------------------------------------------
+
+export type AnnualReportMode = "personal" | "duo";
+
+export interface AnnualReportQueryInput {
+  account_id?: string | null;
+  year?: number | null;
+  peer_session_id?: string | null;
+  include_folded_groups?: boolean;
+}
+
+export interface AnnualHighlightMessageDto {
+  date: string;
+  time_hms: string;
+  sender_name: string;
+  is_self: boolean;
+  session_title: string;
+  snippet: string;
+}
+
+export interface ScheduleProfileDto {
+  earliest_message: AnnualHighlightMessageDto | null;
+  latest_night_message: AnnualHighlightMessageDto | null;
+  morning_count: number;
+  afternoon_count: number;
+  evening_count: number;
+  late_night_count: number;
+  chronotype_label: string;
+  chronotype_desc: string;
+  hourly_totals: number[];
+}
+
+export interface InteractionPersonaDto {
+  title: string;
+  summary: string;
+}
+
+export interface DuoInteractionMetricsDto {
+  self_initiated_days: number;
+  peer_initiated_days: number;
+  mutual_active_days: number;
+  self_avg_chars: number;
+  peer_avg_chars: number;
+  longest_single_day_count: number;
+  longest_single_day_date: string | null;
+}
+
+export interface AnnualReportDataDto {
+  mode: AnnualReportMode;
+  year: number;
+  available_years: number[];
+  account_id: string;
+  self_display_name: string;
+  peer_session_id: string | null;
+  peer_title: string | null;
+  peer_is_group: boolean;
+  total_messages: number;
+  sent_messages: number;
+  received_messages: number;
+  system_messages: number;
+  sent_ratio_x10: number;
+  active_days: number;
+  total_text_chars: number;
+  active_sessions: number;
+  longest_streak_days: number;
+  longest_streak_start: string | null;
+  longest_streak_end: string | null;
+  busiest_day: DailyMessageCountDto | null;
+  busiest_month: MonthlyMessageTrendDto | null;
+  schedule: ScheduleProfileDto;
+  persona: InteractionPersonaDto;
+  first_message_of_year: AnnualHighlightMessageDto | null;
+  last_message_of_year: AnnualHighlightMessageDto | null;
+  monthly_trend: MonthlyMessageTrendDto[];
+  top_contacts: ContactInteractionRankDto[];
+  media_distribution: MediaKindStatDto[];
+  annual_keywords: WordCloudEntryDto[];
+  top_emoticons: WordCloudEntryDto[];
+  duo_metrics: DuoInteractionMetricsDto | null;
+  cancelled: boolean;
+}
+
+export interface ExportAnnualReportHtmlInput {
+  account_id?: string | null;
+  year?: number | null;
+  peer_session_id?: string | null;
+  include_folded_groups?: boolean;
+  output_dir: string;
+  theme_default?: ThemePreference;
+}
+
+export interface AnnualReportExportReportDto {
+  output_dir: string;
+  html_path: string;
+  year: number;
+  mode: AnnualReportMode;
+  total_messages: number;
+  byte_len: number;
+}
+
+export async function getAnnualReport(
+  input: AnnualReportQueryInput = {},
+): Promise<AnnualReportDataDto> {
+  if (!isTauriRuntime()) {
+    return buildSyntheticAnnualReport(input);
+  }
+  return invoke<AnnualReportDataDto>("get_annual_report", { input });
+}
+
+export async function exportAnnualReportHtml(
+  input: ExportAnnualReportHtmlInput,
+): Promise<AnnualReportExportReportDto> {
+  if (!isTauriRuntime()) {
+    return runSyntheticAnnualReportExport(input);
+  }
+  return invoke<AnnualReportExportReportDto>("export_annual_report_html", {
+    input,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// add-ai-analysis 桌面宿主默认关闭 AI 对话分析 IPC 契约（与 src-tauri/src/ai_analysis.rs 对齐）
+// ---------------------------------------------------------------------------
+
+export type AiProviderKind = "ollama" | "lm_studio" | "openai_compatible";
+
+export type AiAnalysisTaskKind =
+  | "relationship_summary"
+  | "topic_clustering"
+  | "todo_extraction"
+  | "sentiment_trend"
+  | "custom_qa";
+
+export interface AiAnalysisConfigDto {
+  enabled: boolean;
+  provider: AiProviderKind;
+  base_url: string;
+  model: string;
+  max_context_tokens: number;
+  temperature_x100: number;
+  timeout_secs: number;
+  has_api_key: boolean;
+  api_key_fingerprint: string | null;
+  is_local_endpoint: boolean;
+}
+
+export interface SaveAiAnalysisConfigInput {
+  enabled: boolean;
+  provider: AiProviderKind;
+  base_url: string;
+  model: string;
+  max_context_tokens: number;
+  temperature_x100: number;
+  timeout_secs: number;
+  new_api_key?: string | null;
+  clear_api_key?: boolean;
+}
+
+export interface AiConnectionTestDto {
+  reachable: boolean;
+  endpoint_host: string;
+  is_local_endpoint: boolean;
+  models: string[];
+  elapsed_ms: number;
+  message: string;
+}
+
+export interface PrepareAiAnalysisPreviewInput {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  task: AiAnalysisTaskKind;
+  custom_question?: string | null;
+  options: AiCorpusOptions;
+}
+
+export interface AiAnalysisPreviewDto {
+  preview_hash: string;
+  task: AiAnalysisTaskKind;
+  endpoint_summary: string;
+  is_local_endpoint: boolean;
+  model: string;
+  system_prompt: string;
+  redacted_payload: string;
+  included_windows: number;
+  total_windows: number;
+  truncated: boolean;
+  estimated_tokens: number;
+  estimated_chars: number;
+  source_message_count: number;
+  filtered_noise_count: number;
+  merged_burst_count: number;
+  redaction_stats: PrivacyRedactionStats;
+  windows_preview: AiCorpusWindow[];
+}
+
+export interface RunAiAnalysisInput {
+  confirmed_preview_hash: string;
+}
+
+export interface AiAnalysisResultDto {
+  preview_hash: string;
+  task: AiAnalysisTaskKind;
+  provider: AiProviderKind;
+  model: string;
+  endpoint_host: string;
+  is_local_endpoint: boolean;
+  content: string;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  elapsed_ms: number;
+  redaction_stats: PrivacyRedactionStats;
+}
+
+export async function getAiAnalysisConfig(): Promise<AiAnalysisConfigDto> {
+  if (!isTauriRuntime()) {
+    return getSyntheticAiAnalysisConfig();
+  }
+  return invoke<AiAnalysisConfigDto>("get_ai_analysis_config");
+}
+
+export async function saveAiAnalysisConfig(
+  input: SaveAiAnalysisConfigInput,
+): Promise<AiAnalysisConfigDto> {
+  if (!isTauriRuntime()) {
+    return saveSyntheticAiAnalysisConfig(input);
+  }
+  return invoke<AiAnalysisConfigDto>("save_ai_analysis_config", { input });
+}
+
+export async function testAiConnection(): Promise<AiConnectionTestDto> {
+  if (!isTauriRuntime()) {
+    return testSyntheticAiConnection();
+  }
+  return invoke<AiConnectionTestDto>("test_ai_connection");
+}
+
+export async function prepareAiAnalysisPreview(
+  input: PrepareAiAnalysisPreviewInput,
+): Promise<AiAnalysisPreviewDto> {
+  if (!isTauriRuntime()) {
+    return prepareSyntheticAiAnalysisPreview(input);
+  }
+  return invoke<AiAnalysisPreviewDto>("prepare_ai_analysis_preview", { input });
+}
+
+export async function runAiAnalysis(
+  input: RunAiAnalysisInput,
+): Promise<AiAnalysisResultDto> {
+  if (!isTauriRuntime()) {
+    return runSyntheticAiAnalysis(input);
+  }
+  return invoke<AiAnalysisResultDto>("run_ai_analysis", { input });
+}
+
+export async function cancelAiAnalysis(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return cancelSyntheticAiAnalysis();
+  }
+  return invoke<boolean>("cancel_ai_analysis");
 }

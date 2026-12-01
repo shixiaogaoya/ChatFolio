@@ -103,9 +103,10 @@ export function extractSyntheticSearchableText(msg: ViewerMessageDto): string {
     case "emoji":
       return c.card.title || "";
     case "image":
-    case "voice":
     case "video":
       return "";
+    case "voice":
+      return c.transcript?.trim() ?? "";
   }
 }
 

@@ -346,9 +346,13 @@ pub fn extract_searchable_text(msg: &RichMessageRecord) -> String {
             push_clean_fragment(&mut parts, text);
         }
         ParsedContent::Image { .. }
-        | ParsedContent::Voice { .. }
         | ParsedContent::Video { .. }
         | ParsedContent::Emoji { .. } => {}
+        ParsedContent::Voice { transcript, .. } => {
+            if let Some(text) = transcript {
+                push_sanitized_fragment(&mut parts, text);
+            }
+        }
         ParsedContent::File { file_name, .. } => {
             push_clean_fragment(&mut parts, file_name);
         }
@@ -1714,6 +1718,11 @@ mod tests {
                     data_type: 1,
                     kind: MessageKind::Text,
                     summary: huge_summary,
+                    media_md5: None,
+                    thumb_md5: None,
+                    data_id: None,
+                    file_size: None,
+                    media_ext: None,
                     children: Vec::new(),
                 }],
                 truncated_by_depth: false,
@@ -1736,10 +1745,35 @@ mod tests {
             }),
             MessageKind::Transfer,
         );
-        let c_text = extract_searchable_text(&card);
-        assert!(c_text.contains("￥88.00"));
-        assert!(c_text.contains("已收款"));
-        assert!(!c_text.contains("SECRET"));
+        let card_text = extract_searchable_text(&card);
+        assert!(card_text.contains("￥88.00"));
+        assert!(card_text.contains("已收款"));
+        assert!(!card_text.contains("SECRET"));
+
+        let voice_with_transcript = dummy_rich(
+            ParsedContent::Voice {
+                length_ms: Some(3200),
+                voice_format: Some(4),
+                client_msg_id: Some("c1".to_owned()),
+                transcript: Some("明早十点同步 offline v2 验收进度".to_owned()),
+            },
+            MessageKind::Voice,
+        );
+        assert_eq!(
+            extract_searchable_text(&voice_with_transcript),
+            "明早十点同步 offline v2 验收进度"
+        );
+
+        let voice_empty_or_sensitive = dummy_rich(
+            ParsedContent::Voice {
+                length_ms: Some(1500),
+                voice_format: Some(4),
+                client_msg_id: None,
+                transcript: Some("aeskey=SECRET_LEAK_TOKEN".to_owned()),
+            },
+            MessageKind::Voice,
+        );
+        assert_eq!(extract_searchable_text(&voice_empty_or_sensitive), "");
     }
 
     #[test]

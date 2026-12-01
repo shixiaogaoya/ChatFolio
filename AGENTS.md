@@ -31,7 +31,7 @@ src/              # （init-tauri-shell 引入）React + TypeScript + Vite + Tai
 
 ## 五条不可妥协红线
 
-1. **核心层零联网**：`crates/core-*` 严禁引入任何 HTTP 客户端或外连代码；仅 `src-tauri` 允许集成 `tauri-plugin-updater` 做签名检查更新。
+1. **核心层零联网**：`crates/core-*` 严禁引入任何 HTTP 客户端或外连代码；仅 `src-tauri` 允许集成默认关闭的 `tauri-plugin-updater` 做签名检查更新，以及在用户显式启用并经强制脱敏预览确认后请求本机推理服务（Ollama / LM Studio）或自填 BYOK 云端 API。
 2. **源数据严格只读**：严禁写入、加锁或修改微信 `xwechat_files` 原目录；所有解密与解码产物统一写入用户指定的工作目录。
 3. **最小只读权限与零注入**：扫描微信进程内存仅允许申请 `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION`，严禁 `PROCESS_ALL_ACCESS`、远程注入或调试器代码进入主仓库。
 4. **严禁真隐私与大二进制入库**：禁止向 Git 提交真实 `wxid`、密钥、`kvcomm` 统计文件、真实 `.db`/`.dat` 或 `ffmpeg.exe` 等大体积二进制；测试一律使用代码合成样本。

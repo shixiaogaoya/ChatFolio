@@ -11,12 +11,14 @@ use chatfolio_core_crypto::test_support::{
 use chatfolio_core_key::{
     AccountSourceKind, CandidateKeyEncoding, ConfigCipherRule, ExternalKeyProvider,
     InMemoryScanSource, KeyError, KeyHex, KeyMode, KeyProvider, KeyRequest, KeyResponse, KeySet,
-    MIN_PROCESS_READ_ACCESS, ManualKeyProvider, MemoryMarkerRule, OfflineV2MediaKey,
-    PeFeatureRule, ProviderSource, ScanControl, ScanPhase, ScanProgress, ScanRuleSet,
-    VaultMetadata, discover_providers, inspect_pe_bytes, list_vault_accounts,
-    load_and_verify_vault, read_vault_metadata_and_v2_key, remove_vault, save_verified_vault,
-    scan_with_source,
-    scan_with_source_controlled, vault_file_path,
+    MIN_PROCESS_READ_ACCESS, ManualKeyProvider, MemoryMarkerRule, OfflineEmoticonKey,
+    OfflineV2MediaKey, PeFeatureRule, ProviderSource, RulePackSource, ScanControl, ScanPhase,
+    ScanProgress, ScanRuleSet, VaultMetadata, WechatProbeStatus, diagnose_pe_bytes,
+    discover_providers, extract_pe_file_version, inspect_pe_bytes, list_vault_accounts,
+    load_and_verify_vault, load_effective_scan_rules, load_rule_pack_from_file,
+    probe_wechat_runtime_diagnostics, read_vault_metadata_and_media_keys,
+    read_vault_metadata_and_v2_key, remove_vault, save_verified_vault, scan_with_source,
+    scan_with_source_controlled, vault_file_path, version_matches_range,
 };
 use tempfile::tempdir;
 
@@ -1378,4 +1380,280 @@ fn legacy_pbkdf2_scan_preserves_passphrase_mode() {
             .map(KeyHex::mode),
         Some(KeyMode::Passphrase)
     );
+}
+
+#[test]
+fn manual_emoticon_key_persists_across_dpapi_vault_offline_read() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let workspace = dir.path().join("workspace");
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("offline").join("db_storage");
+
+    let key_a = parse_key(MASTER_HEX_A);
+    create_synthetic_db(
+        &scratch,
+        &db_storage.join("contact").join("contact.db"),
+        &key_a,
+        0x44,
+    );
+
+    let emoticon_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let provider = ManualKeyProvider::from_parts_with_emoticon(
+        Some(MASTER_HEX_A),
+        &BTreeMap::new(),
+        Some((V2_AES_HEX, 0x3C)),
+        Some(emoticon_hex),
+    )
+    .unwrap_or_else(|e| panic!("manual provider with emoticon key failed: {e}"));
+
+    let verified_ks = provider
+        .acquire_verified_keyset(&KeyRequest::new(
+            "offline_em_01",
+            "wxid_synthetic_em",
+            db_storage.to_string_lossy().as_ref(),
+        ))
+        .unwrap_or_else(|e| panic!("verify manual keyset failed: {e}"));
+    let expected_em = OfflineEmoticonKey::from_aes_hex(emoticon_hex)
+        .unwrap_or_else(|e| panic!("parse expected emoticon key failed: {e}"));
+    assert_eq!(verified_ks.emoticon_key.as_ref(), Some(&expected_em));
+
+    let meta = VaultMetadata::new(
+        "offline_em_01",
+        "wxid_synthetic_em",
+        AccountSourceKind::ManualImport,
+        db_storage.to_string_lossy().as_ref(),
+    );
+    save_verified_vault(&workspace, &meta, &verified_ks, &[])
+        .unwrap_or_else(|e| panic!("save vault failed: {e}"));
+
+    fs::remove_dir_all(&db_storage).unwrap_or_else(|e| panic!("remove db_storage failed: {e}"));
+    let (_loaded_meta, media_keys) = read_vault_metadata_and_media_keys(&workspace, "offline_em_01")
+        .unwrap_or_else(|e| panic!("read offline media keys failed: {e}"));
+    assert_eq!(media_keys.emoticon_key.as_ref(), Some(&expected_em));
+    assert_eq!(
+        media_keys.emoticon_key.as_ref().map(OfflineEmoticonKey::redacted_tag),
+        Some(expected_em.redacted_tag())
+    );
+}
+
+fn build_synthetic_vs_fixed_file_info(major: u16, minor: u16, build: u16, rev: u16) -> Vec<u8> {
+    let mut rsrc = Vec::with_capacity(80);
+    rsrc.extend_from_slice(b"\x00\x00VS_VERSION_INFO\x00\x00");
+    // VS_FIXEDFILEINFO (52 bytes): dwSignature = 0xFEEF04BD, dwStrucVersion = 0x00010000
+    rsrc.extend_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+    rsrc.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+    let ver_high = (u32::from(major) << 16) | u32::from(minor);
+    let ver_low = (u32::from(build) << 16) | u32::from(rev);
+    rsrc.extend_from_slice(&ver_high.to_le_bytes());
+    rsrc.extend_from_slice(&ver_low.to_le_bytes());
+    rsrc.extend_from_slice(&ver_high.to_le_bytes());
+    rsrc.extend_from_slice(&ver_low.to_le_bytes());
+    rsrc.resize(rsrc.len() + 36, 0);
+    rsrc
+}
+
+fn build_minimal_pe64_with_rdata_and_rsrc(rdata_payload: &[u8], rsrc_payload: &[u8]) -> Vec<u8> {
+    const PE_OFFSET: u32 = 0x80;
+    const FILE_HDR_OFFSET: usize = PE_OFFSET as usize + 4;
+    const OPT_HDR_OFFSET: usize = FILE_HDR_OFFSET + 20;
+    const OPT_HDR_SIZE: u16 = 0xf0;
+    const SEC0_OFFSET: usize = OPT_HDR_OFFSET + OPT_HDR_SIZE as usize;
+    const SEC1_OFFSET: usize = SEC0_OFFSET + 40;
+    const RAW0_OFFSET: u32 = 0x400;
+
+    let rdata_size = rdata_payload.len().max(0x40);
+    let raw1_offset_usize = RAW0_OFFSET as usize + ((rdata_size + 0x1ff) & !0x1ff);
+    let rsrc_size = rsrc_payload.len().max(0x40);
+    let total_len = raw1_offset_usize + rsrc_size;
+    let mut img = vec![0_u8; total_len];
+
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3c..0x40].copy_from_slice(&PE_OFFSET.to_le_bytes());
+    img[PE_OFFSET as usize..PE_OFFSET as usize + 4].copy_from_slice(b"PE\0\0");
+
+    img[FILE_HDR_OFFSET..FILE_HDR_OFFSET + 2].copy_from_slice(&0x8664_u16.to_le_bytes());
+    img[FILE_HDR_OFFSET + 2..FILE_HDR_OFFSET + 4].copy_from_slice(&2_u16.to_le_bytes());
+    img[FILE_HDR_OFFSET + 16..FILE_HDR_OFFSET + 18].copy_from_slice(&OPT_HDR_SIZE.to_le_bytes());
+    img[FILE_HDR_OFFSET + 18..FILE_HDR_OFFSET + 20].copy_from_slice(&0x2022_u16.to_le_bytes());
+
+    img[OPT_HDR_OFFSET..OPT_HDR_OFFSET + 2].copy_from_slice(&0x020b_u16.to_le_bytes());
+    img[OPT_HDR_OFFSET + 32..OPT_HDR_OFFSET + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 36..OPT_HDR_OFFSET + 40].copy_from_slice(&0x200_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 56..OPT_HDR_OFFSET + 60].copy_from_slice(&0x4000_u32.to_le_bytes());
+    img[OPT_HDR_OFFSET + 60..OPT_HDR_OFFSET + 64].copy_from_slice(&RAW0_OFFSET.to_le_bytes());
+    img[OPT_HDR_OFFSET + 92..OPT_HDR_OFFSET + 96].copy_from_slice(&16_u32.to_le_bytes());
+
+    // SectionHeader[0]: ".rdata"
+    let rdata_len_u32 = u32::try_from(rdata_size).unwrap_or(0x40);
+    img[SEC0_OFFSET..SEC0_OFFSET + 6].copy_from_slice(b".rdata");
+    img[SEC0_OFFSET + 8..SEC0_OFFSET + 12].copy_from_slice(&rdata_len_u32.to_le_bytes());
+    img[SEC0_OFFSET + 12..SEC0_OFFSET + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+    img[SEC0_OFFSET + 16..SEC0_OFFSET + 20].copy_from_slice(&rdata_len_u32.to_le_bytes());
+    img[SEC0_OFFSET + 20..SEC0_OFFSET + 24].copy_from_slice(&RAW0_OFFSET.to_le_bytes());
+    img[SEC0_OFFSET + 36..SEC0_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+    // SectionHeader[1]: ".rsrc"
+    let raw1_u32 = u32::try_from(raw1_offset_usize).unwrap_or(0x600);
+    let rsrc_len_u32 = u32::try_from(rsrc_size).unwrap_or(0x40);
+    img[SEC1_OFFSET..SEC1_OFFSET + 5].copy_from_slice(b".rsrc");
+    img[SEC1_OFFSET + 8..SEC1_OFFSET + 12].copy_from_slice(&rsrc_len_u32.to_le_bytes());
+    img[SEC1_OFFSET + 12..SEC1_OFFSET + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+    img[SEC1_OFFSET + 16..SEC1_OFFSET + 20].copy_from_slice(&rsrc_len_u32.to_le_bytes());
+    img[SEC1_OFFSET + 20..SEC1_OFFSET + 24].copy_from_slice(&raw1_u32.to_le_bytes());
+    img[SEC1_OFFSET + 36..SEC1_OFFSET + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+    img[RAW0_OFFSET as usize..RAW0_OFFSET as usize + rdata_payload.len()]
+        .copy_from_slice(rdata_payload);
+    img[raw1_offset_usize..raw1_offset_usize + rsrc_payload.len()].copy_from_slice(rsrc_payload);
+    img
+}
+
+fn prepare_layered_rule_fixture(install_dir: &Path, workspace: &Path) {
+    fs::write(
+        install_dir.join("key-rules/01-install.json"),
+        r#"{
+            "schema_version": 1,
+            "pack_id": "install-custom",
+            "config_cipher_rules": [{
+                "name": "wx4_custom_v49",
+                "anchor_string": "com.Tencent.WCDB.Custom49",
+                "node_back_offset": 16,
+                "config_ptr_offset": 40,
+                "blob_object_offset": 16,
+                "blob_ptr_offset": 8,
+                "blob_len_offset": 16,
+                "xor_masks_hex": ["ff"]
+            }]
+        }"#,
+    )
+    .unwrap_or_else(|e| panic!("write install rule failed: {e}"));
+    fs::write(install_dir.join("key-rules/99-broken.json"), "{ not json")
+        .unwrap_or_else(|e| panic!("write broken rule failed: {e}"));
+    fs::write(
+        workspace.join("key-rules/10-ws.json"),
+        r#"{
+            "schema_version": 1,
+            "pack_id": "ws-override",
+            "config_cipher_rules": [{
+                "name": "wx4_custom_v49",
+                "min_version": "4.9.0.0",
+                "max_version": "4.9.x",
+                "anchor_string": "com.Tencent.WCDB.Custom49",
+                "node_back_offset": 16,
+                "config_ptr_offset": 40,
+                "blob_object_offset": 136,
+                "blob_ptr_offset": 8,
+                "blob_len_offset": 16,
+                "xor_masks_hex": ["55"]
+            }],
+            "pe_rules": [{
+                "name": "custom_v49_pe",
+                "section_name": ".rdata",
+                "pattern_ascii": "com.Tencent.WCDB.Custom49"
+            }]
+        }"#,
+    )
+    .unwrap_or_else(|e| panic!("write workspace rule failed: {e}"));
+}
+
+#[test]
+fn external_rule_pack_overrides_builtin_and_scans_with_hmac_gate() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let install_dir = dir.path().join("install");
+    let workspace = dir.path().join("workspace");
+    let scratch = dir.path().join("scratch");
+    let db_storage = dir.path().join("db_storage");
+    fs::create_dir_all(install_dir.join("key-rules"))
+        .unwrap_or_else(|e| panic!("create install key-rules failed: {e}"));
+    fs::create_dir_all(workspace.join("key-rules"))
+        .unwrap_or_else(|e| panic!("create workspace key-rules failed: {e}"));
+    fs::create_dir_all(scratch.join("raw"))
+        .unwrap_or_else(|e| panic!("create scratch/raw failed: {e}"));
+    fs::create_dir_all(db_storage.join("contact"))
+        .unwrap_or_else(|e| panic!("create db_storage/contact failed: {e}"));
+
+    let key = parse_key(MASTER_HEX_A);
+    write_synthetic_raw_key_encrypted_db(
+        &scratch.join("raw"),
+        &db_storage.join("contact/contact.db"),
+        &key,
+        [0x66; 16],
+        &["CREATE TABLE t(id INTEGER PRIMARY KEY);"],
+    )
+    .unwrap_or_else(|e| panic!("write raw encrypted db failed: {e}"));
+
+    prepare_layered_rule_fixture(&install_dir, &workspace);
+
+    let loaded = load_effective_scan_rules(Some(&workspace), Some(&install_dir), None)
+        .unwrap_or_else(|e| panic!("load_effective_scan_rules failed: {e}"));
+    assert_eq!(loaded.warnings.len(), 1);
+    assert!(loaded.packs.iter().any(|p| p.pack_id == "ws-override"));
+
+    let invalid_path = dir.path().join("bad_schema.json");
+    fs::write(&invalid_path, r#"{"schema_version":99,"pack_id":"bad"}"#)
+        .unwrap_or_else(|e| panic!("write invalid schema failed: {e}"));
+    let err = load_rule_pack_from_file(&invalid_path, RulePackSource::Explicit)
+        .err()
+        .unwrap_or_else(|| panic!("bad schema_version must return InvalidRulePack"));
+    assert_eq!(err.code(), "INVALID_RULE_PACK");
+
+    let anchor = b"com.Tencent.WCDB.Custom49\0";
+    let pe_bytes = build_minimal_pe64_with_rdata(anchor);
+    let mod_base: usize = 0x1_8000_0000;
+    let heap_base: usize = 0x2_0000_0000;
+    let blob_plain = format!("x'{MASTER_HEX_A}{}'", format_salt_hex(&[0x66_u8; 16]));
+    let blob_masked: Vec<u8> = blob_plain.as_bytes().iter().map(|b| b ^ 0x55_u8).collect();
+
+    let mut heap = vec![0_u8; 0x1000];
+    heap[0x10..0x18].copy_from_slice(&(mod_base as u64 + 0x1000).to_le_bytes());
+    heap[0x18..0x20].copy_from_slice(&25_u64.to_le_bytes());
+    heap[0x28..0x30].copy_from_slice(&(heap_base as u64 + 0x100).to_le_bytes());
+    heap[0x100 + 0x88 + 0x08..0x100 + 0x88 + 0x10]
+        .copy_from_slice(&(heap_base as u64 + 0x200).to_le_bytes());
+    heap[0x100 + 0x88 + 0x10..0x100 + 0x88 + 0x18]
+        .copy_from_slice(&(blob_masked.len() as u64).to_le_bytes());
+    heap[0x200..0x200 + blob_masked.len()].copy_from_slice(&blob_masked);
+
+    let source = InMemoryScanSource::new()
+        .with_pe_bytes(pe_bytes)
+        .with_module_base_addr(mod_base)
+        .with_region(mod_base + 0x1000, anchor.to_vec())
+        .with_region(heap_base, heap);
+
+    let outcome = scan_with_source(&source, &loaded.rules, &db_storage, None, &[])
+        .unwrap_or_else(|e| panic!("scan with merged external rules failed: {e}"));
+    assert_eq!(
+        outcome.key_set.resolve_for_db("contact/contact.db"),
+        Some(&key.with_mode(KeyMode::RawEncKey))
+    );
+}
+
+#[test]
+fn pe_version_and_runtime_diagnostics_redact_sensitive_info() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let anchor = b"com.Tencent.WCDB.Config.Cipher\0PRAGMA cipher_page_size = 4096;\0";
+    let rsrc = build_synthetic_vs_fixed_file_info(4, 2, 1, 18);
+    let pe_bytes = build_minimal_pe64_with_rdata_and_rsrc(anchor, &rsrc);
+
+    assert_eq!(extract_pe_file_version(&pe_bytes).as_deref(), Some("4.2.1.18"));
+    assert!(version_matches_range("4.2.1.18", Some("4.1.0"), Some("4.2.x")));
+    assert!(!version_matches_range("4.0.9.1", Some("4.1.0"), None));
+
+    let rules = ScanRuleSet::default_wechat4();
+    let diag = diagnose_pe_bytes(&pe_bytes, &rules)
+        .unwrap_or_else(|e| panic!("diagnose_pe_bytes failed: {e}"));
+    assert_eq!(diag.status, WechatProbeStatus::PeFileProbed);
+    assert_eq!(diag.is_64bit, Some(true));
+    assert_eq!(diag.detected_version.as_deref(), Some("4.2.1.18"));
+    assert_ne!(diag.matched_pe_rules, Vec::<String>::new());
+    assert_ne!(diag.compatible_config_cipher_rules, Vec::<String>::new());
+
+    let pe_file = dir.path().join("secret_username_dir_Weixin.dll");
+    fs::write(&pe_file, &pe_bytes).unwrap_or_else(|e| panic!("write pe file failed: {e}"));
+    let probed = probe_wechat_runtime_diagnostics(&rules, Some(&pe_file));
+    assert_eq!(probed.status, WechatProbeStatus::PeFileProbed);
+    assert_eq!(probed.detected_version.as_deref(), Some("4.2.1.18"));
+    let json = serde_json::to_string(&probed).unwrap_or_else(|e| panic!("serialize diag failed: {e}"));
+    assert!(!json.contains("secret_username_dir"));
+    assert!(!json.contains("C:\\"));
 }

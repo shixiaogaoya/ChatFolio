@@ -146,7 +146,11 @@ pub fn export_accounts_json(
             (None, BTreeMap::new())
         };
 
-    let mut store = ExportAssetStore::new(&output_dir);
+    let mut store = ExportAssetStore::with_limits(
+        &output_dir,
+        request.media.max_single_file_bytes,
+        request.media.max_total_media_bytes,
+    );
     let mut totals = ExportRunTotals::new();
 
     if is_cancelled(cancel) {

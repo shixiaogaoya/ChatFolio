@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chatfolio_core_db::synthetic::generate_synthetic_account;
-use chatfolio_core_db::{AccountBinding, AccountDb};
+use chatfolio_core_db::{AccountBinding, AccountDb, read_plaintext_import_metadata};
 use chatfolio_core_export::{
     ExportAccountSource, ExportProgress, HtmlExportReport, HtmlExportRequest, HtmlThemeDefault,
     JsonExportReport, JsonExportRequest, MarkdownExportReport, MarkdownExportRequest,
-    MediaExportOptions, export_accounts_html, export_accounts_json, export_accounts_markdown,
+    MediaExportOptions, OfficeExportFormat, OfficeExportReport, OfficeExportRequest,
+    export_accounts_html, export_accounts_json, export_accounts_markdown, export_accounts_office,
 };
-use chatfolio_core_key::{read_vault_metadata_and_v2_key, validate_account_id};
-use chatfolio_core_media::{AccountMediaCache, V2ImageKeySpec};
+use chatfolio_core_key::{read_vault_metadata_and_media_keys, validate_account_id};
+use chatfolio_core_media::{AccountMediaCache, EmoticonKeySpec, V2ImageKeySpec};
 
 use crate::parse_flag_value;
 
@@ -29,11 +30,17 @@ enum ExportSubcommand {
     Html,
     Markdown,
     Json,
+    Csv,
+    Xlsx,
+    Docx,
+    Txt,
+    Contacts,
     DemoHtml,
     Demo,
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct ExportCliArgs {
     workspace: Option<PathBuf>,
     account: Option<String>,
@@ -42,6 +49,11 @@ struct ExportCliArgs {
     since: Option<i64>,
     until: Option<i64>,
     no_media: bool,
+    with_media: bool,
+    include_videos: bool,
+    include_files: bool,
+    max_file_bytes: Option<u64>,
+    max_total_bytes: Option<u64>,
     theme: HtmlThemeDefault,
     cursor_path: Option<PathBuf>,
     cursor_out_path: Option<PathBuf>,
@@ -70,6 +82,11 @@ pub fn run(args: &[String]) -> ExitCode {
         "html" => ExportSubcommand::Html,
         "markdown" => ExportSubcommand::Markdown,
         "json" => ExportSubcommand::Json,
+        "csv" => ExportSubcommand::Csv,
+        "xlsx" => ExportSubcommand::Xlsx,
+        "docx" => ExportSubcommand::Docx,
+        "txt" => ExportSubcommand::Txt,
+        "contacts" => ExportSubcommand::Contacts,
         "demo-html" => ExportSubcommand::DemoHtml,
         "demo" => ExportSubcommand::Demo,
         other => {
@@ -89,6 +106,11 @@ pub fn run(args: &[String]) -> ExitCode {
         ExportSubcommand::Html => run_html(rest),
         ExportSubcommand::Markdown => run_markdown(rest),
         ExportSubcommand::Json => run_json(rest),
+        ExportSubcommand::Csv => run_office(rest, OfficeExportFormat::Csv),
+        ExportSubcommand::Xlsx => run_office(rest, OfficeExportFormat::Xlsx),
+        ExportSubcommand::Docx => run_office(rest, OfficeExportFormat::Docx),
+        ExportSubcommand::Txt => run_office(rest, OfficeExportFormat::Txt),
+        ExportSubcommand::Contacts => run_office(rest, OfficeExportFormat::Contacts),
         ExportSubcommand::DemoHtml => run_demo_html(rest),
         ExportSubcommand::Demo => run_demo(rest),
     };
@@ -151,6 +173,17 @@ fn parse_export_args(args: &[String], sub: ExportSubcommand) -> Result<ExportCli
                 parsed.until = Some(ts);
             }
             "--no-media" => parsed.no_media = true,
+            "--with-media" => parsed.with_media = true,
+            "--include-videos" => parsed.include_videos = true,
+            "--include-files" => parsed.include_files = true,
+            "--max-file-mb" => {
+                parsed.max_file_bytes =
+                    Some(parse_positive_mib_bytes(args, &mut idx, "--max-file-mb")?);
+            }
+            "--max-total-mb" => {
+                parsed.max_total_bytes =
+                    Some(parse_positive_mib_bytes(args, &mut idx, "--max-total-mb")?);
+            }
             "--theme" if sub == ExportSubcommand::Html => {
                 let raw = parse_flag_value(args, &mut idx, "--theme")?;
                 parsed.theme = parse_theme(&raw)?;
@@ -216,10 +249,20 @@ fn prepare_workspace_sources(parsed: &ExportCliArgs) -> Result<PreparedExportInp
         )?);
     }
 
+    if parsed.no_media && (parsed.with_media || parsed.include_videos || parsed.include_files) {
+        return Err("--no-media 与 --with-media / --include-videos / --include-files 互斥".to_owned());
+    }
+
     let media = if parsed.no_media {
         MediaExportOptions::none()
     } else {
-        MediaExportOptions::all()
+        MediaExportOptions {
+            include_videos: parsed.include_videos,
+            include_files: parsed.include_files,
+            max_single_file_bytes: parsed.max_file_bytes,
+            max_total_media_bytes: parsed.max_total_bytes,
+            ..MediaExportOptions::all()
+        }
     };
     let session_ids = (!parsed.sessions.is_empty()).then(|| parsed.sessions.clone());
     Ok(PreparedExportInputs {
@@ -318,6 +361,57 @@ fn run_json(args: &[String]) -> Result<(), String> {
 
     print_json_report("[export json]", &report);
     Ok(())
+}
+
+fn run_office(args: &[String], format: OfficeExportFormat) -> Result<(), String> {
+    let sub = match format {
+        OfficeExportFormat::Csv => ExportSubcommand::Csv,
+        OfficeExportFormat::Xlsx => ExportSubcommand::Xlsx,
+        OfficeExportFormat::Docx => ExportSubcommand::Docx,
+        OfficeExportFormat::Txt => ExportSubcommand::Txt,
+        OfficeExportFormat::Contacts => ExportSubcommand::Contacts,
+    };
+    let parsed = parse_export_args(args, sub)?;
+    let prep = prepare_workspace_sources(&parsed)?;
+    let media = if !parsed.no_media
+        && (parsed.with_media || parsed.include_videos || parsed.include_files)
+    {
+        prep.media
+    } else {
+        MediaExportOptions::none()
+    };
+
+    let req = OfficeExportRequest {
+        format,
+        accounts: prep.sources,
+        output_dir: prep.out_dir,
+        session_ids: prep.session_ids,
+        start_timestamp: parsed.since,
+        end_timestamp: parsed.until,
+        media,
+    };
+
+    let on_progress = make_progress_printer("export office");
+    let report = export_accounts_office(&req, None, Some(&on_progress))
+        .map_err(|err| format!("执行 {} 离线导出失败: {err}", format.as_str()))?;
+    drop(req);
+
+    print_office_report(&report);
+    Ok(())
+}
+
+fn print_office_report(report: &OfficeExportReport) {
+    println!(
+        "[export {}] 完成: accounts={}, sessions={}, contacts={}, messages={}, files_written={}, assets_written={}, index={}",
+        report.format.as_str(),
+        report.account_count,
+        report.session_count,
+        report.contact_count,
+        report.total_messages,
+        report.files_written,
+        report.assets_written,
+        report.index_path.display()
+    );
 }
 
 fn parse_demo_args(args: &[String]) -> Result<DemoArgs, String> {
@@ -836,22 +930,36 @@ fn open_workspace_account_source(
         ));
     }
 
-    let (vault_meta, offline_v2) = match read_vault_metadata_and_v2_key(workspace, account_id) {
-        Ok((meta, opt_v2)) => (Some(meta), opt_v2),
-        Err(_) => (None, None),
-    };
+    let (vault_meta, offline_v2, offline_emoticon) =
+        match read_vault_metadata_and_media_keys(workspace, account_id) {
+            Ok((meta, media_keys)) => (
+                Some(meta),
+                media_keys.v2_media_key,
+                media_keys.emoticon_key,
+            ),
+            Err(_) => (None, None, None),
+        };
+    let plaintext_meta = read_plaintext_import_metadata(workspace, account_id)
+        .ok()
+        .flatten();
 
     let wxid = vault_meta
         .as_ref()
         .map(|m| m.wxid.trim())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            plaintext_meta
+                .as_ref()
+                .map(|m| m.wxid.trim())
+                .filter(|s| !s.is_empty())
+        })
         .map_or_else(
             || extract_wxid_from_account_id(account_id),
             ToOwned::to_owned,
         );
 
-    let source_account_dir = resolve_source_dir_override(source_dir_override, account_id).or_else(
-        || {
+    let source_account_dir = resolve_source_dir_override(source_dir_override, account_id)
+        .or_else(|| {
             vault_meta.as_ref().and_then(|meta| {
                 resolve_source_from_vault_paths(
                     &meta.db_storage_dir,
@@ -859,13 +967,25 @@ fn open_workspace_account_source(
                     account_id,
                 )
             })
-        },
-    );
+        })
+        .or_else(|| {
+            plaintext_meta
+                .as_ref()
+                .and_then(|meta| meta.source_account_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        });
 
     let v2_key = offline_v2
         .as_ref()
         .map(V2ImageKeySpec::from_offline_key);
     drop(offline_v2);
+    let emoticon_key = offline_emoticon
+        .as_ref()
+        .map(EmoticonKeySpec::from_offline_key);
+    drop(offline_emoticon);
 
     let binding = AccountBinding {
         account_id: account_id.to_owned(),
@@ -888,7 +1008,7 @@ fn open_workspace_account_source(
         media_cache,
         source_account_dir,
         v2_key,
-        emoticon_key: None,
+        emoticon_key,
         ffmpeg_path: ffmpeg_path.map(Path::to_path_buf),
         workspace_db_dir: db_dir,
     })
@@ -1009,11 +1129,33 @@ fn create_exclusive_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
     Err("创建唯一临时演示目录重试次数耗尽".to_owned())
 }
 
+fn parse_positive_mib_bytes(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<u64, String> {
+    let raw = parse_flag_value(args, idx, flag)?;
+    let mb = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|err| format!("{flag} 必须为正整数（单位 MiB）: {err}"))?;
+    if mb == 0 {
+        return Err(format!("{flag} 必须大于 0 MiB"));
+    }
+    mb.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("{flag} 换算为字节后发生整数溢出"))
+}
+
 pub fn print_help() {
     println!("用法: chatfolio-cli export <子命令> [选项]");
-    println!("  html       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media] [--theme system|light|dark] [--ffmpeg <path>] [--source-dir <dir>]");
-    println!("  markdown   --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media] [--ffmpeg <path>] [--source-dir <dir>]");
-    println!("  json       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--cursor <file>] [--cursor-out <file>] [--no-media] [--ffmpeg <path>] [--source-dir <dir>]");
+    println!("  html       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media] [--include-videos] [--include-files] [--max-file-mb <n>] [--max-total-mb <n>] [--theme system|light|dark] [--ffmpeg <path>] [--source-dir <dir>]");
+    println!("  markdown   --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media] [--include-videos] [--include-files] [--max-file-mb <n>] [--max-total-mb <n>] [--ffmpeg <path>] [--source-dir <dir>]");
+    println!("  json       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--cursor <file>] [--cursor-out <file>] [--no-media] [--include-videos] [--include-files] [--max-file-mb <n>] [--max-total-mb <n>] [--ffmpeg <path>] [--source-dir <dir>]");
+    println!("  csv        --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media|--with-media] [--source-dir <dir>]");
+    println!("  xlsx       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media|--with-media] [--source-dir <dir>]");
+    println!("  docx       --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media|--with-media] [--source-dir <dir>]");
+    println!("  txt        --workspace <dir> --account <id[,id2]|all> --out <dir> [--session <id>] [--since <ts>] [--until <ts>] [--no-media|--with-media] [--source-dir <dir>]");
+    println!("  contacts   --workspace <dir> --account <id[,id2]|all> --out <dir> [--source-dir <dir>]");
     println!("  demo       [--out <dir>] [--no-media] [--theme system|light|dark]");
     println!("  demo-html  [--out <dir>] [--no-media] [--theme system|light|dark]");
 }

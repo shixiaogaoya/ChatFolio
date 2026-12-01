@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import {
   formatByteSize,
   formatMessageTime,
+  getForwardedSubMediaId,
   getViewerWxamBadgeMeta,
   type ViewerMediaLoader,
 } from "@/components/viewer/viewerUtils";
@@ -32,16 +33,125 @@ export interface MessageDetailModalProps {
   message: ViewerMessageDto | null;
   mode: DetailModalMode;
   mediaLoader: ViewerMediaLoader;
+  disableEscape?: boolean;
   onClose: () => void;
+  onOpenLightboxItem?: (itemId: string) => void;
   onAccountBusy?: (err: AppError) => void;
 }
 
-function ForwardedTreeNode({
+function ForwardedSubMediaPreview({
+  message,
   item,
-  depth = 0,
+  pathIndices,
+  mediaLoader,
+  onOpenLightboxItem,
+  onAccountBusy,
 }: {
+  message: ViewerMessageDto;
   item: ViewerForwardedItemDto;
+  pathIndices: number[];
+  mediaLoader: ViewerMediaLoader;
+  onOpenLightboxItem?: (itemId: string) => void;
+  onAccountBusy?: (err: AppError) => void;
+}) {
+  const hasLocator = Boolean(item.media_md5 || item.thumb_md5 || item.data_id);
+  const isMedia = item.kind === "image" || item.kind === "emoji";
+  const [url, setUrl] = useState<string | null>(null);
+  const [poolKey, setPoolKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isMedia || !hasLocator) {
+      return;
+    }
+    let cancelled = false;
+    void mediaLoader
+      .loadImageUrl({
+        md5: item.media_md5 ?? null,
+        thumbMd5: item.thumb_md5 ?? null,
+        recordDataId: item.data_id ?? null,
+        timestamp: message.timestamp,
+        sessionId: message.session_id,
+        kind: item.kind === "emoji" ? "emoji" : "image",
+        variant: "thumb",
+        isStale: () => cancelled,
+      })
+      .then((res) => {
+        if (!cancelled && res) {
+          setUrl(res.url);
+          setPoolKey(res.poolKey);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          const parsed = parseAppError(err);
+          if (parsed.code === "ACCOUNT_BUSY") {
+            onAccountBusy?.(parsed);
+          }
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasLocator, isMedia, item, mediaLoader, message, onAccountBusy]);
+
+  useEffect(() => {
+    if (!poolKey || !url) {
+      return;
+    }
+    mediaLoader.retainImage(poolKey);
+    return () => mediaLoader.releaseImage(poolKey);
+  }, [poolKey, url, mediaLoader]);
+
+  if (!isMedia || !hasLocator) {
+    return null;
+  }
+
+  const lightboxId = getForwardedSubMediaId(message, pathIndices);
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 pt-1">
+      {url ? (
+        <button
+          type="button"
+          onClick={() => onOpenLightboxItem?.(lightboxId)}
+          className="group overflow-hidden rounded-md border bg-muted/40 p-1 transition hover:border-primary/60"
+          title="点击在灯箱中查看原图"
+        >
+          <img
+            src={url}
+            alt={item.summary || "子媒体预览"}
+            className="max-h-28 max-w-44 rounded object-contain"
+          />
+        </button>
+      ) : (
+        <span className="rounded border border-dashed px-2 py-1 font-mono text-[10px] text-muted-foreground">
+          {item.media_md5
+            ? `MD5 ${item.media_md5.slice(0, 10)}`
+            : item.data_id
+              ? `ID ${item.data_id}`
+              : "子媒体"}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function ForwardedTreeNode({
+  message,
+  item,
+  pathIndices,
+  depth = 0,
+  mediaLoader,
+  onOpenLightboxItem,
+  onAccountBusy,
+}: {
+  message: ViewerMessageDto;
+  item: ViewerForwardedItemDto;
+  pathIndices: number[];
   depth?: number;
+  mediaLoader: ViewerMediaLoader;
+  onOpenLightboxItem?: (itemId: string) => void;
+  onAccountBusy?: (err: AppError) => void;
 }) {
   return (
     <div
@@ -64,13 +174,26 @@ function ForwardedTreeNode({
           ? renderWechatTextWithEmoticons(item.summary)
           : "(空摘要)"}
       </div>
+      <ForwardedSubMediaPreview
+        message={message}
+        item={item}
+        pathIndices={pathIndices}
+        mediaLoader={mediaLoader}
+        onOpenLightboxItem={onOpenLightboxItem}
+        onAccountBusy={onAccountBusy}
+      />
       {item.children.length > 0 && (
         <div className="pt-1 space-y-1">
           {item.children.map((child, idx) => (
             <ForwardedTreeNode
               key={`${depth}-${idx}-${child.sender_name}-${child.timestamp_label}`}
+              message={message}
               item={child}
+              pathIndices={[...pathIndices, idx]}
               depth={depth + 1}
+              mediaLoader={mediaLoader}
+              onOpenLightboxItem={onOpenLightboxItem}
+              onAccountBusy={onAccountBusy}
             />
           ))}
         </div>
@@ -84,7 +207,9 @@ export function MessageDetailModal({
   message,
   mode,
   mediaLoader,
+  disableEscape = false,
   onClose,
+  onOpenLightboxItem,
   onAccountBusy,
 }: MessageDetailModalProps) {
   const [imageLoading, setImageLoading] = useState(false);
@@ -97,7 +222,7 @@ export function MessageDetailModal({
   const [imageLoadFailed, setImageLoadFailed] = useState(false);
 
   useEffect(() => {
-    if (!message) {
+    if (!message || disableEscape) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -109,7 +234,7 @@ export function MessageDetailModal({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [message, onClose]);
+  }, [message, disableEscape, onClose]);
 
   useEffect(() => {
     setImageUrl(null);
@@ -356,7 +481,12 @@ export function MessageDetailModal({
                     {message.content.items.map((item, idx) => (
                       <ForwardedTreeNode
                         key={`root-${idx}-${item.sender_name}`}
+                        message={message}
                         item={item}
+                        pathIndices={[idx]}
+                        mediaLoader={mediaLoader}
+                        onOpenLightboxItem={onOpenLightboxItem}
+                        onAccountBusy={onAccountBusy}
                       />
                     ))}
                   </div>
@@ -371,6 +501,32 @@ export function MessageDetailModal({
               <span>消息记录详情</span>
             </div>
             <div className="grid gap-2 text-xs sm:grid-cols-2">
+              {message.content.type === "voice" && (
+                <>
+                  <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
+                    <span className="text-muted-foreground">语音时长</span>
+                    <span className="font-mono">
+                      {typeof message.content.length_ms === "number"
+                        ? `${(message.content.length_ms / 1000).toFixed(1)}s`
+                        : "未知"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
+                    <span className="text-muted-foreground">音频格式</span>
+                    <span className="font-mono">
+                      {message.content.voice_format ?? "SILK v3"}
+                    </span>
+                  </div>
+                  <div className="rounded bg-muted/50 px-2.5 py-2 sm:col-span-2 space-y-1">
+                    <div className="text-muted-foreground">本地语音转文字缓存</div>
+                    <div className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
+                      {message.content.transcript?.trim()
+                        ? message.content.transcript
+                        : "本地无转文字缓存"}
+                    </div>
+                  </div>
+                </>
+              )}
               <div className="flex justify-between gap-2 rounded bg-muted/50 px-2.5 py-1.5">
                 <span className="text-muted-foreground">所在数据文件</span>
                 <span className="font-mono">{message.shard}</span>

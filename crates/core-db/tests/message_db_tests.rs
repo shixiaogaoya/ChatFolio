@@ -1656,3 +1656,149 @@ fn biz_message_shards_biz_info_classification_and_self_identity_work()
 
     Ok(())
 }
+
+#[test]
+fn emoticon_db_discovery_and_lookup_excludes_urls_and_keys() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    let emoticon_db_path = synth.decrypted_db_dir.join("emoticon.db");
+    let conn = rusqlite::Connection::open(&emoticon_db_path)?;
+    conn.execute_batch(
+        "CREATE TABLE kNonStoreEmoticonTable (
+            md5 TEXT PRIMARY KEY,
+            caption TEXT,
+            width INTEGER,
+            height INTEGER,
+            product_id TEXT,
+            ext TEXT,
+            cdn_url TEXT,
+            aes_key TEXT
+        );",
+    )?;
+    conn.execute(
+        "INSERT INTO kNonStoreEmoticonTable VALUES (?1, ?2, 240, 240, 'com.synthetic.pack', 'gif', 'https://example.invalid/emoji.gif', 'LEAKED_AES_KEY')",
+        ["AABBCCDDEEFF00112233445566778899", "大笑"],
+    )?;
+    conn.execute(
+        "INSERT INTO kNonStoreEmoticonTable VALUES (?1, ?2, 128, 128, 'com.synthetic.pack', '.webp', 'https://example.invalid/ignore', 'BAD_KEY')",
+        ["11223344556677889900aabbccddeeff", "https://example.invalid/caption_url"],
+    )?;
+    drop(conn);
+
+    let db = AccountDb::open_db_dir(
+        &synth.decrypted_db_dir,
+        &synth.wxid,
+        Some(&synth.source_account_dir),
+    )?;
+    assert_eq!(db.inventory().emoticon_db.as_deref(), Some(emoticon_db_path.as_path()));
+
+    let found = db
+        .lookup_emoticon_by_md5("aabbccddeeff00112233445566778899")?
+        .ok_or("expected emoticon record")?;
+    assert_eq!(found.caption.as_deref(), Some("大笑"));
+    assert_eq!(found.width, Some(240));
+    assert_eq!(found.height, Some(240));
+    assert_eq!(found.product_id.as_deref(), Some("com.synthetic.pack"));
+    assert_eq!(found.ext.as_deref(), Some("gif"));
+
+    let listed = db.list_emoticon_records(10)?;
+    assert_eq!(listed.len(), 2);
+    let url_caption_item = listed
+        .iter()
+        .find(|item| item.md5 == "11223344556677889900aabbccddeeff")
+        .ok_or("missing second emoticon item")?;
+    assert_eq!(url_caption_item.caption, None, "含 URL 的 caption 必须被清洗");
+    assert_eq!(url_caption_item.ext.as_deref(), Some("webp"));
+
+    let listed_json = serde_json::to_string(&listed)?;
+    assert!(!listed_json.contains("example.invalid"));
+    assert!(!listed_json.contains("LEAKED_AES_KEY"));
+    assert_eq!(db.lookup_emoticon_by_md5("../bad")?, None);
+
+    Ok(())
+}
+
+#[test]
+fn probe_local_video_and_file_attachment_handles_fallback_and_blocks_escapes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let synth = generate_synthetic_account(tmp.path())?;
+
+    // 1. msg/video/2026-11 回退探测视频与缩略图（无 hardlink）
+    let no_hl_video_md5 = "1234567890abcdef1234567890abcdef";
+    let video_dir = synth.source_account_dir.join("msg").join("video").join("2026-11");
+    fs::create_dir_all(&video_dir)?;
+    let expected_video = video_dir.join(format!("{no_hl_video_md5}.mp4"));
+    let expected_thumb = video_dir.join(format!("{no_hl_video_md5}.jpg"));
+    fs::write(&expected_video, b"SYNTHETIC_MP4_PAYLOAD")?;
+    fs::write(&expected_thumb, b"\xFF\xD8\xFF\xE0SYNTHETIC_JPG")?;
+
+    // 2. msg/file/2026-11 回退与 hardlink.db 命中（含 report.pdf）
+    let file_dir = synth.source_account_dir.join("msg").join("file").join("2026-11");
+    fs::create_dir_all(&file_dir)?;
+    let report_pdf = file_dir.join("report.pdf");
+    fs::write(&report_pdf, b"%PDF-1.4\nSYNTHETIC_PDF")?;
+    let fallback_doc = file_dir.join("fallback_notes.txt");
+    fs::write(&fallback_doc, b"notes")?;
+
+    let outside_dir = tmp.path().join("outside_escape");
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.mp4"), b"OUTSIDE")?;
+
+    #[cfg(windows)]
+    {
+        let junc = synth.source_account_dir.join("msg").join("video").join("2099-01");
+        let _ = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junc)
+            .arg(&outside_dir)
+            .output();
+    }
+
+    let binding = open_offline_source(
+        &synth.source_account_dir,
+        None,
+        &synth.workspace_accounts_dir,
+    )?;
+    let db = AccountDb::open(binding)?;
+
+    let (vid, thumb) = db.probe_local_video_candidates(Some(no_hl_video_md5), Some(1_764_317_400))?;
+    assert_eq!(vid, Some(fs::canonicalize(&expected_video)?));
+    assert_eq!(thumb, Some(fs::canonicalize(&expected_thumb)?));
+
+    // 通过 hardlink.db 命中 report.pdf
+    let hit_hl = db.probe_local_file_attachment(
+        Some(&synth.existing_file_md5),
+        Some("report.pdf"),
+        Some(1_764_316_950),
+    )?;
+    assert_eq!(hit_hl, Some(fs::canonicalize(&report_pdf)?));
+
+    // 通过文件名回退命中 msg/file/2026-11/fallback_notes.txt
+    let hit_fb = db.probe_local_file_attachment(
+        None,
+        Some("fallback_notes.txt"),
+        Some(1_764_316_950),
+    )?;
+    assert_eq!(hit_fb, Some(fs::canonicalize(&fallback_doc)?));
+
+    // 拦截路径穿越与越界
+    assert_eq!(
+        db.probe_local_file_attachment(None, Some("../escape.pdf"), None)?,
+        None
+    );
+    assert_eq!(
+        db.probe_local_video_candidates(Some("../bad"), None)?,
+        (None, None)
+    );
+    assert_eq!(
+        db.probe_local_video_candidates(Some("secret"), None)?,
+        (None, None)
+    );
+
+    Ok(())
+}

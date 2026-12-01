@@ -12,7 +12,7 @@ use crate::assets::{AccountMediaResolver, ExportAssetStore};
 use crate::error::ExportError;
 use crate::model::{
     ExportAccountSource, ExportMessageContent, ExportMessageRecord, ExportProgress,
-    ExportSessionCursor, MediaExportOptions, sanitize_rich_message,
+    ExportSessionCursor, MediaExportOptions, normalize_unix_secs, sanitize_rich_message,
 };
 
 pub(crate) const MESSAGE_PAGE_SIZE: usize = 500;
@@ -276,11 +276,19 @@ pub(crate) fn collect_session_messages_filtered(
                 return Ok(None);
             }
 
-            let ts = rich.record.timestamp;
-            if opts.start_timestamp.is_some_and(|start| ts < start) {
+            let ts = normalize_unix_secs(rich.record.timestamp);
+            if opts
+                .start_timestamp
+                .map(normalize_unix_secs)
+                .is_some_and(|start| ts < start)
+            {
                 continue;
             }
-            if opts.end_timestamp.is_some_and(|end| ts > end) {
+            if opts
+                .end_timestamp
+                .map(normalize_unix_secs)
+                .is_some_and(|end| ts > end)
+            {
                 continue;
             }
 
@@ -289,7 +297,7 @@ pub(crate) fn collect_session_messages_filtered(
                 rich.record.local_id,
                 &rich.shard,
                 opts.watermark,
-                opts.since_timestamp,
+                opts.since_timestamp.map(normalize_unix_secs),
             ) {
                 skipped_by_cursor += 1;
                 continue;
@@ -302,11 +310,23 @@ pub(crate) fn collect_session_messages_filtered(
             );
             let media_ref = resolver.resolve_message_media(store, &rich, opts.media);
             let mut sanitized = sanitize_rich_message(rich, sender_avatar, media_ref);
-            if let ExportMessageContent::Link { url: Some(u), .. } = &mut sanitized.content {
-                let trimmed = u.trim();
-                if trimmed.is_empty() {
-                    *u = String::new();
+            match &mut sanitized.content {
+                ExportMessageContent::Link { url: Some(u), .. } => {
+                    let trimmed = u.trim();
+                    if trimmed.is_empty() {
+                        *u = String::new();
+                    }
                 }
+                ExportMessageContent::MergedForward { items, .. } => {
+                    resolver.resolve_forwarded_items_media(
+                        store,
+                        session_id,
+                        sanitized.timestamp,
+                        items,
+                        opts.media,
+                    );
+                }
+                _ => {}
             }
             messages.push(sanitized);
         }
@@ -336,8 +356,9 @@ fn passes_cursor_filter(
         return false;
     }
     if let Some(wm) = watermark {
-        let after_wm = ts > wm.last_timestamp
-            || (ts == wm.last_timestamp
+        let wm_ts = normalize_unix_secs(wm.last_timestamp);
+        let after_wm = ts > wm_ts
+            || (ts == wm_ts
                 && (local_id, shard) > (wm.last_local_id, wm.last_shard.as_str()));
         if !after_wm {
             return false;

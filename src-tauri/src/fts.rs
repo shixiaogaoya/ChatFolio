@@ -855,11 +855,12 @@ pub fn get_session_messages_around_with_paths(
         }
     }
 
-    let messages = around
+    let mut messages: Vec<crate::viewer::ViewerMessageDto> = around
         .messages
         .into_iter()
         .map(viewer::map_record_to_viewer_dto)
         .collect();
+    viewer::enrich_viewer_messages_with_emoticon_db(&resolved.db, &mut messages);
 
     Ok(ViewerMessageAroundDto {
         messages,

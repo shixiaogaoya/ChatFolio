@@ -59,6 +59,7 @@ ENABLE_NONFREE_RE = re.compile(r"(?<!\S)--enable-nonfree(?=\s|$)")
 HEVC_DECODER_RE = re.compile(r"^\s*[A-Za-z.]{4,}\s+hevc\b", re.MULTILINE)
 MJPEG_ENCODER_RE = re.compile(r"^\s*[A-Za-z.]{4,}\s+mjpeg\b", re.MULTILINE)
 PNG_ENCODER_RE = re.compile(r"^\s*[A-Za-z.]{4,}\s+png\b", re.MULTILINE)
+GIF_ENCODER_RE = re.compile(r"^\s*[A-Za-z.]{4,}\s+gif\b", re.MULTILINE)
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 STREAM_CHUNK_BYTES = 64 * 1024
@@ -484,6 +485,8 @@ def verify_lgpl_binary(binary_path: Path) -> None:
         missing_encoders.append("mjpeg")
     if not PNG_ENCODER_RE.search(encoders):
         missing_encoders.append("png")
+    if not GIF_ENCODER_RE.search(encoders):
+        missing_encoders.append("gif")
     if missing_encoders:
         raise FfmpegFetchError(
             f"编解码能力校验失败：`{binary_path.name} -encoders` 缺少必需编码器：{', '.join(missing_encoders)}"

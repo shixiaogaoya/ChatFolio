@@ -4,6 +4,7 @@ mod error;
 mod external;
 mod manual;
 mod model;
+mod rules;
 mod scanner;
 mod vault;
 mod verify;
@@ -16,12 +17,21 @@ pub use external::{
 };
 pub use manual::ManualKeyProvider;
 pub use chatfolio_core_crypto::{
-    CryptoError, KeyHex, KeyMode, KeySet, KeyVerifyStatus, MASTER_KEY_BYTES, OfflineV2MediaKey,
-    ResolvedKeyMode, V2_AES_KEY_BYTES, normalize_rel_path,
+    CryptoError, EMOTICON_AES_KEY_BYTES, KeyHex, KeyMode, KeySet, KeyVerifyStatus,
+    MASTER_KEY_BYTES, OfflineEmoticonKey, OfflineV2MediaKey, ResolvedKeyMode, V2_AES_KEY_BYTES,
+    normalize_rel_path,
 };
 pub use model::{
     DEFAULT_PROVIDER_TIMEOUT_SEC, KEY_REQUEST_SCHEMA_VERSION, KeyProvider, KeyRequest,
     KeyResponse, MIN_PROCESS_READ_ACCESS, ProviderManifest,
+};
+pub use rules::{
+    ExternalConfigCipherRule, ExternalKeyRulePack, ExternalMemoryMarkerRule,
+    ExternalPeFeatureRule, KEY_RULES_DIR_NAME, KEY_RULES_SCHEMA_VERSION,
+    KeyRulesDiagnosticsReport, LoadedRulePackSummary, LoadedRuleSetReport, MAX_RULE_FILE_BYTES,
+    RulePackSource, WechatProbeStatus, WechatRuntimeDiagnostics, diagnose_pe_bytes,
+    extract_pe_file_version, format_rules_diagnostics_json, load_effective_scan_rules,
+    load_rule_pack_from_file, probe_wechat_runtime_diagnostics, version_matches_range,
 };
 pub use scanner::{
     CandidateKeyEncoding, ConfigCipherRule, InMemoryScanSource, MemoryMarkerRule,
@@ -30,9 +40,10 @@ pub use scanner::{
     ScanRuleSet, inspect_pe_bytes, scan_with_source, scan_with_source_controlled,
 };
 pub use vault::{
-    AccountSourceKind, LoadedVault, VaultMetadata, list_vault_accounts, load_and_verify_vault,
-    read_vault_metadata_and_v2_key, remove_vault, save_verified_vault, validate_account_id,
-    vault_file_path,
+    AccountSourceKind, LoadedVault, VaultMetadata, VaultOfflineMediaKeys, list_vault_accounts,
+    load_and_verify_vault, load_dpapi_secret, read_vault_metadata_and_media_keys,
+    read_vault_metadata_and_v2_key, remove_dpapi_secret, remove_vault, save_dpapi_secret,
+    save_verified_vault, secret_fingerprint_8, validate_account_id, vault_file_path,
 };
 pub use verify::{
     VerifiedKeySetReport, discover_db_files, find_anchor_db, verify_keyset_against_db_storage,

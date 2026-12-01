@@ -4,6 +4,10 @@
  * 严格遵循红线：仅使用 `wxid_synthetic_*` 合成账号与样本数据，绝不触碰真实隐私或发起网络请求。
  */
 import type {
+  AiCorpusExportReportDto,
+  AiCorpusPreviewDto,
+  AiCorpusTurn,
+  AiCorpusWindow,
   AppError,
   ExportableAccountDto,
   ExportMediaOptionsInput,
@@ -12,9 +16,15 @@ import type {
   HtmlExportReportDto,
   JsonExportReportDto,
   MarkdownExportReportDto,
+  OfficeExportReportDto,
+  PreviewAiCorpusInput,
+  PrivacyRedactionConfig,
+  PrivacyRedactionStats,
+  RunAiCorpusExportInput,
   RunHtmlExportInput,
   RunJsonExportInput,
   RunMarkdownExportInput,
+  RunOfficeExportInput,
 } from "@/lib/tauri";
 
 const SYNTH_ACCOUNTS: ExportableAccountDto[] = [
@@ -379,6 +389,24 @@ function accumulateSessionMedia(
     decoded += n;
     missing += 1;
   }
+  if (media.include_videos) {
+    const skippedByBudget =
+      media.max_single_file_bytes !== null &&
+      media.max_single_file_bytes < 5 * 1024 * 1024;
+    if (!skippedByBudget) {
+      newAssets += 1;
+      decoded += 1;
+    }
+  }
+  if (media.include_files) {
+    const skippedByBudget =
+      media.max_single_file_bytes !== null &&
+      media.max_single_file_bytes < 512 * 1024;
+    if (!skippedByBudget) {
+      newAssets += 1;
+      decoded += 1;
+    }
+  }
 
   return { newAssets, decoded, fallback, missing };
 }
@@ -408,6 +436,23 @@ function buildMediaWarnings(
       "演示样本中有部分语音在本地 media_*.db 与磁盘均缺失，已按诚实降级策略记录缺失原因（绝不联网下载）。",
     );
   }
+  if (
+    media.include_videos &&
+    media.max_single_file_bytes !== null &&
+    media.max_single_file_bytes < 5 * 1024 * 1024
+  ) {
+    warnings.push(
+      "演示样本中有视频原文件超出单文件体积上限，已按预算规则跳过写入并保留缩略图说明。",
+    );
+  }
+  if (
+    media.max_total_media_bytes !== null &&
+    media.max_total_media_bytes < 2 * 1024 * 1024
+  ) {
+    warnings.push(
+      "当前总媒体体积预算较小，演示模式提示超出预算的后续资产将在真实导出时跳过写入。",
+    );
+  }
   return warnings;
 }
 
@@ -419,7 +464,9 @@ function computeDemoDeduplicatedCount(
     media.include_images ||
     media.include_avatars ||
     media.include_emojis ||
-    media.include_voices;
+    media.include_voices ||
+    media.include_videos ||
+    media.include_files;
   if (!anyMediaEnabled || exportedAssets <= 0) {
     return 0;
   }
@@ -979,10 +1026,486 @@ export async function runSyntheticJsonExport(
   }
 }
 
+export async function runSyntheticOfficeExport(
+  input: RunOfficeExportInput,
+): Promise<OfficeExportReportDto> {
+  const { cleanOutDir, selectedAccounts, selectedSessionFilter } =
+    prepareSyntheticExportRun(input);
+
+  const startedAt = Date.now();
+  syntheticIsExporting = true;
+  syntheticCancelRequested = false;
+
+  try {
+    let processedMessages = 0;
+    let sessionCount = 0;
+    let filesWritten = 0;
+    let contactCount = 0;
+
+    for (const acc of selectedAccounts) {
+      if (syntheticCancelRequested) {
+        break;
+      }
+      emitExportProgress({
+        phase: "preparing",
+        account_id: acc.account_id,
+        session_title: null,
+        processed_messages: processedMessages,
+        exported_chunks: filesWritten,
+        exported_assets: 0,
+      });
+      await sleep(100);
+
+      if (input.format === "contacts") {
+        contactCount += 12;
+        filesWritten += 2;
+        continue;
+      }
+
+      const rawSessions = SYNTH_SESSIONS_BY_ACCOUNT[acc.account_id] ?? [];
+      const targetSessions = selectedSessionFilter
+        ? rawSessions.filter((s) => selectedSessionFilter.has(s.session_id))
+        : rawSessions;
+
+      for (const session of targetSessions) {
+        if (syntheticCancelRequested) {
+          break;
+        }
+        sessionCount += 1;
+        filesWritten += 1;
+        const msgCount = buildSyntheticSessionMessages(session).length;
+        processedMessages += msgCount;
+        emitExportProgress({
+          phase: "exporting_sessions",
+          account_id: acc.account_id,
+          session_title: session.title,
+          processed_messages: processedMessages,
+          exported_chunks: filesWritten,
+          exported_assets: 0,
+        });
+        await sleep(80);
+      }
+    }
+
+    const cancelled = syntheticCancelRequested;
+    if (!cancelled) {
+      filesWritten += input.format === "contacts" ? 2 : 1;
+    }
+    emitExportProgress({
+      phase: cancelled ? "cancelled" : "completed",
+      account_id:
+        selectedAccounts[selectedAccounts.length - 1]?.account_id ?? "",
+      session_title: null,
+      processed_messages: processedMessages,
+      exported_chunks: filesWritten,
+      exported_assets: 0,
+    });
+
+    const indexFilename =
+      input.format === "csv"
+        ? "index.csv"
+        : input.format === "xlsx"
+          ? "index.xlsx"
+          : input.format === "contacts"
+            ? "contacts.xlsx"
+            : "README.txt";
+
+    return {
+      format: input.format,
+      output_dir: cleanOutDir,
+      index_path: joinOutputPath(cleanOutDir, indexFilename),
+      account_count: selectedAccounts.length,
+      session_count: sessionCount,
+      contact_count: contactCount,
+      total_messages: processedMessages,
+      files_written: filesWritten,
+      assets_written: 0,
+      assets_deduplicated: 0,
+      asset_bytes: 0,
+      decoded_media: 0,
+      fallback_media: 0,
+      missing_media: 0,
+      cancelled,
+      elapsed_ms: Math.max(120, Date.now() - startedAt),
+      warnings: cancelled
+        ? ["离线办公导出已协作式中止。"]
+        : ["浏览器预览模式：仅基于 wxid_synthetic_* 合成样本生成预览统计，真实落盘需在 Tauri 桌面端执行。"],
+    };
+  } finally {
+    syntheticIsExporting = false;
+    syntheticCancelRequested = false;
+  }
+}
+
 export function cancelSyntheticExport(): boolean {
   if (!syntheticIsExporting) {
     return false;
   }
   syntheticCancelRequested = true;
   return true;
+}
+
+function estimateSyntheticTokens(text: string): number {
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x7f) {
+      ascii += 1;
+    } else {
+      nonAscii += 1;
+    }
+  }
+  return Math.ceil(ascii / 4) + Math.ceil((nonAscii * 3) / 2);
+}
+
+function redactSyntheticText(
+  raw: string,
+  cfg: PrivacyRedactionConfig,
+  stats: PrivacyRedactionStats,
+  speakerAlias: string | null,
+): string {
+  let out = raw;
+  if (cfg.redact_emails) {
+    out = out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, () => {
+      stats.emails_redacted += 1;
+      return "[邮箱]";
+    });
+  }
+  if (cfg.redact_urls) {
+    out = out.replace(/https?:\/\/[^\s<>"'`]+/gi, () => {
+      stats.urls_redacted += 1;
+      return "[链接]";
+    });
+  }
+  if (cfg.redact_wxids) {
+    out = out.replace(/\bwxid_[A-Za-z0-9_-]{3,}\b/gi, () => {
+      stats.wxids_redacted += 1;
+      return "[微信号]";
+    });
+  }
+  if (cfg.redact_id_cards) {
+    out = out.replace(/\b[1-9]\d{16}[\dXx]\b/g, () => {
+      stats.id_cards_redacted += 1;
+      return "[身份证号]";
+    });
+  }
+  if (cfg.redact_bank_cards) {
+    out = out.replace(/\b\d{16,19}\b/g, () => {
+      stats.bank_cards_redacted += 1;
+      return "[银行卡/账号]";
+    });
+  }
+  if (cfg.redact_phones) {
+    out = out.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, () => {
+      stats.phones_redacted += 1;
+      return "[手机号]";
+    });
+  }
+  for (const kw of cfg.custom_keywords) {
+    const trimmed = kw.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const parts = out.split(trimmed);
+    if (parts.length > 1) {
+      stats.custom_keywords_redacted += parts.length - 1;
+      out = parts.join("[已脱敏]");
+    }
+  }
+  if (cfg.anonymize_names && speakerAlias && out.includes(speakerAlias)) {
+    const parts = out.split(speakerAlias);
+    stats.names_anonymized += parts.length - 1;
+    out = parts.join("参与者A");
+  }
+  return out;
+}
+
+function buildSyntheticAiCorpusData(input: {
+  account_ids: string[];
+  session_ids?: string[] | null;
+  start_timestamp?: number | null;
+  end_timestamp?: number | null;
+  options: PreviewAiCorpusInput["options"];
+  selectedAccounts: ExportableAccountDto[];
+  selectedSessionFilter: Set<string> | null;
+}): {
+  windows: AiCorpusWindow[];
+  totalTurns: number;
+  totalSourceMessages: number;
+  filteredNoiseCount: number;
+  mergedBurstCount: number;
+  estimatedTokens: number;
+  estimatedChars: number;
+  redactionStats: PrivacyRedactionStats;
+  sessionCount: number;
+} {
+  const redactionStats: PrivacyRedactionStats = {
+    phones_redacted: 0,
+    emails_redacted: 0,
+    id_cards_redacted: 0,
+    bank_cards_redacted: 0,
+    wxids_redacted: 0,
+    urls_redacted: 0,
+    names_anonymized: 0,
+    custom_keywords_redacted: 0,
+  };
+  const syntheticPhone = ["138", "0000", "0101"].join("");
+  const windows: AiCorpusWindow[] = [];
+  let totalTurns = 0;
+  let totalSourceMessages = 0;
+  let filteredNoiseCount = 0;
+  let mergedBurstCount = 0;
+  let estimatedTokens = 0;
+  let estimatedChars = 0;
+  let sessionCount = 0;
+
+  for (const acc of input.selectedAccounts) {
+    const rawSessions = SYNTH_SESSIONS_BY_ACCOUNT[acc.account_id] ?? [];
+    const targetSessions = input.selectedSessionFilter
+      ? rawSessions.filter((s) => input.selectedSessionFilter?.has(s.session_id))
+      : rawSessions;
+
+    for (const session of targetSessions) {
+      sessionCount += 1;
+      const baseTs = session.last_timestamp;
+      if (
+        (input.start_timestamp != null && baseTs < input.start_timestamp) ||
+        (input.end_timestamp != null && baseTs > input.end_timestamp)
+      ) {
+        continue;
+      }
+
+      totalSourceMessages += 5;
+      if (input.options.filter_system_noise) {
+        filteredNoiseCount += 1;
+      }
+      if (input.options.filter_media_only) {
+        filteredNoiseCount += 1;
+      }
+      if (input.options.burst_merge_secs > 0) {
+        mergedBurstCount += 1;
+      }
+
+      const rawTurns: { role: string; label: string; text: string; offset: number; merged: number }[] = [
+        {
+          role: "user",
+          label: input.options.redaction.anonymize_names ? "参与者A" : session.title,
+          text: `${session.title}：明天上午同步方案文档 https://example.invalid/notes ，备用微信号 wxid_synthetic_partner_01 。`,
+          offset: -900,
+          merged: input.options.burst_merge_secs > 0 ? 2 : 1,
+        },
+        {
+          role: "assistant",
+          label: "我",
+          text: `收到，我的联系邮箱是 demo-sample@example.invalid ，手机号 ${syntheticPhone} 。`,
+          offset: -120,
+          merged: 1,
+        },
+      ];
+
+      const turns: AiCorpusTurn[] = rawTurns.map((t) => {
+        if (input.options.redaction.anonymize_names && t.role === "user") {
+          redactionStats.names_anonymized += 1;
+        }
+        const content = redactSyntheticText(
+          t.text,
+          input.options.redaction,
+          redactionStats,
+          t.role === "user" ? session.title : null,
+        );
+        estimatedChars += content.length;
+        return {
+          role: t.role,
+          speaker_label: t.label,
+          content,
+          start_timestamp: baseTs + t.offset,
+          end_timestamp: baseTs + t.offset,
+          merged_count: t.merged,
+        };
+      });
+
+      const sysTokens = input.options.system_prompt
+        ? estimateSyntheticTokens(input.options.system_prompt)
+        : 0;
+      const winTokens =
+        sysTokens +
+        turns.reduce((accTok, t) => accTok + estimateSyntheticTokens(t.content), 0);
+
+      if (turns.length >= input.options.min_turns_per_window) {
+        totalTurns += turns.length;
+        estimatedTokens += winTokens;
+        windows.push({
+          account_id: acc.account_id,
+          session_id: session.session_id,
+          session_title: input.options.redaction.anonymize_names
+            ? `会话#${sessionCount}`
+            : session.title,
+          is_group: session.is_group,
+          start_date: "2026-11-28",
+          end_date: "2026-11-28",
+          turns,
+          estimated_tokens: winTokens,
+        });
+      }
+    }
+  }
+
+  return {
+    windows,
+    totalTurns,
+    totalSourceMessages,
+    filteredNoiseCount,
+    mergedBurstCount,
+    estimatedTokens,
+    estimatedChars,
+    redactionStats,
+    sessionCount,
+  };
+}
+
+export async function previewSyntheticAiCorpus(
+  input: PreviewAiCorpusInput,
+): Promise<AiCorpusPreviewDto> {
+  if (!input.account_ids || input.account_ids.length === 0) {
+    throw {
+      code: "INVALID_ARGUMENT",
+      message: "请至少选择一个已完成解密的导出账号。",
+      hint: "勾选至少一个已解密账号后重试。",
+    } satisfies AppError;
+  }
+  const selectedAccounts = input.account_ids.map((id) => {
+    const found = SYNTH_ACCOUNTS.find((a) => a.account_id === id);
+    if (!found || !found.has_decrypted_db) {
+      throw {
+        code: "DECRYPTED_DB_MISSING",
+        message: `账号 ${id} 尚未就绪或不在合成样本列表中。`,
+        hint: "请勾选已完成解密的合成账号。",
+      } satisfies AppError;
+    }
+    return found;
+  });
+  const selectedSessionFilter =
+    selectedAccounts.length === 1 &&
+    input.session_ids &&
+    input.session_ids.length > 0
+      ? new Set(input.session_ids)
+      : null;
+
+  await sleep(60);
+  const data = buildSyntheticAiCorpusData({
+    account_ids: input.account_ids,
+    session_ids: input.session_ids,
+    start_timestamp: input.start_timestamp,
+    end_timestamp: input.end_timestamp,
+    options: input.options,
+    selectedAccounts,
+    selectedSessionFilter,
+  });
+  const maxWin = Math.max(1, Math.min(20, input.max_preview_windows ?? 5));
+  return {
+    windows_preview: data.windows.slice(0, maxWin),
+    total_windows: data.windows.length,
+    total_turns: data.totalTurns,
+    total_source_messages: data.totalSourceMessages,
+    filtered_noise_count: data.filteredNoiseCount,
+    merged_burst_count: data.mergedBurstCount,
+    estimated_tokens: data.estimatedTokens,
+    estimated_chars: data.estimatedChars,
+    redaction_stats: data.redactionStats,
+    cancelled: false,
+  };
+}
+
+export async function runSyntheticAiCorpusExport(
+  input: RunAiCorpusExportInput,
+): Promise<AiCorpusExportReportDto> {
+  const { cleanOutDir, selectedAccounts, selectedSessionFilter } =
+    prepareSyntheticExportRun(input);
+
+  const startedAt = Date.now();
+  syntheticIsExporting = true;
+  syntheticCancelRequested = false;
+
+  try {
+    emitExportProgress({
+      phase: "preparing",
+      account_id: selectedAccounts[0]?.account_id ?? "",
+      session_title: null,
+      processed_messages: 0,
+      exported_chunks: 0,
+      exported_assets: 0,
+    });
+    await sleep(90);
+
+    const data = buildSyntheticAiCorpusData({
+      account_ids: input.account_ids,
+      session_ids: input.session_ids,
+      start_timestamp: input.start_timestamp,
+      end_timestamp: input.end_timestamp,
+      options: input.options,
+      selectedAccounts,
+      selectedSessionFilter,
+    });
+
+    let exportedChunks = 0;
+    for (const win of data.windows) {
+      if (syntheticCancelRequested) {
+        break;
+      }
+      exportedChunks += 1;
+      emitExportProgress({
+        phase: "exporting_sessions",
+        account_id: win.account_id,
+        session_title: win.session_title,
+        processed_messages: data.totalSourceMessages,
+        exported_chunks: exportedChunks,
+        exported_assets: 0,
+      });
+      await sleep(70);
+    }
+
+    const cancelled = syntheticCancelRequested;
+    emitExportProgress({
+      phase: cancelled ? "cancelled" : "completed",
+      account_id:
+        selectedAccounts[selectedAccounts.length - 1]?.account_id ?? "",
+      session_title: null,
+      processed_messages: data.totalSourceMessages,
+      exported_chunks: exportedChunks,
+      exported_assets: 0,
+    });
+
+    const primaryName =
+      input.options.format === "chatml_jsonl"
+        ? "chatml.jsonl"
+        : input.options.format === "sharegpt_jsonl"
+          ? "sharegpt.jsonl"
+          : "README.md";
+
+    return {
+      format: input.options.format,
+      output_dir: cleanOutDir,
+      primary_output_path: joinOutputPath(cleanOutDir, primaryName),
+      manifest_path: joinOutputPath(cleanOutDir, "manifest.json"),
+      account_count: selectedAccounts.length,
+      session_count: data.sessionCount,
+      window_count: data.windows.length,
+      turn_count: data.totalTurns,
+      source_message_count: data.totalSourceMessages,
+      filtered_noise_count: data.filteredNoiseCount,
+      merged_burst_count: data.mergedBurstCount,
+      estimated_tokens: data.estimatedTokens,
+      files_written: cancelled ? exportedChunks : exportedChunks + 2,
+      redaction_stats: data.redactionStats,
+      cancelled,
+      elapsed_ms: Math.max(120, Date.now() - startedAt),
+      warnings: cancelled
+        ? ["离线 AI 语料导出已协作式中止。"]
+        : ["浏览器预览模式：仅基于 wxid_synthetic_* 合成样本生成脱敏预览，真实落盘需在 Tauri 桌面端执行。"],
+    };
+  } finally {
+    syntheticIsExporting = false;
+    syntheticCancelRequested = false;
+  }
 }

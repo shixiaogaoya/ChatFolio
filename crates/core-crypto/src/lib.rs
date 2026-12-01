@@ -14,8 +14,8 @@ pub use cipher::{
 };
 pub use error::CryptoError;
 pub use key::{
-    KeyHex, KeyMode, KeySet, MASTER_KEY_BYTES, OfflineV2MediaKey, ResolvedKeyMode,
-    V2_AES_KEY_BYTES, normalize_rel_path,
+    EMOTICON_AES_KEY_BYTES, KeyHex, KeyMode, KeySet, MASTER_KEY_BYTES, OfflineEmoticonKey,
+    OfflineV2MediaKey, ResolvedKeyMode, V2_AES_KEY_BYTES, normalize_rel_path,
 };
 pub use pipeline::{
     DbDecryptOutcome, DecryptAccountOptions, DecryptDbStats, DecryptManifest, DecryptSummary,

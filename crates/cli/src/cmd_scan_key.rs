@@ -8,8 +8,9 @@ use chatfolio_core_db::{DiscoverConfig, discover_accounts};
 use chatfolio_core_key::{
     AccountSourceKind, ExternalKeyProvider, KeyError, KeyProvider, KeyRequest, ManualKeyProvider,
     ReadOnlyMemoryScanner, VaultMetadata, VerifiedKeySetReport, discover_providers,
-    load_and_verify_vault, read_secret_all_from_stdin, read_secret_line_from_stdin,
-    save_verified_vault, validate_account_id, verify_keyset_against_db_storage,
+    load_and_verify_vault, load_effective_scan_rules, read_secret_all_from_stdin,
+    read_secret_line_from_stdin, save_verified_vault, validate_account_id,
+    verify_keyset_against_db_storage,
 };
 
 use crate::parse_flag_value;
@@ -32,6 +33,7 @@ struct ScanKeyArgs {
     sample_db: Option<String>,
     channel: Option<ScanChannel>,
     install_dir: Option<PathBuf>,
+    rules_path: Option<PathBuf>,
     confirm_provider: bool,
     save_vault: bool,
 }
@@ -111,6 +113,10 @@ fn parse_args(args: &[String]) -> Result<ScanKeyArgs, String> {
             "--install-dir" => {
                 let val = parse_flag_value(args, &mut idx, "--install-dir")?;
                 out.install_dir = Some(PathBuf::from(val));
+            }
+            "--rules" => {
+                let val = parse_flag_value(args, &mut idx, "--rules")?;
+                out.rules_path = Some(PathBuf::from(val));
             }
             "--confirm-provider" => out.confirm_provider = true,
             "--save-vault" => out.save_vault = true,
@@ -281,7 +287,27 @@ fn acquire_key_set(
             ))
         }
         Some(ScanChannel::LoadVault) | None => {
-            let scanner = ReadOnlyMemoryScanner::new();
+            let install_dir = args.install_dir.clone().or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            });
+            let loaded = load_effective_scan_rules(
+                args.workspace.as_deref(),
+                install_dir.as_deref(),
+                args.rules_path.as_deref(),
+            )?;
+            for warning in &loaded.warnings {
+                println!("[scan-key] 规则包告警: {warning}");
+            }
+            println!(
+                "[scan-key] 已加载扫 Key 规则包: {} 个（config_cipher={}, pe={}, markers={}）",
+                loaded.packs.len(),
+                loaded.rules.config_cipher_rules.len(),
+                loaded.rules.pe_rules.len(),
+                loaded.rules.memory_markers.len()
+            );
+            let scanner = ReadOnlyMemoryScanner::with_rules(loaded.rules);
             let key_set = scanner.acquire_verified_keyset(request)?;
             Ok((
                 scanner.provider_id().to_owned(),
@@ -382,6 +408,7 @@ pub fn print_help() {
     println!("  --load-vault             从 accounts/<account_id>/vault.dpapi 加载并复验");
     println!("  --xwechat-dir <dir>      可选关联离线 xwechat_files 根目录");
     println!("  --wxid <wxid>            可选显式指定目标账号 wxid");
-    println!("  --install-dir <dir>      可选安装目录（用于发现安装目录内置 providers/）");
+    println!("  --install-dir <dir>      可选安装目录（用于发现安装目录内置 providers/ 与 key-rules/）");
+    println!("  --rules <file-or-dir>    可选外置扫 Key JSON 规则包文件或目录（最高优先级）");
     println!("  --sample-db <rel_path>   可选优先验真锚点数据库相对路径");
 }

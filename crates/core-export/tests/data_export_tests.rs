@@ -908,3 +908,118 @@ fn invalid_avatar_bytes_skip_broken_png_and_emit_warning() {
         report.warnings
     );
 }
+
+fn prepare_synthetic_video_source(base: &Path, mp4_len: usize) -> ExportAccountSource {
+    let synth = must_ok(generate_synthetic_account(base), "生成合成账号");
+    let video_dir = synth.source_account_dir.join("msg").join("video").join("2025-11");
+    must_ok(fs::create_dir_all(&video_dir), "创建视频目录");
+    let mut mp4_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+    mp4_bytes.resize(mp4_len, 0x55);
+    must_ok(
+        fs::write(video_dir.join(format!("{}.mp4", synth.missing_video_md5)), &mp4_bytes),
+        "写入合成 MP4",
+    );
+    let db = must_ok(
+        AccountDb::open_db_dir(
+            &synth.decrypted_db_dir,
+            &synth.wxid,
+            Some(&synth.source_account_dir),
+        ),
+        "打开合成库",
+    );
+    let media_cache = must_ok(
+        AccountMediaCache::open_existing(base.join("workspace"), &synth.account_id),
+        "打开缓存",
+    );
+    ExportAccountSource {
+        account_id: synth.account_id,
+        wxid: synth.wxid,
+        display_name: "测试我".to_owned(),
+        db,
+        media_cache,
+        source_account_dir: Some(synth.source_account_dir),
+        v2_key: None,
+        emoticon_key: None,
+        ffmpeg_path: None,
+        workspace_db_dir: synth.decrypted_db_dir,
+    }
+}
+
+#[test]
+fn markdown_and_json_export_videos_files_dedup_and_budget_limits() {
+    let tmp = must_ok(TempDir::new(), "创建 Markdown/JSON 视频与预算测试目录");
+    let source = prepare_synthetic_video_source(&tmp.path().join("synth"), 80);
+
+    let md_out = tmp.path().join("md_video_file");
+    let md_report = must_ok(
+        export_accounts_markdown(
+            &MarkdownExportRequest {
+                accounts: vec![source.clone()],
+                output_dir: md_out.clone(),
+                session_ids: None,
+                start_timestamp: None,
+                end_timestamp: None,
+                media: MediaExportOptions {
+                    include_images: false,
+                    include_avatars: false,
+                    include_emojis: false,
+                    include_voices: false,
+                    include_videos: true,
+                    include_files: true,
+                    max_single_file_bytes: Some(128),
+                    max_total_media_bytes: Some(100),
+                },
+            },
+            None,
+            None,
+        ),
+        "Markdown 视频附件导出",
+    );
+    assert_eq!(md_report.assets_written, 2);
+    assert_eq!(md_report.asset_bytes, 100);
+
+    let mut md_files = Vec::new();
+    collect_files_with_ext(&md_out.join("accounts"), "md", &mut md_files);
+    assert!(!md_files.is_empty(), "应生成 Markdown 会话文件");
+    let combined_md: String = md_files
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined_md.contains("[视频](../../assets/"), "Markdown 应包含视频相对链接");
+    assert!(combined_md.contains("离线附件：[report.pdf](../../assets/"), "Markdown 应包含附件相对链接");
+
+    let json_report = must_ok(
+        export_accounts_json(
+            &JsonExportRequest {
+                accounts: vec![source],
+                output_dir: tmp.path().join("json_budget_cap"),
+                session_ids: None,
+                start_timestamp: None,
+                end_timestamp: None,
+                since_timestamp: None,
+                cursor_path: None,
+                cursor_out_path: None,
+                media: MediaExportOptions {
+                    include_images: false,
+                    include_avatars: false,
+                    include_emojis: false,
+                    include_voices: false,
+                    include_videos: true,
+                    include_files: true,
+                    max_single_file_bytes: None,
+                    max_total_media_bytes: Some(40),
+                },
+            },
+            None,
+            None,
+        ),
+        "JSON 总预算上限导出",
+    );
+    assert_eq!(json_report.assets_written, 1);
+    assert!(
+        json_report.warnings.iter().any(|w| w.contains("总媒体预算")),
+        "总预算超限应写入警告: {:?}",
+        json_report.warnings
+    );
+}

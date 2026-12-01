@@ -260,9 +260,7 @@ pub fn run_incremental_sync_with_paths(
         "正在校验工作目录隔离边界与 DPAPI 保险库...",
     );
 
-    let (vault_meta, opt_v2) =
-        read_vault_metadata_and_v2_key(&workspace_dir, &target_account_id)?;
-    drop(opt_v2);
+    let vault_meta = load_vault_meta_or_reject_plaintext(&workspace_dir, &target_account_id)?;
 
     let db_storage_path = setup::validate_db_storage_dir(&vault_meta.db_storage_dir)?;
     if fs::read_dir(db_storage_path).is_err() {
@@ -423,6 +421,34 @@ fn load_config_with_paths(paths: &ConfigPaths) -> Result<GlobalConfig, AppError>
     })
 }
 
+fn load_vault_meta_or_reject_plaintext(
+    workspace_dir: &Path,
+    account_id: &str,
+) -> Result<chatfolio_core_key::VaultMetadata, AppError> {
+    match read_vault_metadata_and_v2_key(workspace_dir, account_id) {
+        Ok((meta, opt_v2)) => {
+            drop(opt_v2);
+            Ok(meta)
+        }
+        Err(KeyError::VaultNotFound { .. }) => {
+            let (_, _, is_plaintext) =
+                setup::resolve_fallback_plaintext_identity(workspace_dir, account_id);
+            if is_plaintext {
+                return Err(AppError::new(
+                    "PLAINTEXT_ACCOUNT_NO_SOURCE",
+                    "当前账号为已解密明文库直导账号，未关联原始加密 db_storage 目录，无法执行增量解密。",
+                    "如需更新该账号聊天数据，请返回配置向导重新执行「导入明文库目录」（可勾选覆盖现有库）。",
+                ));
+            }
+            Err(KeyError::VaultNotFound {
+                account_id: account_id.to_owned(),
+            }
+            .into())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn load_vault_overview_metadata(
     workspace_dir: &Path,
     account_id: &str,
@@ -439,12 +465,25 @@ fn load_vault_overview_metadata(
             let db_storage_dir = meta.db_storage_dir.trim().to_owned();
             Ok((wxid, source_kind, db_storage_dir, meta.xwechat_files_dir))
         }
-        Err(KeyError::VaultNotFound { .. }) => Ok((
-            setup::extract_wxid_from_account_id(account_id),
-            "vault_only".to_owned(),
-            String::new(),
-            None,
-        )),
+        Err(KeyError::VaultNotFound { .. }) => {
+            let (plain_wxid, plain_src_dir, is_plaintext) =
+                setup::resolve_fallback_plaintext_identity(workspace_dir, account_id);
+            if is_plaintext {
+                Ok((
+                    plain_wxid.unwrap_or_else(|| setup::extract_wxid_from_account_id(account_id)),
+                    "plaintext_import".to_owned(),
+                    String::new(),
+                    plain_src_dir.map(|p| p.to_string_lossy().into_owned()),
+                ))
+            } else {
+                Ok((
+                    setup::extract_wxid_from_account_id(account_id),
+                    "vault_only".to_owned(),
+                    String::new(),
+                    None,
+                ))
+            }
+        }
         Err(err) => Err(err.into()),
     }
 }

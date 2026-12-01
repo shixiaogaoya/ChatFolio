@@ -76,6 +76,7 @@ const KIND_OPTIONS: { value: string; label: string }[] = [
   { value: "link", label: "分享链接 (link)" },
   { value: "file", label: "文件附件 (file)" },
   { value: "merged_forward", label: "合并转发 (merged_forward)" },
+  { value: "voice", label: "语音转文字 (voice)" },
   { value: "system", label: "系统消息 (system)" },
   { value: "red_packet", label: "微信红包 (red_packet)" },
   { value: "transfer", label: "转账记录 (transfer)" },

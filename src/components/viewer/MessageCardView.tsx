@@ -4,13 +4,17 @@ import {
   ArrowLeftRight,
   Check,
   Copy,
+  Download,
+  ExternalLink,
   FileText,
+  FolderSearch,
   Globe,
   HelpCircle,
   Loader2,
   MapPin,
   Phone,
   Play,
+  ShieldAlert,
   Smile,
 } from "lucide-react";
 import { useState } from "react";
@@ -24,7 +28,12 @@ import {
   type AppError,
   type AttachmentMetaDto,
   getAttachmentMetadata,
+  openViewerAttachment,
   parseAppError,
+  type ResolvedAttachmentDto,
+  resolveViewerAttachment,
+  revealViewerAttachment,
+  saveViewerAttachmentAs,
   type ViewerInfoCardDto,
   type ViewerMessageContentDto,
 } from "@/lib/tauri";
@@ -47,7 +56,9 @@ export interface MessageCardViewProps {
     }
   >;
   isSelf: boolean;
+  timestamp?: number;
   fallbackReason?: string;
+  onPlayVideo?: () => void;
   onAccountBusy?: (err: AppError) => void;
 }
 
@@ -201,10 +212,228 @@ function AttachmentProbeSection({
   );
 }
 
+function FileAttachmentActionsSection({
+  md5,
+  fileName,
+  timestamp,
+  onAccountBusy,
+}: {
+  md5: string | null;
+  fileName: string;
+  timestamp?: number;
+  onAccountBusy?: (err: AppError) => void;
+}) {
+  const [probing, setProbing] = useState(false);
+  const [resolved, setResolved] = useState<ResolvedAttachmentDto | null>(null);
+  const [busyAction, setBusyAction] = useState<
+    "reveal" | "open" | "save" | null
+  >(null);
+  const [notice, setNotice] = useState<{
+    kind: "success" | "info" | "error";
+    text: string;
+  } | null>(null);
+
+  const probeInput = {
+    md5,
+    file_name: fileName || null,
+    timestamp: timestamp ?? null,
+  };
+
+  const ensureResolved = async (): Promise<ResolvedAttachmentDto | null> => {
+    if (resolved) {
+      return resolved;
+    }
+    setProbing(true);
+    setNotice(null);
+    try {
+      const dto = await resolveViewerAttachment(probeInput);
+      setResolved(dto);
+      return dto;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      if (parsed.code === "ACCOUNT_BUSY") {
+        onAccountBusy?.(parsed);
+      }
+      setNotice({ kind: "error", text: parsed.message });
+      return null;
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleAction = async (kind: "reveal" | "open" | "save") => {
+    setBusyAction(kind);
+    setNotice(null);
+    try {
+      const info = await ensureResolved();
+      if (!info || !info.exists_locally) {
+        setNotice({
+          kind: "error",
+          text: info?.open_block_reason ?? "本地未找到该文件附件（纯离线只读）。",
+        });
+        return;
+      }
+
+      if (kind === "reveal") {
+        const res = await revealViewerAttachment(probeInput);
+        setNotice({ kind: res.ok ? "success" : "error", text: res.message });
+      } else if (kind === "open") {
+        if (!info.can_direct_open) {
+          setNotice({
+            kind: "error",
+            text:
+              info.open_block_reason ??
+              "安全拦截：禁止直接打开潜在可执行文件。",
+          });
+          return;
+        }
+        const res = await openViewerAttachment(probeInput);
+        setNotice({ kind: res.ok ? "success" : "error", text: res.message });
+      } else {
+        const res = await saveViewerAttachmentAs({
+          ...probeInput,
+          suggested_file_name: info.file_name || fileName || "attachment.bin",
+        });
+        if (res.cancelled) {
+          setNotice({ kind: "info", text: "已取消另存附件操作。" });
+        } else if (res.saved) {
+          setNotice({
+            kind: "success",
+            text: `已另存副本（${formatByteSize(res.byte_len)}）`,
+          });
+        }
+      }
+    } catch (err) {
+      const parsed = parseAppError(err);
+      if (parsed.code === "ACCOUNT_BUSY") {
+        onAccountBusy?.(parsed);
+      }
+      setNotice({ kind: "error", text: parsed.message });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const isBusy = probing || busyAction !== null;
+
+  return (
+    <div className="mt-2.5 space-y-2 border-t border-border/60 pt-2 text-[11px]">
+      {resolved ? (
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant={resolved.exists_locally ? "success" : "warning"}>
+              {resolved.exists_locally ? "本地存在" : "文件缺失"}
+            </Badge>
+            {resolved.file_size !== null && (
+              <span className="font-mono text-muted-foreground">
+                {formatByteSize(resolved.file_size)}
+              </span>
+            )}
+            {resolved.exists_locally && !resolved.can_direct_open && (
+              <Badge variant="destructive" className="gap-1 px-1.5 py-0 text-[10px]">
+                <ShieldAlert className="h-2.5 w-2.5" />
+                <span>禁止直接打开</span>
+              </Badge>
+            )}
+          </div>
+          {resolved.relative_path && (
+            <div
+              className="truncate font-mono text-[10px] text-muted-foreground"
+              title={resolved.relative_path}
+            >
+              {resolved.relative_path}
+            </div>
+          )}
+          {resolved.open_block_reason && (
+            <div className="text-[10px] leading-snug text-amber-700 dark:text-amber-300">
+              {resolved.open_block_reason}
+            </div>
+          )}
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={() => void ensureResolved()}
+          className="inline-flex cursor-pointer items-center gap-1 text-primary hover:underline disabled:opacity-50"
+        >
+          {probing && <Loader2 className="h-3 w-3 animate-spin" />}
+          <span>{probing ? "正在检查本地文件..." : "检查本地文件与安全状态"}</span>
+        </button>
+      )}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          disabled={isBusy || (resolved !== null && !resolved.exists_locally)}
+          onClick={() => void handleAction("reveal")}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border bg-background px-2 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {busyAction === "reveal" ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <FolderSearch className="h-3 w-3" />
+          )}
+          <span>定位</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={
+            isBusy ||
+            (resolved !== null &&
+              (!resolved.exists_locally || !resolved.can_direct_open))
+          }
+          onClick={() => void handleAction("open")}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border bg-background px-2 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {busyAction === "open" ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <ExternalLink className="h-3 w-3" />
+          )}
+          <span>打开</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={isBusy || (resolved !== null && !resolved.exists_locally)}
+          onClick={() => void handleAction("save")}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border bg-background px-2 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {busyAction === "save" ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Download className="h-3 w-3" />
+          )}
+          <span>另存副本</span>
+        </button>
+      </div>
+
+      {notice && (
+        <div
+          className={cn(
+            "text-[10px] leading-snug break-all",
+            notice.kind === "error"
+              ? "text-destructive"
+              : notice.kind === "success"
+                ? "text-emerald-700 dark:text-emerald-300"
+                : "text-muted-foreground",
+          )}
+        >
+          {notice.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MessageCardView({
   content,
   isSelf,
+  timestamp,
   fallbackReason,
+  onPlayVideo,
   onAccountBusy,
 }: MessageCardViewProps) {
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -313,10 +542,15 @@ export function MessageCardView({
         if (!content.url || !navigator.clipboard) {
           return;
         }
-        void navigator.clipboard.writeText(content.url).then(() => {
-          setCopiedUrl(true);
-          window.setTimeout(() => setCopiedUrl(false), 1500);
-        });
+        void navigator.clipboard
+          .writeText(content.url)
+          .then(() => {
+            setCopiedUrl(true);
+            window.setTimeout(() => setCopiedUrl(false), 1500);
+          })
+          .catch(() => {
+            setCopiedUrl(false);
+          });
       };
 
       return (
@@ -394,9 +628,10 @@ export function MessageCardView({
               </div>
             </div>
           </div>
-          <AttachmentProbeSection
+          <FileAttachmentActionsSection
             md5={content.md5}
-            probeLabel="检查本地文件"
+            fileName={content.file_name}
+            timestamp={timestamp}
             onAccountBusy={onAccountBusy}
           />
         </div>
@@ -406,8 +641,14 @@ export function MessageCardView({
     case "video": {
       return (
         <div className="w-full min-w-0 max-w-[256px] overflow-hidden rounded-xl border bg-card p-2.5 text-card-foreground shadow-xs">
-          <div className="relative flex aspect-16/10 w-full items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br from-stone-800 to-stone-950 text-white">
-            <div className="flex h-10 w-10 items-center justify-center rounded-full border border-white/30 bg-black/45 backdrop-blur-[1px]">
+          <button
+            type="button"
+            onClick={onPlayVideo}
+            disabled={!onPlayVideo}
+            className="group/video relative flex aspect-16/10 w-full cursor-pointer items-center justify-center overflow-hidden rounded-lg bg-gradient-to-br from-stone-800 to-stone-950 text-white focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default"
+            title="点击播放本地视频"
+          >
+            <div className="flex h-10 w-10 items-center justify-center rounded-full border border-white/30 bg-black/45 backdrop-blur-[1px] transition-transform group-hover/video:scale-105">
               <Play className="ml-0.5 h-4.5 w-4.5 fill-white text-white" />
             </div>
             <span className="absolute right-2 bottom-2 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[10px] text-white/95">
@@ -418,6 +659,17 @@ export function MessageCardView({
                 {formatByteSize(content.length)}
               </span>
             )}
+          </button>
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={onPlayVideo}
+              disabled={!onPlayVideo}
+              className="inline-flex cursor-pointer items-center gap-1 font-medium text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Play className="h-3 w-3" />
+              <span>播放本地视频</span>
+            </button>
           </div>
           <AttachmentProbeSection
             md5={content.md5}

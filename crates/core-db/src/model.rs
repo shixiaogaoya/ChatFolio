@@ -120,6 +120,16 @@ pub struct ForwardedItem {
     pub data_type: i32,
     pub kind: MessageKind,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ext: Option<String>,
     pub children: Vec<ForwardedItem>,
 }
 
@@ -141,6 +151,8 @@ pub enum ParsedContent {
         length_ms: Option<u64>,
         voice_format: Option<i32>,
         client_msg_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
     },
     Video {
         md5: Option<String>,
@@ -316,4 +328,15 @@ pub struct HardlinkAttachment {
     pub resolved_path: Option<PathBuf>,
     pub exists_locally: bool,
     pub file_size: Option<u64>,
+}
+
+/// `emoticon.db` 中的脱敏自定义表情元数据（已剔除明文外链 URL 与解密密钥）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoticonRecord {
+    pub md5: String,
+    pub caption: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub product_id: Option<String>,
+    pub ext: Option<String>,
 }

@@ -1,6 +1,6 @@
 //! 账号隔离只读 `SQLite` 读取器：聚合 `contact`、`session`、`message_*`、`media_*`、`head_image` 与 `hardlink`。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -15,9 +15,9 @@ use crate::error::DbError;
 use crate::md5::{md5_hex, msg_table_name_for_session};
 use crate::model::{
     AccountProfile, AccountSelfIdentity, AttachmentCategory, CONTACT_FLAG_FOLDED, ChatSession,
-    ContactInfo, CursorBatch, HardlinkAttachment, HeadImageEntry, MessageCursor, MessageRecord,
-    RichMessageRecord, SessionKind, SessionMessagePage, SessionMessagesAround, TimelineCursor,
-    VoiceBlobEntry,
+    ContactInfo, CursorBatch, EmoticonRecord, HardlinkAttachment, HeadImageEntry, MessageCursor,
+    MessageRecord, RichMessageRecord, SessionKind, SessionMessagePage, SessionMessagesAround,
+    TimelineCursor, VoiceBlobEntry,
 };
 use crate::parser::parse_message_payload;
 use crate::schema::{
@@ -663,6 +663,34 @@ impl AccountDb {
         })
     }
 
+    /// 轻量采集指定会话全部消息的时间戳（仅查询 `create_time`/`timestamp` 列，跳过正文解压）。
+    pub(crate) fn collect_session_timestamps(&self, session_id: &str) -> Result<Vec<i64>, DbError> {
+        let target_lower = msg_table_name_for_session(session_id).to_ascii_lowercase();
+        let mut out = Vec::new();
+        for (_, shard_path) in &self.inventory.message_shards {
+            self.with_cached_db(shard_path, |handle| {
+                let Some(schema) = handle.schemas.get(&target_lower) else {
+                    return Ok(());
+                };
+                let Some(col_ts) = schema.find_column(&["create_time", "timestamp", "createtime"]) else {
+                    return Ok(());
+                };
+                let quoted_col = col_ts.replace('"', "\"\"");
+                let quoted_table = schema.name.replace('"', "\"\"");
+                let sql = format!("SELECT \"{quoted_col}\" FROM \"{quoted_table}\"");
+                let mut stmt = handle.conn.prepare(&sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let Some(ts) = value_ref_to_i64(row.get_ref(0)?) {
+                        out.push(ts);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
     /// 按各 `(shard_file::table)` 独立水位增量拉取消息（供 `add-fts-search` 断点续建）。
     pub fn read_messages_after_cursor(
         &self,
@@ -927,6 +955,60 @@ impl AccountDb {
         Ok(self.resolve_hardlinks_by_md5(md5)?.into_iter().next())
     }
 
+    /// 只读查询 `emoticon.db` 中指定 `MD5` 对应的脱敏表情包元数据；
+    /// 缺失 `emoticon.db` 或无记录时返回 `Ok(None)`，绝不提取外链 URL 或解密密钥列。
+    pub fn lookup_emoticon_by_md5(&self, md5: &str) -> Result<Option<EmoticonRecord>, DbError> {
+        let target = md5.trim().to_ascii_lowercase();
+        if !is_safe_hex_md5(&target) {
+            return Ok(None);
+        }
+        let Some(emoticon_path) = self.verified_emoticon_db_path()? else {
+            return Ok(None);
+        };
+        self.with_cached_db(&emoticon_path, |db_handle| {
+            query_emoticon_by_md5(&db_handle.conn, &db_handle.schemas, &target)
+        })
+    }
+
+    /// 只读列举 `emoticon.db` 中最多 `limit` 条脱敏表情包元数据（按 `md5` 去重）；
+    /// 缺失 `emoticon.db` 时优雅降级为空列表。
+    pub fn list_emoticon_records(&self, limit: usize) -> Result<Vec<EmoticonRecord>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(emoticon_path) = self.verified_emoticon_db_path()? else {
+            return Ok(Vec::new());
+        };
+        self.with_cached_db(&emoticon_path, |db_handle| {
+            query_emoticon_records(&db_handle.conn, &db_handle.schemas, limit)
+        })
+    }
+
+    fn verified_emoticon_db_path(&self) -> Result<Option<PathBuf>, DbError> {
+        let Some(emoticon_path) = self.inventory.emoticon_db.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(canonical_db_dir) = fs::canonicalize(&self.inventory.db_dir) else {
+            return Ok(None);
+        };
+        let Ok(meta) = fs::symlink_metadata(emoticon_path) else {
+            return Ok(None);
+        };
+        if meta.file_type().is_symlink() {
+            return Err(DbError::InvalidSource {
+                path: emoticon_path.to_path_buf(),
+                reason: "emoticon.db 不允许为符号链接".to_owned(),
+            });
+        }
+        if verify_existing_file_within_root(&canonical_db_dir, emoticon_path).is_none() {
+            return Err(DbError::InvalidSource {
+                path: emoticon_path.to_path_buf(),
+                reason: "emoticon.db 路径越界，不在当前账号 db 目录内".to_owned(),
+            });
+        }
+        Ok(Some(emoticon_path.to_path_buf()))
+    }
+
     /// 在 `binding.source_account_dir` 规范化安全边界内只读探测指定 `MD5` 的本地缩略图候选。
     ///
     /// 优先检查 `hardlink.db` 关联缩略图路径及同目录 `*_t.dat`/`*_thumb.dat` 变体，必要时在标准附件子目录内受限深度只读探测；
@@ -1089,6 +1171,197 @@ impl AccountDb {
             }
         }
 
+        Ok((original_path, thumb_path))
+    }
+
+    /// 在 `source_account_dir` 规范化安全边界内只读探测本地视频原文件与缩略图候选 `(video_path, thumb_path)`。
+    pub fn probe_local_video_candidates(
+        &self,
+        md5: Option<&str>,
+        timestamp: Option<i64>,
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>), DbError> {
+        let Some(clean_key) = normalize_safe_hex_key(md5) else {
+            return Ok((None, None));
+        };
+        let Some(source_root) = self.binding.source_account_dir.as_deref() else {
+            return Ok((None, None));
+        };
+        let Ok(canonical_root) = fs::canonicalize(source_root) else {
+            return Ok((None, None));
+        };
+        if !canonical_root.is_dir() {
+            return Ok((None, None));
+        }
+
+        let mut video_path: Option<PathBuf> = None;
+        let mut thumb_path: Option<PathBuf> = None;
+
+        for att in self.resolve_hardlinks_by_md5(&clean_key)? {
+            let Some(raw_path) = att.resolved_path.as_deref() else {
+                continue;
+            };
+            if !att.exists_locally {
+                continue;
+            }
+            let Some(verified) = verify_existing_file_within_root(&canonical_root, raw_path) else {
+                continue;
+            };
+            if is_video_file_path(&verified) {
+                if video_path.is_none() {
+                    video_path = Some(verified);
+                }
+            } else if thumb_path.is_none()
+                && (is_thumbnail_filename(&att.file_name) || is_image_thumb_path(&verified))
+            {
+                thumb_path = Some(verified);
+            }
+        }
+
+        if let Some(vp) = video_path.as_deref()
+            && thumb_path.is_none()
+        {
+            thumb_path = probe_video_sibling_thumb(&canonical_root, vp, &clean_key);
+        }
+
+        if video_path.is_none() || thumb_path.is_none() {
+            let video_names = build_video_candidate_filenames(&clean_key);
+            let thumb_names = build_video_thumb_filenames(&clean_key);
+            let base_dirs = [
+                canonical_root.join("msg").join("video"),
+                canonical_root.join("FileStorage").join("Video"),
+            ];
+            for base in &base_dirs {
+                probe_video_pair_in_base(
+                    &canonical_root,
+                    base,
+                    timestamp,
+                    &video_names,
+                    &thumb_names,
+                    &mut video_path,
+                    &mut thumb_path,
+                );
+                if video_path.is_some() && thumb_path.is_some() {
+                    break;
+                }
+            }
+        }
+
+        if thumb_path.is_none() && is_safe_hex_md5(&clean_key) {
+            thumb_path = self.probe_local_thumbnail_by_md5(&clean_key)?;
+        }
+
+        Ok((video_path, thumb_path))
+    }
+
+    /// 在 `source_account_dir` 规范化安全边界内只读探测文件附件（优先 `hardlink.db`，缺失按安全文件名回退 `msg/file` 与 `FileStorage/File`）。
+    pub fn probe_local_file_attachment(
+        &self,
+        md5: Option<&str>,
+        file_name: Option<&str>,
+        timestamp: Option<i64>,
+    ) -> Result<Option<PathBuf>, DbError> {
+        let Some(source_root) = self.binding.source_account_dir.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(canonical_root) = fs::canonicalize(source_root) else {
+            return Ok(None);
+        };
+        if !canonical_root.is_dir() {
+            return Ok(None);
+        }
+
+        if let Some(clean_key) = normalize_safe_hex_key(md5) {
+            let mut non_file_fallback: Option<PathBuf> = None;
+            for att in self.resolve_hardlinks_by_md5(&clean_key)? {
+                let Some(raw_path) = att.resolved_path.as_deref() else {
+                    continue;
+                };
+                if !att.exists_locally {
+                    continue;
+                }
+                let Some(verified) = verify_existing_file_within_root(&canonical_root, raw_path)
+                else {
+                    continue;
+                };
+                if att.category == AttachmentCategory::File {
+                    return Ok(Some(verified));
+                }
+                if non_file_fallback.is_none() && !is_thumbnail_filename(&att.file_name) {
+                    non_file_fallback = Some(verified);
+                }
+            }
+            if non_file_fallback.is_some() {
+                return Ok(non_file_fallback);
+            }
+        }
+
+        let Some(safe_name) = sanitize_single_filename(file_name) else {
+            return Ok(None);
+        };
+        let base_dirs = [
+            canonical_root.join("msg").join("file"),
+            canonical_root.join("FileStorage").join("File"),
+        ];
+        for base in &base_dirs {
+            if let Some(found) =
+                probe_single_file_in_base(&canonical_root, base, timestamp, safe_name)
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 在 `source_account_dir` 安全边界内探测合并转发子媒体（`msg/attach/<md5(session_id)>/<YYYY-MM>/Rec/`
+    /// 与 `FileStorage/MsgAttach/<md5(session_id)>/Rec/` 等目录）的原图与缩略图候选。
+    pub fn probe_record_media_candidates(
+        &self,
+        session_id: &str,
+        record_data_id: Option<&str>,
+        media_md5: Option<&str>,
+        thumb_md5: Option<&str>,
+        timestamp: Option<i64>,
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>), DbError> {
+        let keys = collect_safe_record_media_keys(record_data_id, media_md5, thumb_md5);
+        if session_id.is_empty() || keys.is_empty() {
+            return Ok((None, None));
+        }
+        let Some(source_root) = self.binding.source_account_dir.as_deref() else {
+            return Ok((None, None));
+        };
+        let Ok(canonical_root) = fs::canonicalize(source_root) else {
+            return Ok((None, None));
+        };
+        if !canonical_root.is_dir() {
+            return Ok((None, None));
+        }
+
+        let (orig_names, thumb_names) = build_record_media_filenames(&keys);
+        let sess_md5 = md5_hex(session_id.as_bytes());
+        let sess_dirs = [
+            canonical_root.join("msg").join("attach").join(&sess_md5),
+            canonical_root
+                .join("FileStorage")
+                .join("MsgAttach")
+                .join(&sess_md5),
+        ];
+
+        let mut original_path: Option<PathBuf> = None;
+        let mut thumb_path: Option<PathBuf> = None;
+        for sess_raw in &sess_dirs {
+            probe_record_session_dir(
+                &canonical_root,
+                sess_raw,
+                timestamp,
+                &orig_names,
+                &thumb_names,
+                &mut original_path,
+                &mut thumb_path,
+            );
+            if original_path.is_some() && thumb_path.is_some() {
+                break;
+            }
+        }
         Ok((original_path, thumb_path))
     }
 
@@ -2833,6 +3106,570 @@ fn value_ref_to_hex_or_string(val: ValueRef<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn collect_safe_record_media_keys(
+    record_data_id: Option<&str>,
+    media_md5: Option<&str>,
+    thumb_md5: Option<&str>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    for raw in [record_data_id, media_md5, thumb_md5].into_iter().flatten() {
+        let clean = raw.trim();
+        if clean.is_empty()
+            || clean.len() > 64
+            || clean.contains("..")
+            || !clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            continue;
+        }
+        if !keys.iter().any(|existing: &String| existing.eq_ignore_ascii_case(clean)) {
+            keys.push(clean.to_owned());
+        }
+    }
+    keys
+}
+
+fn build_record_media_filenames(keys: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut orig_names = Vec::new();
+    let mut thumb_names = Vec::new();
+    for key in keys {
+        for name in [
+            format!("{key}_h.dat"),
+            format!("{key}.dat"),
+            key.clone(),
+            format!("{key}.jpg"),
+            format!("{key}.jpeg"),
+            format!("{key}.png"),
+            format!("{key}.gif"),
+            format!("{key}.webp"),
+        ] {
+            if !orig_names.contains(&name) {
+                orig_names.push(name);
+            }
+        }
+        for tname in [
+            format!("{key}_t.dat"),
+            format!("{key}_thumb.dat"),
+            format!("{key}_t.jpg"),
+            format!("{key}_t.jpeg"),
+            format!("{key}_t.png"),
+            format!("{key}_t.gif"),
+            format!("{key}_t.webp"),
+        ] {
+            if !thumb_names.contains(&tname) {
+                thumb_names.push(tname);
+            }
+        }
+    }
+    (orig_names, thumb_names)
+}
+
+fn probe_record_session_dir(
+    canonical_root: &Path,
+    sess_raw: &Path,
+    timestamp: Option<i64>,
+    orig_names: &[String],
+    thumb_names: &[String],
+    original_path: &mut Option<PathBuf>,
+    thumb_path: &mut Option<PathBuf>,
+) {
+    let Ok(sess_dir) = fs::canonicalize(sess_raw) else {
+        return;
+    };
+    if !sess_dir.starts_with(canonical_root) || sess_dir == canonical_root || !sess_dir.is_dir() {
+        return;
+    }
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_months = BTreeSet::new();
+    if let Some(ts) = timestamp.filter(|&ts| ts > 0) {
+        for ym in candidate_year_months_from_timestamp(ts) {
+            seen_months.insert(ym.clone());
+            let mdir = sess_dir.join(&ym);
+            candidate_dirs.push(mdir.join("Rec"));
+            candidate_dirs.push(mdir);
+        }
+    }
+    candidate_dirs.push(sess_dir.join("Rec"));
+    let mut extra_months: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&sess_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name == "Rec"
+                || name.contains(['/', '\\', '\0'])
+                || seen_months.contains(&name)
+            {
+                continue;
+            }
+            extra_months.push(name);
+        }
+    }
+    extra_months.sort_by(|a, b| {
+        is_ym_dir_name(b)
+            .cmp(&is_ym_dir_name(a))
+            .then_with(|| b.cmp(a))
+    });
+    for ym in extra_months.into_iter().take(24) {
+        let mdir = sess_dir.join(&ym);
+        candidate_dirs.push(mdir.join("Rec"));
+        candidate_dirs.push(mdir);
+    }
+
+    for dir in candidate_dirs {
+        if original_path.is_none() {
+            *original_path = orig_names
+                .iter()
+                .find_map(|name| verify_existing_file_within_root(canonical_root, &dir.join(name)));
+        }
+        if thumb_path.is_none() {
+            *thumb_path = thumb_names
+                .iter()
+                .find_map(|name| verify_existing_file_within_root(canonical_root, &dir.join(name)));
+        }
+        if original_path.is_some() && thumb_path.is_some() {
+            break;
+        }
+    }
+}
+
+fn normalize_safe_hex_key(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if (16..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn sanitize_single_filename(raw: Option<&str>) -> Option<&str> {
+    let name = raw?.trim();
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0', ':'])
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_video_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi"
+            )
+        })
+}
+
+fn is_image_thumb_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "dat"
+            )
+        })
+}
+
+fn build_video_candidate_filenames(key: &str) -> Vec<String> {
+    vec![
+        format!("{key}.mp4"),
+        format!("{key}_raw.mp4"),
+        format!("{key}.m4v"),
+        format!("{key}.mov"),
+        format!("{key}.webm"),
+        format!("{key}.mkv"),
+        format!("{key}.avi"),
+    ]
+}
+
+fn build_video_thumb_filenames(key: &str) -> Vec<String> {
+    vec![
+        format!("{key}.jpg"),
+        format!("{key}_thumb.jpg"),
+        format!("{key}_t.jpg"),
+        format!("{key}.jpeg"),
+        format!("{key}.png"),
+        format!("{key}.webp"),
+        format!("{key}_thumb.dat"),
+        format!("{key}_t.dat"),
+    ]
+}
+
+fn probe_video_sibling_thumb(
+    canonical_root: &Path,
+    video_path: &Path,
+    key: &str,
+) -> Option<PathBuf> {
+    let parent = video_path.parent()?;
+    if !is_path_within_root(canonical_root, parent) {
+        return None;
+    }
+    let mut names = Vec::new();
+    if let Some(stem) = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+    {
+        names.extend(build_video_thumb_filenames(stem));
+    }
+    for n in build_video_thumb_filenames(key) {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    names
+        .into_iter()
+        .find_map(|name| verify_existing_file_within_root(canonical_root, &parent.join(name)))
+}
+
+fn is_ym_dir_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 7
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+}
+
+fn collect_ordered_month_and_root_dirs(
+    canonical_root: &Path,
+    base_raw: &Path,
+    timestamp: Option<i64>,
+) -> Vec<PathBuf> {
+    let Ok(canonical_base) = fs::canonicalize(base_raw) else {
+        return Vec::new();
+    };
+    if !canonical_base.starts_with(canonical_root)
+        || canonical_base == canonical_root
+        || !canonical_base.is_dir()
+    {
+        return Vec::new();
+    }
+
+    let mut dirs = Vec::new();
+    let mut seen_months = BTreeSet::new();
+    if let Some(ts) = timestamp.filter(|&ts| ts > 0) {
+        for ym in candidate_year_months_from_timestamp(ts) {
+            seen_months.insert(ym.clone());
+            dirs.push(canonical_base.join(ym));
+        }
+    }
+    dirs.push(canonical_base.clone());
+
+    let mut extra_months = Vec::new();
+    if let Ok(entries) = fs::read_dir(&canonical_base) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains(['/', '\\', '\0'])
+                || seen_months.contains(&name)
+            {
+                continue;
+            }
+            extra_months.push(name);
+        }
+    }
+    extra_months.sort_by(|a, b| {
+        is_ym_dir_name(b)
+            .cmp(&is_ym_dir_name(a))
+            .then_with(|| b.cmp(a))
+    });
+    for ym in extra_months.into_iter().take(24) {
+        dirs.push(canonical_base.join(ym));
+    }
+    dirs
+}
+
+fn probe_video_pair_in_base(
+    canonical_root: &Path,
+    base_raw: &Path,
+    timestamp: Option<i64>,
+    video_names: &[String],
+    thumb_names: &[String],
+    video_path: &mut Option<PathBuf>,
+    thumb_path: &mut Option<PathBuf>,
+) {
+    for dir in collect_ordered_month_and_root_dirs(canonical_root, base_raw, timestamp) {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_dir.starts_with(canonical_root) || !canonical_dir.is_dir() {
+            continue;
+        }
+        if video_path.is_none() {
+            *video_path = video_names.iter().find_map(|name| {
+                verify_existing_file_within_root(canonical_root, &canonical_dir.join(name))
+            });
+        }
+        if thumb_path.is_none() {
+            *thumb_path = thumb_names.iter().find_map(|name| {
+                verify_existing_file_within_root(canonical_root, &canonical_dir.join(name))
+            });
+        }
+        if video_path.is_some() && thumb_path.is_some() {
+            break;
+        }
+    }
+}
+
+fn probe_single_file_in_base(
+    canonical_root: &Path,
+    base_raw: &Path,
+    timestamp: Option<i64>,
+    safe_name: &str,
+) -> Option<PathBuf> {
+    for dir in collect_ordered_month_and_root_dirs(canonical_root, base_raw, timestamp) {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_dir.starts_with(canonical_root) || !canonical_dir.is_dir() {
+            continue;
+        }
+        if let Some(verified) =
+            verify_existing_file_within_root(canonical_root, &canonical_dir.join(safe_name))
+        {
+            return Some(verified);
+        }
+    }
+    None
+}
+
+fn candidate_emoticon_tables(
+    schemas: &BTreeMap<String, TableSchema>,
+) -> Vec<&TableSchema> {
+    const PRIORITY_TABLES: &[&str] = &[
+        "knonstoreemoticontable",
+        "kcustomemoticonpackage",
+        "emoticon",
+        "emoticons",
+        "custom_emoticon",
+        "emoticon_package",
+    ];
+    let mut ordered = Vec::new();
+    let mut seen = BTreeSet::new();
+    for name in PRIORITY_TABLES {
+        if let Some(schema) = schemas.get(*name)
+            && schema
+                .find_column(&["md5", "emoticon_md5", "file_md5", "emoji_md5"])
+                .is_some()
+        {
+            seen.insert(schema.name.as_str());
+            ordered.push(schema);
+        }
+    }
+    for schema in schemas.values() {
+        if !seen.contains(schema.name.as_str())
+            && schema
+                .find_column(&["md5", "emoticon_md5", "file_md5", "emoji_md5"])
+                .is_some()
+        {
+            ordered.push(schema);
+        }
+    }
+    ordered
+}
+
+fn sanitize_emoticon_text(raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("://") {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_emoticon_ext(val: ValueRef<'_>) -> Option<String> {
+    if let ValueRef::Integer(code) = val {
+        return match code {
+            1 => Some("png".to_owned()),
+            2 => Some("gif".to_owned()),
+            3 => Some("jpg".to_owned()),
+            4 => Some("webp".to_owned()),
+            _ => None,
+        };
+    }
+    let text = sanitize_emoticon_text(value_ref_to_string(val))?;
+    let trimmed = text.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 10 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric())
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
+fn query_emoticon_table_rows(
+    conn: &Connection,
+    schema: &TableSchema,
+    md5_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<EmoticonRecord>, DbError> {
+    let Some(md5_col) = schema.find_column(&["md5", "emoticon_md5", "file_md5", "emoji_md5"])
+    else {
+        return Ok(Vec::new());
+    };
+    let caption_col = schema.find_column(&[
+        "caption",
+        "desc",
+        "description",
+        "title",
+        "name",
+        "meaning",
+        "text",
+        "tag",
+    ]);
+    let width_col = schema.find_column(&["width", "w"]);
+    let height_col = schema.find_column(&["height", "h"]);
+    let product_col = schema.find_column(&[
+        "product_id",
+        "productid",
+        "pid",
+        "package_id",
+        "pack_id",
+        "group_id",
+        "catalog_id",
+    ]);
+    let ext_col = schema.find_column(&["ext", "format", "file_ext", "media_ext", "type"]);
+
+    let md5_expr = quote_ident(md5_col);
+    let caption_expr = caption_col.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let width_expr = width_col.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let height_expr = height_col.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let product_expr = product_col.map_or_else(|| "NULL".to_owned(), quote_ident);
+    let ext_expr = ext_col.map_or_else(|| "NULL".to_owned(), quote_ident);
+
+    let mut params: Vec<Value> = Vec::new();
+    let where_clause = if let Some(target_lower) = md5_filter {
+        let q_md5 = quote_ident(md5_col);
+        let p_lower = push_param(&mut params, Value::Text(target_lower.to_owned()));
+        let p_upper = push_param(&mut params, Value::Text(target_lower.to_ascii_uppercase()));
+        if let Some(raw_16) = decode_md5_hex_16(target_lower) {
+            let p_blob = push_param(&mut params, Value::Blob(raw_16.to_vec()));
+            format!(
+                " WHERE ({q_md5} = ?{p_lower} OR {q_md5} = ?{p_upper} OR ({q_md5} = ?{p_lower} COLLATE NOCASE) OR {q_md5} = ?{p_blob})"
+            )
+        } else {
+            format!(
+                " WHERE ({q_md5} = ?{p_lower} OR {q_md5} = ?{p_upper} OR ({q_md5} = ?{p_lower} COLLATE NOCASE))"
+            )
+        }
+    } else {
+        String::new()
+    };
+
+    let lim = i64::try_from(limit.max(1)).unwrap_or(500);
+    let sql = format!(
+        "SELECT {md5_expr}, {caption_expr}, {width_expr}, {height_expr}, {product_expr}, {ext_expr} FROM {}{where_clause} LIMIT {lim}",
+        quote_ident(&schema.name)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+        let md5_raw = value_ref_to_hex_or_string(row.get_ref(0)?).unwrap_or_default();
+        let md5_norm = md5_raw.trim().to_ascii_lowercase();
+        let caption = sanitize_emoticon_text(value_ref_to_string(row.get_ref(1)?));
+        let width = value_ref_to_i64(row.get_ref(2)?)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let height = value_ref_to_i64(row.get_ref(3)?)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let product_id = sanitize_emoticon_text(value_ref_to_string(row.get_ref(4)?));
+        let ext = sanitize_emoticon_ext(row.get_ref(5)?);
+        Ok(EmoticonRecord {
+            md5: md5_norm,
+            caption,
+            width,
+            height,
+            product_id,
+            ext,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        let rec = item?;
+        if !is_safe_hex_md5(&rec.md5) {
+            continue;
+        }
+        if let Some(target_lower) = md5_filter
+            && rec.md5 != target_lower
+        {
+            continue;
+        }
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+fn query_emoticon_by_md5(
+    conn: &Connection,
+    schemas: &BTreeMap<String, TableSchema>,
+    target_lower: &str,
+) -> Result<Option<EmoticonRecord>, DbError> {
+    for schema in candidate_emoticon_tables(schemas) {
+        let rows = query_emoticon_table_rows(conn, schema, Some(target_lower), 1)?;
+        if let Some(rec) = rows.into_iter().next() {
+            return Ok(Some(rec));
+        }
+    }
+    Ok(None)
+}
+
+fn query_emoticon_records(
+    conn: &Connection,
+    schemas: &BTreeMap<String, TableSchema>,
+    limit: usize,
+) -> Result<Vec<EmoticonRecord>, DbError> {
+    let mut out = Vec::new();
+    let mut seen_md5 = BTreeSet::new();
+    for schema in candidate_emoticon_tables(schemas) {
+        if out.len() >= limit {
+            break;
+        }
+        let remaining = limit.saturating_sub(out.len());
+        for rec in query_emoticon_table_rows(conn, schema, None, remaining)? {
+            if seen_md5.insert(rec.md5.clone()) {
+                out.push(rec);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -170,3 +170,53 @@
 #### Scenario: 设置页与聊天浏览页按来源状态展示且向后兼容旧版响应
 - **WHEN** 前端收到包含 `ffmpeg_source` 为 `"sidecar"`、`"custom"` 或 `"none"` 的壳层与账号上下文状态，或收到省略 `ffmpeg_source` 字段的向后兼容状态
 - **THEN** 设置页与聊天视图准确展示对应状态徽标与说明文案（留空自动启用内置 LGPL sidecar），省略字段时平滑回退至 `has_ffmpeg_configured` 语义且不崩溃
+
+### Requirement: Offline emoticon key fallback verification
+当缺失本地 `kvcomm` 目录或 `kvcomm` 未命中候选密钥时，`core-media` SHALL 支持从 `KeySet.emoticon_key` 回退获取 16 字节 AES-128 密钥，并 MUST 使用目标表情加密样本的前缀魔数头校验通过后方可用于批量解密。
+
+#### Scenario: Verify offline emoticon key against sample cipher
+- **WHEN** `kvcomm` 未提供且入参 `KeySet` 含有 `emoticon_key`
+- **THEN** 若样本解密后满足已知图片/动画文件头校验，返回 `EmoticonKeySource::OfflineKeySet`；若头校验失败，MUST 返回明确错误而不输出错误解码图像
+
+### Requirement: Animated WxAM (wxgf) decoding to GIF or WebP
+`WxamDecodeOptions` SHALL 支持识别多帧 HEVC Annex-B `wxgf` 码流并在表情包或动态图场景下解码为 `GIF` 或 `WebP`（含 `WebP -> GIF` 自动回退），单帧输入则保持静态图片输出且不截断多帧表情动画。
+
+#### Scenario: Multi-frame WxAM stream decodes to animated GIF
+- **WHEN** 输入包含多个有效 HEVC 帧边界的 `wxgf` 载荷且 `animated_output_format` 为 `Gif`（或 `Webp` 回退至 `Gif`）
+- **THEN** `core-media` 不再传入 `-frames:v 1`，调用内置 `ffmpeg` 输出动画文件并按目标后缀写入 `media-cache/`
+
+#### Scenario: Single-frame WxAM preserves static output format
+- **WHEN** 输入仅包含单帧的 `wxgf` 载荷
+- **THEN** 即使设置了 `animated_output_format`，解码器仍按静态格式（`Jpeg` 或 `Png`）输出
+
+#### Scenario: Safe export of cached media outside protected workspace paths
+- **WHEN** 用户触发桌面端大图另存为缓存媒体文件
+- **THEN** 后端 MUST 校验源路径位于账号 `media-cache/` 且目标路径不在 `xwechat_files`、工作目录根、`db/`、`fts.db` 或 `vault.dpapi` 等受保护位置后再执行原子拷贝
+
+### Requirement: Voice player seeking, playback speed, and continuous auto-play
+桌面聊天浏览器单实例 `<audio>` 语音播放器 MUST 支持激活态进度拖动定位、在 `1x`、`1.25x`、`1.5x`、`2x` 之间切换并跨曲目保持倍速、可选在单条播完后自动连播当前会话时间序下一条语音，以及在切换会话、切换账号或解码失败时立即中止播放并回收关联 `Blob URL`。
+
+#### Scenario: Seek, preserve playback rate across auto-play, and stop cleanly on session switch
+- **WHEN** 用户拖动已加载语音的进度条、切换播放倍速为 `1.5x` 并开启自动连播，随后在当前语音播完前自然结束或中途切换会话
+- **THEN** 拖动精准定位音频播放偏移，自然播完后自动顺序加载下一条语音并保持 `1.5x` 倍速，而切换会话或账号时立即中止播放并释放不再使用的 `Blob URL`
+
+### Requirement: Safe single-voice WAV export via cached media boundary
+用户触发单条语音“另存 WAV”时，系统 SHALL 优先复用或按需将 `SILK v3` 解码为账号隔离 `media-cache/` 中的 24kHz 单声道 `WAV`，再通过受控 `save_cached_media_as` 边界写至用户选定且不在工作目录与 `xwechat_files` 受保护位置之外的 `.wav` 文件。
+
+#### Scenario: Export decoded voice WAV outside protected paths and reject protected destinations
+- **WHEN** 用户点击语音气泡或控制条中的“另存 WAV”，并将目标路径分别指向安全外部目录与受保护的 `workspace`/`db/`/`xwechat_files`/`..` 路径
+- **THEN** 外部安全路径原子写入合法 `RIFF`/`WAVE` 文件且不修改源库，受保护路径被后端拦截并阻止写入
+
+### Requirement: Controlled token-bound local video streaming without broad asset protocol
+桌面宿主 MUST 在不启用 Tauri 宽泛 `assetProtocol` 与外部 HTTP 权限的前提下，通过 `resolve_viewer_video` 签发绑定账号与源文件的临时不透明令牌，并注册 `chatfolio-media` 自定义协议处理 `GET`/`HEAD` 与 HTTP `Range` 分块流式读取（返回 `206 Partial Content` / `416`）；当账号进入写守卫或切换账号/刷新会话时，MUST 立即失效相关视频流令牌（返回 `404` / `503`），原视频缺失时诚实降级本地缩略图或明确原因。
+
+#### Scenario: Stream local video with HTTP Range support and invalidate tokens on write guard
+- **WHEN** 通过 `resolve_viewer_video_with_paths` 获取令牌并请求合法 `Range: bytes=0-15` 与非法越界 Range，随后对该账号获取 `acquire_write_guard` 并再次请求原令牌
+- **THEN** 合法范围请求返回 `206 Partial Content` 与准确字节片，越界范围返回 `416`，写守卫或切账号使令牌立即失效返回 `404` 而不抢占文件锁
+
+### Requirement: Safe local file attachment reveal, guarded open, and copy export
+桌面宿主 MUST 仅接受业务标识（`md5`、`file_name`、`timestamp`、`category`）并由后端重新解析验证本地附件路径，严禁接受前端磁盘绝对路径；提供文件夹定位（`reveal_viewer_attachment`，在 Windows 下仅选中条目）、受控打开（`open_viewer_attachment`，MUST 拦截 `.exe`/`.bat`/`.ps1`/`.cmd`/`.vbs`/`.js`/`.msi`/`.lnk` 等可执行及脚本扩展名）与受控目录另存副本（`save_viewer_attachment_as`，拦截 `workspace`/`db/`/`vault.dpapi`/`xwechat_files`/`..`）。
+
+#### Scenario: Block direct execution of dangerous extensions while allowing safe reveal and external copy
+- **WHEN** 分别针对 `.bat`/`.exe` 危险附件调用 `open_viewer_attachment`，以及针对 `.pdf` 安全附件调用 `save_viewer_attachment_to_path_with_paths`（覆盖合法外部路径与受保护工作区/源目录路径）
+- **THEN** 危险扩展名直接打开请求被拦截并返回明确安全提示，安全附件可成功复制至受控外部目录而受保护目录与 `..` 路径被拒绝
