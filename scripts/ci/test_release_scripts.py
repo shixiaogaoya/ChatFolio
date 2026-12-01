@@ -950,9 +950,8 @@ class GenerateReleaseNotesTests(unittest.TestCase):
             md_text = out_md.read_text(encoding="utf-8")
             self.assertIn("## 核心功能", md_text)
             self.assertNotIn("# ChatFolio v0.1.0\n", md_text)
-            self.assertIn("MPL-2.0", md_text)
-            self.assertIn("Source code (zip)", md_text)
-            self.assertIn("SHA256SUMS.txt", md_text)
+            self.assertNotIn("下载、校验与许可说明", md_text)
+            self.assertNotIn("<details>", md_text)
             self.assertIn("https://github.com/shixiaogaoya/ChatFolio/compare/v0.1.0-rc.2...v0.1.0", md_text)
 
             summary_text = out_summary.read_text(encoding="utf-8").strip()

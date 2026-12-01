@@ -37,6 +37,11 @@ src/              # （init-tauri-shell 引入）React + TypeScript + Vite + Tai
 4. **严禁真隐私与大二进制入库**：禁止向 Git 提交真实 `wxid`、密钥、`kvcomm` 统计文件、真实 `.db`/`.dat` 或 `ffmpeg.exe` 等大体积二进制；测试一律使用代码合成样本。
 5. **FFmpeg 注入边界**：裁剪版 LGPL `ffmpeg` 仅在 CI 构建阶段下载并校验 SHA256 后随包分发，不得手工提交进源码树。
 
+## 发布说明规范
+
+- 发版时在 `docs/release-notes/<tag>.md` 面向最终用户撰写简明中文说明：正文控制为 **3–5 条一句话要点**（例如功能大类归纳），不展开内部文件名、错误码、协议字段或测试细节。
+- 不在发布说明正文中重复“下载、校验、开源许可与使用边界”等固定套话（相关说明已由包内 `LICENSE` / `THIRD_PARTY_NOTICES.md` 与 `README.md` 覆盖）；[scripts/ci/generate_release_notes.py](./scripts/ci/generate_release_notes.py) 仅自动附带 `Full Changelog`（预发布时附加预发布提示）。
+
 ## 常用验证命令
 
 ```powershell

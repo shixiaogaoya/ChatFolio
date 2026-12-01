@@ -86,7 +86,7 @@ cargo run -p chatfolio-cli -- doctor
 
 ### 第二步：准备版本说明并触发自动发布
 
-1. **编写发布说明（推荐）**：在发版前于 `docs/release-notes/<tag>.md`（例如 [v0.1.0.md](./release-notes/v0.1.0.md)）编写本次更新内容；若未提供该文件，`scripts/ci/generate_release_notes.py` 会自动按 `feat` / `fix` / `perf` / `docs` 分组汇总上一个 tag 至今的提交记录。无论是否手写主体，脚本都会自动追加下载形态对比、`MPL-2.0` 与本页 **Source code** 指引、使用边界与 `Full Changelog`，并在构建期同步写入 `latest.json` 更新弹窗摘要。
+1. **编写精简发布说明（推荐）**：在发版前于 `docs/release-notes/<tag>.md` 面向最终用户编写本次更新，保持 **3–5 条一句式要点**，不展开内部实现细节，也不重复下载、许可与使用边界等固定套话；若未提供该文件，`scripts/ci/generate_release_notes.py` 会自动按 `feat` / `fix` / `perf` / `docs` 分组汇总上一个 tag 至今的提交记录，并在尾部附带 `Full Changelog`（预发布时附加预发布提示），同时提取主体写入 `latest.json` 更新弹窗摘要。
 2. **正式打 tag 自动发布**：演练与预发布验收无误且对应 `main` 提交的 `bundle-windows` 已产出已签名产物（`signature_status = "signed"`）后，对同一提交创建并推送正式 SemVer tag（需人工明确确认后再推送，tag 版本须与仓库包版本一致）：
 
 ```powershell
@@ -102,6 +102,6 @@ git push origin v0.1.0
 正式 Release 发布后建议顺手抽检以下项目：
 
 - [ ] 资产包含 NSIS `.exe`、`.exe.sig`、Portable `.zip`、`latest.json`、`SHA256SUMS.txt` 与对应 `Source code`；
-- [ ] 发布说明主体、`MPL-2.0` 许可及 **Source code** 提示、使用边界与 `Full Changelog` 完整显示且无任何隐私文本；
+- [ ] 发布说明主体、`Full Changelog` 与 `Source code` 源码压缩包完整显示且无任何隐私文本；
 - [ ] 本地下载 `SHA256SUMS.txt` 抽检关键文件哈希一致；
 - [ ] `latest.json` 中 `version`、`notes`、`platforms.windows-x86_64.url`（HTTPS）与签名字段正确。

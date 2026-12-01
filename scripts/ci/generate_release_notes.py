@@ -270,7 +270,6 @@ def build_release_notes(
     if not clean_repo or "/" not in clean_repo:
         raise ReleaseNotesError(f"`--repo` 必须为 `<owner>/<name>` 格式：`{repo}`")
 
-    ver = clean_tag.lstrip("v")
     notes_base = notes_dir if notes_dir is not None else (repo_root / "docs" / "release-notes")
     manual_notes_path = notes_base / f"{clean_tag}.md"
 
@@ -298,40 +297,6 @@ def build_release_notes(
         )
 
     parts.append(body_markdown)
-
-    parts.append(
-        "\n".join(
-            [
-                "## 📦 下载与安装说明",
-                "",
-                f"- **NSIS 安装版（`ChatFolio_{ver}_x64-setup.exe`）**：安装至当前用户目录，默认工作区位于 `%LOCALAPPDATA%\\ChatFolio\\workspace`（可自定义）；支持 `minisign` 签名自动更新。",
-                f"- **免安装便携版（`ChatFolio-{ver}-windows-x64-portable.zip`）**：解压即用，内置 `.chatfolio-portable` 标记，配置与数据完全隔离在程序同目录 `data/` 与 `workspace/`；支持只读检查更新，不自动覆写。",
-                "- **完整性校验与 SmartScreen 提示**：下载后建议对照 `SHA256SUMS.txt` 核验哈希；个人开源项目暂未购买商业代码签名证书，首次运行若弹出 Windows SmartScreen 提示，核对哈希无误后点击「更多信息 → 仍要运行」即可。",
-            ]
-        )
-    )
-
-    parts.append(
-        "\n".join(
-            [
-                "## 📄 开源许可与对应源码",
-                "",
-                "- ChatFolio 自有代码采用 **MPL-2.0** 许可证；随包分发的裁剪版 FFmpeg 遵循 **LGPL-2.1-or-later**，内置 SILK v3 解码器遵循 **BSD-3-Clause**（详见包内 `THIRD_PARTY_NOTICES.md` 与 `THIRD_PARTY_FFMPEG_LGPL.txt`）。",
-                "- 本版本安装版与便携版对应构建提交的完整源码，可直接在本页 **Assets** 下方下载 **`Source code (zip)`** 或 **`Source code (tar.gz)`**。",
-            ]
-        )
-    )
-
-    parts.append(
-        "\n".join(
-            [
-                "## ⚠️ 使用边界",
-                "",
-                "- 仅适配 **Windows 10 / 11 x64** 与本地 **微信 PC 4.x** 存储结构（不支持 3.x 客户端，也不支持手机端直接提取）。",
-                "- 核心层严格零联网且全程只读微信源目录；请仅处理你本人拥有合法访问权限的聊天记录与媒体文件。",
-            ]
-        )
-    )
 
     if resolved_prev:
         parts.append(
