@@ -95,6 +95,8 @@ pub fn run() {
             commands::prepare_ai_analysis_preview,
             commands::run_ai_analysis,
             commands::cancel_ai_analysis,
+            commands::get_ai_model_catalog,
+            commands::refresh_ai_model_catalog,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

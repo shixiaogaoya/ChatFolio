@@ -19,8 +19,8 @@ use tauri::{Emitter, Manager};
 
 use crate::ai_analysis::{
     self, AiAnalysisConfigDto, AiAnalysisPreviewDto, AiAnalysisResultDto, AiAnalysisState,
-    AiConnectionTestDto, PrepareAiAnalysisPreviewInput, RunAiAnalysisInput,
-    SaveAiAnalysisConfigInput,
+    AiConnectionTestDto, AiModelCatalogDto, PrepareAiAnalysisPreviewInput, RunAiAnalysisInput,
+    SaveAiAnalysisConfigInput, TestAiConnectionInput,
 };
 use crate::analytics::{
     self, AnnualReportExportReportDto, AnnualReportQueryInput, ChatStatsQueryInput,
@@ -1057,10 +1057,12 @@ pub async fn save_ai_analysis_config(
     run_blocking_setup(move || ai_analysis::save_ai_analysis_config(&ai_state, &input)).await
 }
 
-/// 探测 AI 模型端点连通性；未启用时立即拦截并返回 `AI_ANALYSIS_DISABLED`。
+/// 探测 AI 模型端点连通性并拉取可用模型；未启用时立即拦截并返回 `AI_ANALYSIS_DISABLED`。
 #[tauri::command]
-pub async fn test_ai_connection() -> Result<AiConnectionTestDto, AppError> {
-    ai_analysis::test_ai_connection().await
+pub async fn test_ai_connection(
+    input: Option<TestAiConnectionInput>,
+) -> Result<AiConnectionTestDto, AppError> {
+    ai_analysis::test_ai_connection(input.as_ref()).await
 }
 
 /// 在 `ViewerState` 只读守卫保护下生成零网络发送前脱敏预览与 `preview_hash`。
@@ -1095,6 +1097,23 @@ pub async fn run_ai_analysis(
 #[allow(clippy::needless_pass_by_value)]
 pub fn cancel_ai_analysis(state: tauri::State<'_, AiAnalysisState>) -> Result<bool, AppError> {
     Ok(ai_analysis::cancel_ai_analysis(state.inner()))
+}
+
+/// 只读返回本地缓存的在线模型参数库状态与精简索引（零网络请求）。
+#[tauri::command]
+pub async fn get_ai_model_catalog() -> Result<AiModelCatalogDto, AppError> {
+    run_blocking_setup(ai_analysis::get_ai_model_catalog).await
+}
+
+/// 在 AI 分析开启状态下按 7 天周期或手动强制刷新公开模型参数库。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn refresh_ai_model_catalog(
+    state: tauri::State<'_, AiAnalysisState>,
+    force: Option<bool>,
+) -> Result<AiModelCatalogDto, AppError> {
+    let ai_state = state.inner().clone();
+    ai_analysis::refresh_ai_model_catalog(&ai_state, force.unwrap_or(false)).await
 }
 
 #[cfg(test)]

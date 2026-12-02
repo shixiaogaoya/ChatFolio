@@ -10,7 +10,8 @@ const DEMO_ACCOUNT_ID = "wxid_synthetic_self_0001";
 export function buildSyntheticAnnualReport(
   input: AnnualReportQueryInput = {},
 ): AnnualReportDataDto {
-  const year = input.year ?? 2025;
+  const currentYear = new Date().getFullYear();
+  const year = input.year ?? currentYear;
   const peerId = input.peer_session_id?.trim() || null;
   const isDuo = Boolean(peerId);
 
@@ -23,7 +24,8 @@ export function buildSyntheticAnnualReport(
           ? "Bob（产品设计 · 合成）"
           : peerId;
 
-  const monthlyFactor = year === 2024 ? 0.72 : 1;
+  const monthlyFactor =
+    year === currentYear ? 1 : year === currentYear - 1 ? 0.85 : 0.72;
   const modeScale = isDuo ? 0.45 : 1;
   const s = (n: number) => Math.max(0, Math.round(n * monthlyFactor * modeScale));
 
@@ -59,7 +61,7 @@ export function buildSyntheticAnnualReport(
   return {
     mode: isDuo ? "duo" : "personal",
     year,
-    available_years: [2025, 2024],
+    available_years: [currentYear, currentYear - 1, currentYear - 2],
     account_id: input.account_id?.trim() || DEMO_ACCOUNT_ID,
     self_display_name: "我（合成账号）",
     peer_session_id: peerId,

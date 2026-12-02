@@ -3,6 +3,10 @@
  * 严格遵循红线：全程零网络请求，仅使用 `wxid_synthetic_*` 合成样本，完整演示默认关闭、DPAPI 指纹与强制脱敏预览确认。
  */
 import {
+  getBundledModelsDevEntries,
+  getPrimaryProviderDemoModels,
+} from "@/lib/modelsDevSnapshot";
+import {
   listSyntheticExportableAccounts,
   listSyntheticExportAccountSessions,
   previewSyntheticAiCorpus,
@@ -13,31 +17,88 @@ import type {
   AiAnalysisResultDto,
   AiAnalysisTaskKind,
   AiConnectionTestDto,
-  AiProviderKind,
+  AiModelCatalogDto,
   AppError,
   PrepareAiAnalysisPreviewInput,
   PrivacyRedactionStats,
   RunAiAnalysisInput,
   SaveAiAnalysisConfigInput,
+  TestAiConnectionInput,
 } from "@/lib/tauri";
 
-const PROVIDER_MODELS: Record<AiProviderKind, string[]> = {
-  ollama: ["qwen2.5:7b", "qwen2.5:14b", "llama3.2:latest"],
-  lm_studio: ["local-model", "qwen2.5-7b-instruct"],
-  openai_compatible: ["gpt-4o-mini", "deepseek-chat", "claude-3-5-haiku"],
+const LOCAL_PROVIDER_MODELS: Record<"ollama" | "lm_studio", string[]> = {
+  ollama: [
+    "qwen2.5:7b",
+    "qwen2.5:14b",
+    "qwen2.5:32b",
+    "qwen3:8b",
+    "qwen3:14b",
+    "qwen3:32b",
+    "deepseek-r1:8b",
+    "deepseek-r1:14b",
+    "deepseek-r1:32b",
+    "gemma3:12b",
+    "llama3.3:70b",
+    "gpt-oss:20b",
+  ],
+  lm_studio: [
+    "local-model",
+    "qwen2.5-7b-instruct",
+    "qwen2.5-14b-instruct",
+    "qwen3-8b-instruct",
+    "qwen3-14b-instruct",
+    "deepseek-r1-distill-qwen-14b",
+    "gemma-3-12b-it",
+    "phi-4",
+  ],
+};
+
+const LOCAL_MODEL_CONTEXTS: Record<string, number> = {
+  "qwen2.5:7b": 32768,
+  "qwen2.5:14b": 32768,
+  "qwen2.5:32b": 32768,
+  "qwen3:8b": 128000,
+  "qwen3:14b": 128000,
+  "qwen3:32b": 128000,
+  "deepseek-r1:8b": 65536,
+  "deepseek-r1:14b": 65536,
+  "deepseek-r1:32b": 65536,
+  "gemma3:12b": 128000,
+  "llama3.3:70b": 128000,
+  "gpt-oss:20b": 128000,
+  "local-model": 32768,
+  "qwen2.5-7b-instruct": 32768,
+  "qwen2.5-14b-instruct": 32768,
+  "qwen3-8b-instruct": 128000,
+  "qwen3-14b-instruct": 128000,
+  "deepseek-r1-distill-qwen-14b": 65536,
+  "gemma-3-12b-it": 128000,
+  "phi-4": 16384,
 };
 
 let demoConfig: AiAnalysisConfigDto = {
   enabled: false,
-  provider: "ollama",
-  base_url: "http://127.0.0.1:11434/v1",
-  model: "qwen2.5:7b",
-  max_context_tokens: 12000,
-  temperature_x100: 30,
-  timeout_secs: 90,
+  provider: "openai_compatible",
+  base_url: "https://api.openai.com/v1",
+  model: "gpt-5.4-mini",
+  max_context_tokens: 48000,
+  temperature_x100: 60,
+  timeout_secs: 180,
+  auto_update_model_catalog: true,
   has_api_key: false,
   api_key_fingerprint: null,
-  is_local_endpoint: true,
+  is_local_endpoint: false,
+};
+
+const MODEL_CATALOG_TTL_SECS = 7 * 24 * 3600;
+
+let demoCatalog: AiModelCatalogDto = {
+  updated_at_unix: null,
+  source: "models.dev",
+  model_count: 0,
+  is_stale: true,
+  ttl_secs: MODEL_CATALOG_TTL_SECS,
+  entries: {},
 };
 
 let cachedDemoPreview: {
@@ -168,9 +229,11 @@ export async function saveSyntheticAiAnalysisConfig(
     provider: input.provider,
     base_url: normalized,
     model: input.model.trim(),
-    max_context_tokens: Math.max(1000, Math.min(128000, input.max_context_tokens)),
+    max_context_tokens: Math.max(1000, Math.min(1_000_000, input.max_context_tokens)),
     temperature_x100: Math.max(0, Math.min(200, input.temperature_x100)),
     timeout_secs: Math.max(5, Math.min(600, input.timeout_secs)),
+    auto_update_model_catalog:
+      input.auto_update_model_catalog ?? demoConfig.auto_update_model_catalog,
     has_api_key: hasApiKey,
     api_key_fingerprint: fingerprint,
     is_local_endpoint: isLocal,
@@ -179,22 +242,85 @@ export async function saveSyntheticAiAnalysisConfig(
   return { ...demoConfig };
 }
 
-export async function testSyntheticAiConnection(): Promise<AiConnectionTestDto> {
+export async function getSyntheticAiModelCatalog(): Promise<AiModelCatalogDto> {
+  const now = Math.floor(Date.now() / 1000);
+  const isStale =
+    demoCatalog.model_count === 0 ||
+    demoCatalog.updated_at_unix === null ||
+    now - demoCatalog.updated_at_unix >= MODEL_CATALOG_TTL_SECS;
+  return {
+    ...demoCatalog,
+    is_stale: isStale,
+    entries: { ...demoCatalog.entries },
+  };
+}
+
+export async function refreshSyntheticAiModelCatalog(
+  force = false,
+): Promise<AiModelCatalogDto> {
   if (!demoConfig.enabled) {
     throw {
       code: "AI_ANALYSIS_DISABLED",
-      message: "AI 对话分析功能默认关闭，当前禁止任何外部或本机模型网络探测。",
-      hint: "如需使用，请先打开「启用 AI 对话分析」开关并保存配置。",
+      message: "AI 对话分析功能默认关闭，当前禁止联网同步模型参数库。",
+      hint: "如需更新在线模型库，请先在顶部开启「启用 AI 对话分析」开关。",
     } satisfies AppError;
   }
-  const { host, isLocal } = validateDemoBaseUrl(demoConfig.base_url);
+  const current = await getSyntheticAiModelCatalog();
+  if (!force && (!demoConfig.auto_update_model_catalog || !current.is_stale)) {
+    return current;
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  const entries = getBundledModelsDevEntries();
+  demoCatalog = {
+    updated_at_unix: Math.floor(Date.now() / 1000),
+    source: "models.dev",
+    model_count: Object.keys(entries).length,
+    is_stale: false,
+    ttl_secs: MODEL_CATALOG_TTL_SECS,
+    entries,
+  };
+  return {
+    ...demoCatalog,
+    entries: { ...demoCatalog.entries },
+  };
+}
+
+export async function testSyntheticAiConnection(
+  input?: TestAiConnectionInput,
+): Promise<AiConnectionTestDto> {
+  const effectiveEnabled = input?.enabled ?? demoConfig.enabled;
+  if (!effectiveEnabled) {
+    throw {
+      code: "AI_ANALYSIS_DISABLED",
+      message: "AI 对话分析功能默认关闭，当前禁止任何外部或本机模型网络探测。",
+      hint: "如需使用，请先打开「启用 AI 对话分析」开关。",
+    } satisfies AppError;
+  }
+  const effectiveBaseUrl = input?.base_url?.trim() || demoConfig.base_url;
+  const effectiveProvider = input?.provider ?? demoConfig.provider;
+  const { host, isLocal } = validateDemoBaseUrl(effectiveBaseUrl);
   await new Promise((r) => setTimeout(r, 80));
-  const models = PROVIDER_MODELS[demoConfig.provider];
+
+  let models: string[];
+  const modelContexts: Record<string, number> = {};
+  if (effectiveProvider === "openai_compatible") {
+    const primaryDemo = getPrimaryProviderDemoModels(500);
+    models = primaryDemo.models;
+    Object.assign(modelContexts, primaryDemo.contexts);
+  } else {
+    models = LOCAL_PROVIDER_MODELS[effectiveProvider];
+    for (const m of models) {
+      if (LOCAL_MODEL_CONTEXTS[m]) {
+        modelContexts[m] = LOCAL_MODEL_CONTEXTS[m];
+      }
+    }
+  }
   return {
     reachable: true,
     endpoint_host: host,
     is_local_endpoint: isLocal,
     models,
+    model_contexts: modelContexts,
     elapsed_ms: 80,
     message: `浏览器预览模式：模拟探测 ${host} 成功，返回 ${models.length} 个候选模型（零真实网络请求）。`,
   };
@@ -281,7 +407,7 @@ export async function runSyntheticAiAnalysis(
     throw {
       code: "AI_ANALYSIS_DISABLED",
       message: "AI 对话分析功能默认关闭，禁止向外发送任何聊天上下文。",
-      hint: "请先开启「启用 AI 对话分析」开关并保存配置。",
+      hint: "请先在顶部开启「启用 AI 对话分析」开关。",
     } satisfies AppError;
   }
   if (
@@ -298,7 +424,7 @@ export async function runSyntheticAiAnalysis(
   if (!isLocal && !demoConfig.has_api_key) {
     throw {
       code: "AI_API_KEY_MISSING",
-      message: "远端 HTTPS 端点尚未配置 BYOK API Key。",
+      message: "远端 HTTPS 端点尚未配置 API Key。",
       hint: "请填入 API Key 并保存后重试。",
     } satisfies AppError;
   }

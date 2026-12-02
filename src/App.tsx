@@ -7,6 +7,7 @@ import {
   FolderCog,
   FolderOpen,
   KeyRound,
+  Loader2,
   MessageSquare,
   Moon,
   Palette,
@@ -133,7 +134,7 @@ const SIDEBAR_NAV: NavItem[] = PRIMARY_NAV.filter(
 );
 
 const DEFAULT_APPEARANCE: AppearanceSettings = {
-  theme: "system",
+  theme: "light",
   theme_preset: "warm",
   font_family: "auto",
   ui_radius: "auto",
@@ -215,6 +216,9 @@ export default function App() {
   const [pendingJumpTarget, setPendingJumpTarget] =
     useState<ChatJumpTarget | null>(null);
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState<number>(0);
+  const [statsMounted, setStatsMounted] = useState<boolean>(false);
+  const [statsBusy, setStatsBusy] = useState<boolean>(false);
+  const nonChatMainRef = useRef<HTMLElement | null>(null);
   const [updateCheckResult, setUpdateCheckResult] =
     useState<UpdateCheckResultDto | null>(null);
   const [themeDrawerOpen, setThemeDrawerOpen] = useState<boolean>(false);
@@ -260,6 +264,15 @@ export default function App() {
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [accountMenuOpen]);
+
+  useEffect(() => {
+    if (activeNav === "stats") {
+      setStatsMounted(true);
+    }
+    if (activeNav !== "chat" && nonChatMainRef.current) {
+      nonChatMainRef.current.scrollTop = 0;
+    }
+  }, [activeNav]);
 
   const loadInitialState = useCallback(async () => {
     setIsLoading(true);
@@ -683,18 +696,22 @@ export default function App() {
             {SIDEBAR_NAV.map((item) => {
               const Icon = item.icon;
               const isActive = activeNav === item.id;
+              const showStatsBusy = item.id === "stats" && statsBusy;
+              const navTitle = showStatsBusy
+                ? `${item.label}（后台统计中...）`
+                : item.label;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  title={item.label}
-                  aria-label={item.label}
+                  title={navTitle}
+                  aria-label={navTitle}
                   onClick={() => {
                     userPickedNavRef.current = true;
                     setActiveNav(item.id);
                   }}
                   className={cn(
-                    "flex w-full cursor-pointer items-center justify-center rounded-lg px-2 py-2.5 text-left text-[15px] transition-colors md:justify-start md:px-3 md:py-2.5",
+                    "relative flex w-full cursor-pointer items-center justify-center rounded-lg px-2 py-2.5 text-left text-[15px] transition-colors md:justify-between md:px-3 md:py-2.5",
                     isActive
                       ? "bg-accent font-medium text-accent-foreground"
                       : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -704,6 +721,18 @@ export default function App() {
                     <Icon className="h-[18px] w-[18px] shrink-0" />
                     <span className="hidden truncate md:inline">{item.label}</span>
                   </span>
+                  {showStatsBusy && (
+                    <>
+                      <span
+                        className="absolute right-2 top-2 h-2 w-2 rounded-full bg-primary animate-pulse md:hidden"
+                        aria-hidden="true"
+                      />
+                      <Loader2
+                        className="hidden h-3.5 w-3.5 shrink-0 animate-spin text-primary md:block"
+                        aria-hidden="true"
+                      />
+                    </>
+                  )}
                 </button>
               );
             })}
@@ -916,8 +945,8 @@ export default function App() {
           </div>
         </header>
 
-        {/* 主内容区 */}
-        {activeNav === "chat" ? (
+        {/* 主内容区（非聊天容器常驻并通过 hidden 切换，保障数据洞察后台统计不被路由切换打断） */}
+        {activeNav === "chat" && (
           <main className="flex min-w-0 flex-1 overflow-hidden">
             <ChatViewerWorkspace
               activeAccountId={
@@ -931,9 +960,15 @@ export default function App() {
               onNavigateToWizard={() => setActiveNav("wizard")}
             />
           </main>
-        ) : (
-          <main className="flex-1 overflow-y-auto p-6 lg:p-8">
-            <div className="mx-auto max-w-6xl space-y-6">
+        )}
+        <main
+          ref={nonChatMainRef}
+          className={cn(
+            "flex-1 overflow-y-auto p-6 lg:p-8",
+            activeNav === "chat" && "hidden",
+          )}
+        >
+          <div className="mx-auto max-w-6xl space-y-6">
             {loadError && (
               <div className="flex items-start justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive">
                 <div className="flex items-start gap-2.5">
@@ -1293,16 +1328,20 @@ export default function App() {
               />
             )}
 
-            {activeNav === "stats" && (
-              <ChatStatsWorkspace
-                activeAccountId={
-                  savedConfig?.active_account_id ??
-                  draftConfig?.active_account_id ??
-                  null
-                }
-                refreshNonce={workspaceRefreshNonce}
-                onNavigateToWizard={() => setActiveNav("wizard")}
-              />
+            {(statsMounted || activeNav === "stats") && (
+              <div className={cn(activeNav !== "stats" && "hidden")}>
+                <ChatStatsWorkspace
+                  activeAccountId={
+                    savedConfig?.active_account_id ??
+                    draftConfig?.active_account_id ??
+                    null
+                  }
+                  refreshNonce={workspaceRefreshNonce}
+                  isActive={activeNav === "stats"}
+                  onBusyChange={setStatsBusy}
+                  onNavigateToWizard={() => setActiveNav("wizard")}
+                />
+              </div>
             )}
 
             {activeNav === "sync" && (
@@ -1345,9 +1384,8 @@ export default function App() {
                 onNavigateToWizard={() => setActiveNav("wizard")}
               />
             )}
-            </div>
-          </main>
-        )}
+          </div>
+        </main>
       </div>
 
       <ThemeSettingsDrawer

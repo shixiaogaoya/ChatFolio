@@ -36,6 +36,9 @@ export default defineConfig({
           ) {
             return "vendor-ui";
           }
+          if (normalized.includes("/src/data/modelsDevSnapshot.json")) {
+            return "models-catalog";
+          }
           if (normalized.includes("/src/lib/synthetic")) {
             return "demo-fixtures";
           }

@@ -13,11 +13,13 @@ import {
   Sun,
   UserRound,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ChartTooltipOverlay, useChartTooltip } from "@/components/ui/chart-tooltip";
 import { Input } from "@/components/ui/input";
+import { Select, type SelectOption } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { renderWechatTextWithEmoticons } from "@/components/viewer/wechatEmoticons";
 import {
@@ -39,6 +41,8 @@ export interface AnnualReportPanelProps {
   activeAccountId: string | null;
   sessions: ExportSessionItemDto[];
   refreshNonce?: number;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function HighlightCard({
@@ -78,8 +82,11 @@ export function AnnualReportPanel({
   activeAccountId,
   sessions,
   refreshNonce = 0,
+  isActive = true,
+  onBusyChange,
 }: AnnualReportPanelProps) {
   const desktopHost = isDesktopHost();
+  const currentYear = new Date().getFullYear();
   const [peerSessionId, setPeerSessionId] = useState<string>("");
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [includeFolded, setIncludeFolded] = useState<boolean>(false);
@@ -95,13 +102,41 @@ export function AnnualReportPanel({
   const [exportResult, setExportResult] =
     useState<AnnualReportExportReportDto | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const { tooltip, showTooltip, hideTooltip } = useChartTooltip();
   const annualReqSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const pendingReloadRef = useRef(false);
+  const prevAccountIdRef = useRef<string | null>(activeAccountId);
+  const prevRefreshNonceRef = useRef<number>(refreshNonce);
+  const prevQueryKeyRef = useRef<string>("");
 
   useEffect(() => {
-    setPeerSessionId("");
-    setSelectedYear(null);
-    setExportResult(null);
-    setExportError(null);
+    if (!isActive) {
+      hideTooltip();
+    }
+  }, [hideTooltip, isActive]);
+
+  useEffect(() => {
+    onBusyChange?.(loading);
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [loading, onBusyChange]);
+
+  useEffect(() => {
+    if (prevAccountIdRef.current !== activeAccountId) {
+      prevAccountIdRef.current = activeAccountId;
+      annualReqSeqRef.current += 1;
+      setPeerSessionId("");
+      setSelectedYear(null);
+      setReport(null);
+      setErrorMsg(null);
+      setLoading(false);
+      setExportResult(null);
+      setExportError(null);
+      hasLoadedOnceRef.current = false;
+      pendingReloadRef.current = true;
+    }
   }, [activeAccountId]);
 
   useEffect(() => {
@@ -137,6 +172,7 @@ export function AnnualReportPanel({
       if (reqSeq !== annualReqSeqRef.current) {
         return;
       }
+      hasLoadedOnceRef.current = true;
       setReport(res);
     } catch (err) {
       if (reqSeq !== annualReqSeqRef.current) {
@@ -156,9 +192,29 @@ export function AnnualReportPanel({
     selectedYear,
   ]);
 
+  const queryKey = `${peerSessionId}|${selectedYear ?? "auto"}|${includeFolded}`;
+
   useEffect(() => {
-    void loadAnnual();
-  }, [loadAnnual, refreshNonce]);
+    const refreshChanged = prevRefreshNonceRef.current !== refreshNonce;
+    prevRefreshNonceRef.current = refreshNonce;
+    const queryChanged = prevQueryKeyRef.current !== queryKey;
+    prevQueryKeyRef.current = queryKey;
+
+    if (refreshChanged || queryChanged) {
+      if (isActive) {
+        pendingReloadRef.current = false;
+        void loadAnnual();
+        return;
+      }
+      pendingReloadRef.current = true;
+      return;
+    }
+
+    if (isActive && (!hasLoadedOnceRef.current || pendingReloadRef.current)) {
+      pendingReloadRef.current = false;
+      void loadAnnual();
+    }
+  }, [isActive, loadAnnual, queryKey, refreshNonce]);
 
   const dirValidationError = validateExportOutputDirInput(exportDir);
 
@@ -189,7 +245,7 @@ export function AnnualReportPanel({
         peer_session_id: peerSessionId || null,
         include_folded_groups: includeFolded,
         output_dir: exportDir,
-        theme_default: "system",
+        theme_default: "light",
       });
       setExportResult(res);
     } catch (err) {
@@ -208,6 +264,30 @@ export function AnnualReportPanel({
     ...(report?.schedule.hourly_totals ?? [1]),
   );
 
+  const sessionOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: "全账号（个人年度总览）" },
+      ...sessions.map((s) => ({
+        value: s.session_id,
+        label: s.is_group ? `[群聊] ${s.title}` : s.title,
+      })),
+    ],
+    [sessions],
+  );
+
+  const yearOptions = useMemo<SelectOption[]>(() => {
+    if (loading && !report) {
+      return [{ value: "", label: "扫描年份中..." }];
+    }
+    const years = report?.available_years.length
+      ? report.available_years
+      : [report?.year ?? currentYear];
+    return years.map((yr) => ({
+      value: String(yr),
+      label: `${yr} 年`,
+    }));
+  }, [currentYear, loading, report]);
+
   return (
     <div className="space-y-5">
       {/* 年度与模式控制栏 */}
@@ -218,7 +298,10 @@ export function AnnualReportPanel({
               <div className="flex items-center rounded-md border bg-muted/40 p-0.5">
                 <button
                   type="button"
-                  onClick={() => setPeerSessionId("")}
+                  onClick={() => {
+                    setPeerSessionId("");
+                    setSelectedYear(null);
+                  }}
                   className={cn(
                     "flex items-center gap-1.5 rounded px-2.5 py-1 text-xs transition-colors",
                     !peerSessionId
@@ -235,6 +318,7 @@ export function AnnualReportPanel({
                   onClick={() => {
                     if (!peerSessionId && sessions.length > 0) {
                       setPeerSessionId(sessions[0].session_id);
+                      setSelectedYear(null);
                     }
                   }}
                   className={cn(
@@ -249,38 +333,31 @@ export function AnnualReportPanel({
                 </button>
               </div>
 
-              <select
-                aria-label="选择年度报告对象"
-                className="h-8 max-w-64 rounded-md border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+              <Select
+                ariaLabel="选择年度报告对象"
+                size="sm"
+                className="w-56 max-w-64"
                 value={peerSessionId}
-                onChange={(e) => setPeerSessionId(e.target.value)}
-              >
-                <option value="">全账号（个人年度总览）</option>
-                {sessions.map((s) => (
-                  <option key={s.session_id} value={s.session_id}>
-                    {s.is_group ? `[群聊] ${s.title}` : s.title}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="选择年份"
-                className="h-8 rounded-md border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
-                value={selectedYear ?? report?.year ?? ""}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setSelectedYear(Number.isFinite(val) && val > 0 ? val : null);
+                options={sessionOptions}
+                onChange={(val) => {
+                  setPeerSessionId(val);
+                  setSelectedYear(null);
                 }}
-              >
-                {(report?.available_years.length
-                  ? report.available_years
-                  : [2025]
-                ).map((yr) => (
-                  <option key={yr} value={yr}>
-                    {yr} 年
-                  </option>
-                ))}
-              </select>
+              />
+
+              <Select
+                ariaLabel="选择年份"
+                size="sm"
+                className="w-28"
+                searchable={false}
+                disabled={loading && !report}
+                value={String(selectedYear ?? report?.year ?? "")}
+                options={yearOptions}
+                onChange={(val) => {
+                  const num = Number(val);
+                  setSelectedYear(Number.isFinite(num) && num > 0 ? num : null);
+                }}
+              />
             </div>
 
             <div className="flex items-center gap-3">
@@ -367,6 +444,17 @@ export function AnnualReportPanel({
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
+      )}
+
+      {loading && !report && (
+        <Card>
+          <CardContent className="flex items-center gap-3 py-10 text-xs text-muted-foreground">
+            <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-primary" />
+            <span>
+              正在生成年度报告并探测可用年份，切换其他页面时统计会在后台继续进行…
+            </span>
+          </CardContent>
+        </Card>
       )}
 
       {report && (
@@ -481,7 +569,7 @@ export function AnnualReportPanel({
               <CardTitle className="flex items-center justify-between text-sm">
                 <span>{report.year} 年 12 个月活跃节拍</span>
                 {report.busiest_month && (
-                  <Badge variant="outline">
+                  <Badge variant="outline" className="tabular-nums">
                     年度最高月：{report.busiest_month.month}（
                     {report.busiest_month.total.toLocaleString()} 条）
                   </Badge>
@@ -489,26 +577,56 @@ export function AnnualReportPanel({
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="grid h-36 grid-cols-12 items-end gap-2 pt-4">
+              <div className="grid h-40 grid-cols-12 items-end gap-2 pt-4">
                 {report.monthly_trend.map((m) => {
-                  const pct = Math.max(
-                    4,
-                    Math.round((m.total / maxMonthlyTotal) * 100),
-                  );
+                  const pct =
+                    m.total > 0
+                      ? Math.max(6, Math.round((m.total / maxMonthlyTotal) * 100))
+                      : 0;
+                  const totalDenom = Math.max(1, m.sent + m.received);
+                  const sentShare = ((m.sent / totalDenom) * 100).toFixed(1);
+                  const recvShare = ((m.received / totalDenom) * 100).toFixed(1);
                   return (
                     <div
                       key={m.month}
-                      className="flex h-full flex-col items-center justify-end gap-1"
+                      onMouseEnter={(e) =>
+                        showTooltip(
+                          e.currentTarget,
+                          <div className="space-y-1">
+                            <div className="font-mono font-semibold text-foreground">
+                              {m.month}
+                            </div>
+                            <div className="font-mono text-foreground tabular-nums">
+                              共 {m.total.toLocaleString()} 条消息
+                            </div>
+                            <div className="flex items-center justify-between gap-3 text-[11px] text-muted-foreground tabular-nums">
+                              <span>
+                                发 {m.sent.toLocaleString()} ({sentShare}%)
+                              </span>
+                              <span>
+                                收 {m.received.toLocaleString()} ({recvShare}%)
+                              </span>
+                            </div>
+                          </div>,
+                        )
+                      }
+                      onMouseLeave={hideTooltip}
+                      className="group flex h-full cursor-pointer flex-col items-center justify-end gap-1.5 rounded-md px-0.5 py-0.5 transition-colors hover:bg-accent/45"
                     >
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        {m.total > 0 ? m.total : ""}
+                      <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                        {m.total > 0 ? m.total.toLocaleString() : ""}
                       </span>
-                      <div
-                        className="w-full rounded-t-xs bg-primary/75 transition-all"
-                        style={{ height: `${pct}%` }}
-                        title={`${m.month}：共 ${m.total} 条（发 ${m.sent} / 收 ${m.received}）`}
-                      />
-                      <span className="text-[11px] text-muted-foreground">
+                      <div className="flex w-full flex-1 items-end">
+                        {m.total > 0 ? (
+                          <div
+                            className="w-full rounded-t-[4px] bg-primary/75 transition-colors group-hover:bg-primary"
+                            style={{ height: `${pct}%` }}
+                          />
+                        ) : (
+                          <div className="h-[2px] w-full rounded-full bg-border/60" />
+                        )}
+                      </div>
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
                         {m.month.slice(5)}月
                       </span>
                     </div>
@@ -527,7 +645,7 @@ export function AnnualReportPanel({
                     <Clock className="h-4 w-4 text-primary" />
                     <span>早晚聊天作息 · {report.schedule.chronotype_label}</span>
                   </span>
-                  <Flame className="h-4 w-4 text-amber-500" />
+                  <Flame className="h-4 w-4 text-primary" />
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -540,20 +658,20 @@ export function AnnualReportPanel({
                       <Sun className="h-3.5 w-3.5 text-amber-500" />
                       <span>清晨 (06-11)</span>
                     </span>
-                    <span className="font-mono font-semibold">
-                      {report.schedule.morning_count}
+                    <span className="font-mono font-semibold tabular-nums">
+                      {report.schedule.morning_count.toLocaleString()}
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-md border bg-background/60 px-2.5 py-2">
                     <span>午后 (12-17)</span>
-                    <span className="font-mono font-semibold">
-                      {report.schedule.afternoon_count}
+                    <span className="font-mono font-semibold tabular-nums">
+                      {report.schedule.afternoon_count.toLocaleString()}
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-md border bg-background/60 px-2.5 py-2">
                     <span>晚间 (18-22)</span>
-                    <span className="font-mono font-semibold">
-                      {report.schedule.evening_count}
+                    <span className="font-mono font-semibold tabular-nums">
+                      {report.schedule.evening_count.toLocaleString()}
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-md border bg-background/60 px-2.5 py-2">
@@ -561,22 +679,62 @@ export function AnnualReportPanel({
                       <Moon className="h-3.5 w-3.5 text-indigo-400" />
                       <span>深夜 (23-05)</span>
                     </span>
-                    <span className="font-mono font-semibold">
-                      {report.schedule.late_night_count}
+                    <span className="font-mono font-semibold tabular-nums">
+                      {report.schedule.late_night_count.toLocaleString()}
                     </span>
                   </div>
                 </div>
-                <div className="flex h-10 items-end gap-0.5 pt-1">
-                  {report.schedule.hourly_totals.map((cnt, hr) => (
-                    <div
-                      key={hr}
-                      title={`${String(hr).padStart(2, "0")} 时：${cnt} 条`}
-                      className="flex-1 rounded-t-xs bg-emerald-500/65"
-                      style={{
-                        height: `${Math.max(6, Math.round((cnt / maxHourTotal) * 100))}%`,
-                      }}
-                    />
-                  ))}
+                <div className="space-y-1 pt-1">
+                  <div className="flex h-12 items-end gap-1">
+                    {report.schedule.hourly_totals.map((cnt, hr) => {
+                      const hourStr = String(hr).padStart(2, "0");
+                      const sharePct =
+                        report.total_messages > 0
+                          ? ((cnt / report.total_messages) * 100).toFixed(1)
+                          : "0.0";
+                      return (
+                        <div
+                          key={hr}
+                          onMouseEnter={(e) =>
+                            showTooltip(
+                              e.currentTarget,
+                              <div className="space-y-1">
+                                <div className="font-medium text-foreground">
+                                  {hourStr}:00–{hourStr}:59 作息分布
+                                </div>
+                                <div className="flex items-center justify-between gap-3 font-mono tabular-nums">
+                                  <span className="font-semibold text-foreground">
+                                    {cnt.toLocaleString()} 条
+                                  </span>
+                                  <span className="text-muted-foreground">占全天 {sharePct}%</span>
+                                </div>
+                              </div>,
+                            )
+                          }
+                          onMouseLeave={hideTooltip}
+                          className="group flex h-full flex-1 cursor-pointer items-end"
+                        >
+                          {cnt > 0 ? (
+                            <div
+                              className="w-full rounded-t-[2px] bg-primary/70 transition-colors group-hover:bg-primary"
+                              style={{
+                                height: `${Math.max(8, Math.round((cnt / maxHourTotal) * 100))}%`,
+                              }}
+                            />
+                          ) : (
+                            <div className="h-[2px] w-full rounded-full bg-border/60" />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex justify-between font-mono text-[10px] text-muted-foreground tabular-nums">
+                    <span>00时</span>
+                    <span>06时</span>
+                    <span>12时</span>
+                    <span>18时</span>
+                    <span>23时</span>
+                  </div>
                 </div>
                 <div className="space-y-2">
                   <HighlightCard
@@ -702,6 +860,7 @@ export function AnnualReportPanel({
           </div>
         </>
       )}
+      <ChartTooltipOverlay tooltip={tooltip} />
     </div>
   );
 }

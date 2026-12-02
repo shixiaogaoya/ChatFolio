@@ -1,5 +1,6 @@
 //! 桌面宿主层默认关闭的 AI 对话分析服务（本机 Ollama/LM Studio 与 BYOK 云端 HTTPS、DPAPI 凭据隔离及发送前强制脱敏预览确认）。
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -34,17 +35,30 @@ const AI_CONFIG_FILE_NAME: &str = "ai-analysis.json";
 const AI_KEY_DPAPI_FILE_NAME: &str = "ai-api-key.dpapi";
 const AI_KEY_DPAPI_SCOPE: &str = "ai-analysis-api-key";
 const AI_CONFIG_SCHEMA_VERSION: u32 = 1;
+const AI_MODEL_CATALOG_FILE_NAME: &str = "ai-model-catalog.json";
+const AI_MODEL_CATALOG_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_MODEL_CATALOG_URL: &str = "https://models.dev/api.json";
+const DEFAULT_MODEL_CATALOG_SOURCE: &str = "models.dev";
+const MODEL_CATALOG_TTL_SECS: u64 = 7 * 24 * 3600;
+const MODEL_CATALOG_TIMEOUT_SECS: u64 = 25;
+const MAX_MODEL_CATALOG_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MODEL_CATALOG_ENTRIES: usize = 8_000;
 const MIN_CONTEXT_TOKENS: u64 = 1000;
-const MAX_CONTEXT_TOKENS: u64 = 128_000;
-const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 12_000;
-const DEFAULT_TEMPERATURE_X100: u32 = 30;
+const MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 48_000;
+const DEFAULT_TEMPERATURE_X100: u32 = 60;
 const MAX_TEMPERATURE_X100: u32 = 200;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 600;
-const DEFAULT_TIMEOUT_SECS: u64 = 90;
+const DEFAULT_TIMEOUT_SECS: u64 = 180;
 const TEST_CONNECTION_TIMEOUT_SECS: u64 = 15;
+const MAX_PROBED_MODELS: usize = 500;
 const MAX_ANALYSIS_CANDIDATE_WINDOWS: usize = 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+const fn default_true() -> bool {
+    true
+}
 
 static AI_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static RUSTLS_RING_INIT: OnceLock<()> = OnceLock::new();
@@ -63,9 +77,9 @@ fn ensure_rustls_ring_provider() {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProviderKind {
-    #[default]
     Ollama,
     LmStudio,
+    #[default]
     #[serde(rename = "openai_compatible", alias = "open_ai_compatible")]
     OpenAiCompatible,
 }
@@ -83,7 +97,7 @@ impl AiProviderKind {
         match self {
             Self::Ollama => "qwen2.5:7b",
             Self::LmStudio => "local-model",
-            Self::OpenAiCompatible => "gpt-4o-mini",
+            Self::OpenAiCompatible => "gpt-5.4-mini",
         }
     }
 }
@@ -111,25 +125,30 @@ struct PersistedAiAnalysisConfig {
     max_context_tokens: u64,
     temperature_x100: u32,
     timeout_secs: u64,
+    #[serde(default = "default_true")]
+    auto_update_model_catalog: bool,
 }
 
 impl Default for PersistedAiAnalysisConfig {
     fn default() -> Self {
+        let provider = AiProviderKind::default();
         Self {
             schema_version: AI_CONFIG_SCHEMA_VERSION,
             enabled: false,
-            provider: AiProviderKind::Ollama,
-            base_url: AiProviderKind::Ollama.default_base_url().to_owned(),
-            model: AiProviderKind::Ollama.default_model().to_owned(),
+            provider,
+            base_url: provider.default_base_url().to_owned(),
+            model: provider.default_model().to_owned(),
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             temperature_x100: DEFAULT_TEMPERATURE_X100,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            auto_update_model_catalog: true,
         }
     }
 }
 
 /// 返回前端的非敏感 AI 分析配置 DTO（绝不含 API Key 明文）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AiAnalysisConfigDto {
     pub enabled: bool,
     pub provider: AiProviderKind,
@@ -138,9 +157,56 @@ pub struct AiAnalysisConfigDto {
     pub max_context_tokens: u64,
     pub temperature_x100: u32,
     pub timeout_secs: u64,
+    pub auto_update_model_catalog: bool,
     pub has_api_key: bool,
     pub api_key_fingerprint: Option<String>,
     pub is_local_endpoint: bool,
+}
+
+/// 本地缓存的模型能力与上下文窗口参考条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelCatalogEntry {
+    pub name: String,
+    pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default = "default_true")]
+    pub supports_temperature: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedAiModelCatalog {
+    schema_version: u32,
+    updated_at_unix: Option<u64>,
+    source: String,
+    etag: Option<String>,
+    entries: BTreeMap<String, AiModelCatalogEntry>,
+}
+
+impl Default for PersistedAiModelCatalog {
+    fn default() -> Self {
+        Self {
+            schema_version: AI_MODEL_CATALOG_SCHEMA_VERSION,
+            updated_at_unix: None,
+            source: DEFAULT_MODEL_CATALOG_SOURCE.to_owned(),
+            etag: None,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// 返回前端的模型参数库缓存状态与精简索引 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AiModelCatalogDto {
+    pub updated_at_unix: Option<u64>,
+    pub source: String,
+    pub model_count: usize,
+    pub is_stale: bool,
+    pub ttl_secs: u64,
+    pub entries: BTreeMap<String, AiModelCatalogEntry>,
 }
 
 /// 保存配置时携带的可选明文 API Key（`Debug` 脱敏且 `Drop` 自动 `Zeroize`）。
@@ -198,24 +264,39 @@ pub struct SaveAiAnalysisConfigInput {
     pub max_context_tokens: u64,
     pub temperature_x100: u32,
     pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_update_model_catalog: bool,
     pub new_api_key: RedactedSecretField,
     pub clear_api_key: bool,
 }
 
 impl Default for SaveAiAnalysisConfigInput {
     fn default() -> Self {
+        let provider = AiProviderKind::default();
         Self {
             enabled: false,
-            provider: AiProviderKind::Ollama,
-            base_url: AiProviderKind::Ollama.default_base_url().to_owned(),
-            model: AiProviderKind::Ollama.default_model().to_owned(),
+            provider,
+            base_url: provider.default_base_url().to_owned(),
+            model: provider.default_model().to_owned(),
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             temperature_x100: DEFAULT_TEMPERATURE_X100,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            auto_update_model_catalog: true,
             new_api_key: RedactedSecretField::default(),
             clear_api_key: false,
         }
     }
+}
+
+/// 探测 AI 端点连通性并拉取模型列表时的可选草稿覆写参数（不落盘，`api_key` 自动脱敏与擦除）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TestAiConnectionInput {
+    pub enabled: Option<bool>,
+    pub provider: Option<AiProviderKind>,
+    pub base_url: Option<String>,
+    pub api_key: RedactedSecretField,
+    pub use_saved_api_key: Option<bool>,
 }
 
 /// 端点连通性与模型列表探测结果 DTO。
@@ -225,6 +306,7 @@ pub struct AiConnectionTestDto {
     pub endpoint_host: String,
     pub is_local_endpoint: bool,
     pub models: Vec<String>,
+    pub model_contexts: BTreeMap<String, u64>,
     pub elapsed_ms: u64,
     pub message: String,
 }
@@ -318,6 +400,17 @@ struct AiAnalysisInnerState {
 pub struct AiAnalysisState {
     inner: Arc<Mutex<AiAnalysisInnerState>>,
     cancel_notify: Arc<Notify>,
+    catalog_refresh_in_flight: Arc<AtomicBool>,
+}
+
+struct CatalogRefreshGuard {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Drop for CatalogRefreshGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
 }
 
 struct ActiveRunGuard {
@@ -410,6 +503,23 @@ impl AiAnalysisState {
         self.cancel_notify.notify_waiters();
         true
     }
+
+    fn try_begin_catalog_refresh(&self) -> Result<CatalogRefreshGuard, AppError> {
+        if self
+            .catalog_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(AppError::new(
+                "AI_CATALOG_BUSY",
+                "模型参数库正在同步更新中，请稍候。",
+                "同一时刻仅允许执行一次模型参数库拉取。",
+            ));
+        }
+        Ok(CatalogRefreshGuard {
+            in_flight: Arc::clone(&self.catalog_refresh_in_flight),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -463,9 +573,11 @@ fn load_persisted_config(workspace_dir: &Path) -> Result<PersistedAiAnalysisConf
     })
 }
 
-fn save_persisted_config_atomic(
+fn write_json_file_atomic<T: Serialize>(
     workspace_dir: &Path,
-    cfg: &PersistedAiAnalysisConfig,
+    file_name: &str,
+    tmp_prefix: &str,
+    value: &T,
 ) -> Result<(), AppError> {
     fs::create_dir_all(workspace_dir).map_err(|err| {
         AppError::config_error(
@@ -473,11 +585,14 @@ fn save_persisted_config_atomic(
             "请检查工作区路径是否可写。",
         )
     })?;
-    let cfg_path = workspace_dir.join(AI_CONFIG_FILE_NAME);
-    validate_regular_config_path(&cfg_path)?;
+    let target_path = workspace_dir.join(file_name);
+    validate_regular_config_path(&target_path)?;
 
-    let body = serde_json::to_string_pretty(cfg).map_err(|err| {
-        AppError::config_error(format!("序列化 AI 分析配置失败: {err}"), "请检查配置字段。")
+    let body = serde_json::to_string_pretty(value).map_err(|err| {
+        AppError::config_error(
+            format!("序列化 {file_name} 失败: {err}"),
+            "请检查配置字段。",
+        )
     })?;
 
     let pid = std::process::id();
@@ -486,7 +601,7 @@ fn save_persisted_config_atomic(
         .map_or(0_u128, |d| d.as_nanos());
     for _ in 0..32_u8 {
         let seq = AI_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = workspace_dir.join(format!(".ai-analysis.{pid}.{seq}.{nanos}.tmp"));
+        let tmp_path = workspace_dir.join(format!(".{tmp_prefix}.{pid}.{seq}.{nanos}.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
             Ok(mut file) => {
                 if let Err(err) = file
@@ -496,15 +611,15 @@ fn save_persisted_config_atomic(
                     drop(file);
                     let _ = fs::remove_file(&tmp_path);
                     return Err(AppError::config_error(
-                        format!("写入临时 AI 分析配置失败: {err}"),
+                        format!("写入临时 {file_name} 失败: {err}"),
                         "请检查磁盘空间与权限。",
                     ));
                 }
                 drop(file);
-                if let Err(err) = fs::rename(&tmp_path, &cfg_path) {
+                if let Err(err) = fs::rename(&tmp_path, &target_path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(AppError::config_error(
-                        format!("原子替换 ai-analysis.json 失败: {err}"),
+                        format!("原子替换 {file_name} 失败: {err}"),
                         "请检查工作区目录权限。",
                     ));
                 }
@@ -513,16 +628,23 @@ fn save_persisted_config_atomic(
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => {
                 return Err(AppError::config_error(
-                    format!("创建临时 AI 分析配置失败: {err}"),
+                    format!("创建临时 {file_name} 失败: {err}"),
                     "请检查工作区目录权限。",
                 ));
             }
         }
     }
     Err(AppError::config_error(
-        "创建临时 AI 分析配置失败：临时文件名重试耗尽。",
+        format!("创建临时 {file_name} 失败：临时文件名重试耗尽。"),
         "请稍后重试。",
     ))
+}
+
+fn save_persisted_config_atomic(
+    workspace_dir: &Path,
+    cfg: &PersistedAiAnalysisConfig,
+) -> Result<(), AppError> {
+    write_json_file_atomic(workspace_dir, AI_CONFIG_FILE_NAME, "ai-analysis", cfg)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -617,6 +739,7 @@ fn build_config_dto(
         max_context_tokens: cfg.max_context_tokens,
         temperature_x100: cfg.temperature_x100,
         timeout_secs: cfg.timeout_secs,
+        auto_update_model_catalog: cfg.auto_update_model_catalog,
         has_api_key,
         api_key_fingerprint,
         is_local_endpoint: is_local,
@@ -708,7 +831,7 @@ pub fn save_ai_analysis_config_with_paths(
     if model.is_empty() {
         return Err(AppError::invalid_argument(
             "模型名称不能为空。",
-            "例如 Ollama 可填写 qwen2.5:7b，OpenAI 兼容接口可填写 gpt-4o-mini。",
+            "例如 Ollama 可填写 qwen2.5:7b，OpenAI 兼容接口可填写 gpt-5.4-mini。",
         ));
     }
 
@@ -733,6 +856,7 @@ pub fn save_ai_analysis_config_with_paths(
             .clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS),
         temperature_x100: input.temperature_x100.min(MAX_TEMPERATURE_X100),
         timeout_secs: input.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
+        auto_update_model_catalog: input.auto_update_model_catalog,
     };
     save_persisted_config_atomic(&workspace_dir, &persisted)?;
     {
@@ -745,101 +869,371 @@ pub fn save_ai_analysis_config_with_paths(
     build_config_dto(&workspace_dir, &persisted)
 }
 
-#[derive(Debug, Deserialize)]
-struct ModelsListResponse {
-    #[serde(default)]
-    data: Vec<ModelItem>,
+fn extract_model_id_from_value(item: &serde_json::Value) -> Option<&str> {
+    if let Some(s) = item.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
+    let obj = item.as_object()?;
+    for key in ["id", "name", "model"] {
+        if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
 }
 
-#[derive(Debug, Deserialize)]
-struct ModelItem {
-    id: String,
+fn extract_model_context_window(item: &serde_json::Value) -> Option<u64> {
+    let obj = item.as_object()?;
+    let parse_valid = |val: &serde_json::Value| -> Option<u64> {
+        let num = val.as_u64()?;
+        (2_048..=10_000_000).contains(&num).then_some(num)
+    };
+    for key in [
+        "context_length",
+        "max_context_length",
+        "context_window",
+        "max_model_len",
+        "input_token_limit",
+        "inputTokenLimit",
+    ] {
+        if let Some(ctx) = obj.get(key).and_then(parse_valid) {
+            return Some(ctx);
+        }
+    }
+    if let Some(ctx) = obj
+        .get("top_provider")
+        .and_then(|tp| tp.get("context_length"))
+        .and_then(parse_valid)
+    {
+        return Some(ctx);
+    }
+    None
+}
+
+fn push_unique_models_from_array(
+    arr: &[serde_json::Value],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    contexts: &mut BTreeMap<String, u64>,
+) {
+    for item in arr {
+        if out.len() >= MAX_PROBED_MODELS {
+            break;
+        }
+        if let Some(id) = extract_model_id_from_value(item) {
+            if seen.insert(id.to_owned()) {
+                out.push(id.to_owned());
+            }
+            if let Some(ctx) = extract_model_context_window(item) {
+                contexts.entry(id.to_owned()).or_insert(ctx);
+            }
+        }
+    }
+}
+
+/// 解析多格式模型列表 JSON（支持 `OpenAI` `data`、Ollama `models` 与顶层数组）及可选上下文窗口元数据，保序去重且上限 `MAX_PROBED_MODELS`。
+fn parse_models_list_with_contexts(body_text: &str) -> (Vec<String>, BTreeMap<String, u64>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body_text) else {
+        return (Vec::new(), BTreeMap::new());
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut contexts = BTreeMap::new();
+    if let Some(arr) = val.as_array() {
+        push_unique_models_from_array(arr, &mut seen, &mut out, &mut contexts);
+        return (out, contexts);
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(data) = obj.get("data").and_then(serde_json::Value::as_array) {
+            push_unique_models_from_array(data, &mut seen, &mut out, &mut contexts);
+        }
+        if out.len() < MAX_PROBED_MODELS
+            && let Some(models) = obj.get("models").and_then(serde_json::Value::as_array)
+        {
+            push_unique_models_from_array(models, &mut seen, &mut out, &mut contexts);
+        }
+    }
+    (out, contexts)
+}
+
+#[cfg(test)]
+fn parse_models_list_response(body_text: &str) -> Vec<String> {
+    parse_models_list_with_contexts(body_text).0
+}
+
+/// 构造标准 `/models` 及必要兼容回退探测 URL（按顺序去重）。
+fn build_models_probe_urls(base_url: &str, provider: AiProviderKind) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    };
+
+    push_unique(format!("{base_url}/models"));
+
+    if let Ok(parsed) = Url::parse(base_url) {
+        let path = parsed.path();
+        if path.is_empty() || path == "/" {
+            push_unique(format!("{base_url}/v1/models"));
+        }
+        if provider == AiProviderKind::Ollama
+            && let Some(host) = parsed.host_str()
+        {
+            let formatted_host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            let origin = match parsed.port() {
+                Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
+                None => format!("{}://{formatted_host}", parsed.scheme()),
+            };
+            push_unique(format!("{origin}/api/tags"));
+        }
+    }
+
+    urls
+}
+
+fn resolve_probe_api_key(
+    workspace_dir: &Path,
+    cfg: &PersistedAiAnalysisConfig,
+    target_host: &str,
+    input: Option<&TestAiConnectionInput>,
+) -> Result<Option<Zeroizing<String>>, AppError> {
+    if let Some(raw_key) = input.and_then(|i| i.api_key.as_deref()) {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+        }
+    }
+
+    let allow_saved = input.and_then(|i| i.use_saved_api_key).unwrap_or(true);
+    if !allow_saved {
+        return Ok(None);
+    }
+
+    let has_base_override = input
+        .and_then(|i| i.base_url.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_base_override {
+        let saved_host = validate_ai_base_url(&cfg.base_url)
+            .map(|(_, host, _)| host)
+            .unwrap_or_default();
+        if saved_host.is_empty() || !saved_host.eq_ignore_ascii_case(target_host) {
+            return Ok(None);
+        }
+    }
+
+    Ok(load_dpapi_secret(
+        &workspace_dir.join(AI_KEY_DPAPI_FILE_NAME),
+        AI_KEY_DPAPI_SCOPE,
+    )?)
 }
 
 /// 探测 AI 服务端点连通性并列举可用模型；未开启时立即返回 `AI_ANALYSIS_DISABLED`（零网络）。
-pub async fn test_ai_connection() -> Result<AiConnectionTestDto, AppError> {
+pub async fn test_ai_connection(
+    input: Option<&TestAiConnectionInput>,
+) -> Result<AiConnectionTestDto, AppError> {
     let paths = viewer::resolve_paths_or_err()?;
-    test_ai_connection_with_paths(&paths).await
+    test_ai_connection_with_input_and_paths(&paths, input).await
 }
 
-/// 使用指定 [`ConfigPaths`] 探测 AI 服务端点连通性。
+/// 使用指定 [`ConfigPaths`] 探测已持久化 AI 服务端点连通性。
 pub async fn test_ai_connection_with_paths(
     paths: &ConfigPaths,
 ) -> Result<AiConnectionTestDto, AppError> {
-    let workspace_dir = workspace_dir_from_paths(paths)?;
-    let cfg = load_persisted_config(&workspace_dir)?;
-    if !cfg.enabled {
-        return Err(AppError::new(
-            "AI_ANALYSIS_DISABLED",
-            "AI 对话分析功能默认关闭，当前禁止任何外部或本机模型网络探测。",
-            "如需使用，请先打开「启用 AI 对话分析」开关并保存配置。",
-        ));
+    test_ai_connection_with_input_and_paths(paths, None).await
+}
+
+fn build_reachable_connection_dto(
+    endpoint_host: String,
+    is_local: bool,
+    models: Vec<String>,
+    model_contexts: BTreeMap<String, u64>,
+    elapsed_ms: u64,
+) -> AiConnectionTestDto {
+    let message = if models.is_empty() {
+        format!("端点 `{endpoint_host}` 连通正常（未返回模型清单，可手动填写模型名）。")
+    } else {
+        format!(
+            "端点 `{endpoint_host}` 连通正常，已探测到 {} 个可用模型。",
+            models.len()
+        )
+    };
+    AiConnectionTestDto {
+        reachable: true,
+        endpoint_host,
+        is_local_endpoint: is_local,
+        models,
+        model_contexts,
+        elapsed_ms,
+        message,
     }
+}
 
-    let (base_url, endpoint_host, is_local) = validate_ai_base_url(&cfg.base_url)?;
-    let api_key: Option<Zeroizing<String>> =
-        load_dpapi_secret(&workspace_dir.join(AI_KEY_DPAPI_FILE_NAME), AI_KEY_DPAPI_SCOPE)?;
-    let client = build_http_client(paths, is_local, TEST_CONNECTION_TIMEOUT_SECS)?;
-    let models_url = format!("{base_url}/models");
-
-    let started = Instant::now();
-    let mut req = client.get(&models_url);
-    if let Some(secret) = api_key.as_ref()
+async fn send_models_probe_request(
+    client: &reqwest::Client,
+    probe_url: &str,
+    endpoint_host: &str,
+    api_key: Option<&str>,
+) -> Result<(reqwest::StatusCode, String), AppError> {
+    let mut req = client.get(probe_url);
+    if let Some(secret) = api_key
         && !secret.trim().is_empty()
     {
         req = req.bearer_auth(secret.trim());
     }
-
     let resp = req.send().await.map_err(|err| {
         AppError::new(
             "AI_CONNECTION_FAILED",
             sanitize_network_error(
                 &format!("连接 AI 端点 `{endpoint_host}` 失败: {err}"),
-                api_key.as_deref().map(String::as_str),
+                api_key,
             ),
             "请确认本机 Ollama / LM Studio 已启动，或检查云端 Base URL 与网络代理。",
         )
     })?;
     let status = resp.status();
     let body_text = read_bounded_http_body(resp).await.map_err(|mut err| {
-        err.message = sanitize_network_error(&err.message, api_key.as_deref().map(String::as_str));
+        err.message = sanitize_network_error(&err.message, api_key);
         err
     })?;
-    if !status.is_success() {
-        return Err(AppError::new(
-            "AI_CONNECTION_FAILED",
-            sanitize_network_error(
-                &format!(
-                    "AI 端点 `{endpoint_host}` 返回异常状态 HTTP {}: {}",
-                    status.as_u16(),
-                    truncate_chars(&body_text, 240)
-                ),
-                api_key.as_deref().map(String::as_str),
+    Ok((status, body_text))
+}
+
+fn build_probe_http_status_error(
+    status: reqwest::StatusCode,
+    endpoint_host: &str,
+    body_text: &str,
+    api_key: Option<&str>,
+) -> AppError {
+    let hint = if matches!(status.as_u16(), 401 | 403) {
+        "API Key 鉴权未通过，请核对密钥是否正确且具备读取模型列表权限。"
+    } else {
+        "请核对 Base URL 路径（通常以 /v1 结尾）与 API Key 是否有效。"
+    };
+    AppError::new(
+        "AI_CONNECTION_FAILED",
+        sanitize_network_error(
+            &format!(
+                "AI 端点 `{endpoint_host}` 返回异常状态 HTTP {}: {}",
+                status.as_u16(),
+                truncate_chars(body_text, 240)
             ),
-            "请核对 Base URL 路径（通常以 /v1 结尾）与 API Key 是否有效。",
+            api_key,
+        ),
+        hint,
+    )
+}
+
+/// 使用指定 [`ConfigPaths`] 与可选草稿参数探测 AI 服务端点连通性（草稿密钥绝不落盘）。
+pub async fn test_ai_connection_with_input_and_paths(
+    paths: &ConfigPaths,
+    input: Option<&TestAiConnectionInput>,
+) -> Result<AiConnectionTestDto, AppError> {
+    let workspace_dir = workspace_dir_from_paths(paths)?;
+    let cfg = load_persisted_config(&workspace_dir)?;
+    if !input.and_then(|i| i.enabled).unwrap_or(cfg.enabled) {
+        return Err(AppError::new(
+            "AI_ANALYSIS_DISABLED",
+            "AI 对话分析功能默认关闭，当前禁止任何外部或本机模型网络探测。",
+            "如需使用，请先打开「启用 AI 对话分析」开关。",
         ));
     }
 
-    let parsed_models: Vec<String> = serde_json::from_str::<ModelsListResponse>(&body_text)
-        .map(|list| list.data.into_iter().map(|m| m.id).take(32).collect())
-        .unwrap_or_default();
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let message = if parsed_models.is_empty() {
-        format!("端点 `{endpoint_host}` 连通正常（未返回模型清单，可手动填写模型名）。")
-    } else {
-        format!(
-            "端点 `{endpoint_host}` 连通正常，已探测到 {} 个可用模型。",
-            parsed_models.len()
+    let provider = input.and_then(|i| i.provider).unwrap_or(cfg.provider);
+    let raw_base_url = input
+        .and_then(|i| i.base_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.base_url);
+    let (base_url, endpoint_host, is_local) = validate_ai_base_url(raw_base_url)?;
+    let api_key = resolve_probe_api_key(&workspace_dir, &cfg, &endpoint_host, input)?;
+    let client = build_http_client(paths, is_local, TEST_CONNECTION_TIMEOUT_SECS)?;
+    let probe_urls = build_models_probe_urls(&base_url, provider);
+
+    let started = Instant::now();
+    let total_candidates = probe_urls.len();
+    let mut first_empty_success: Option<(Vec<String>, BTreeMap<String, u64>, u64)> = None;
+
+    for (idx, probe_url) in probe_urls.iter().enumerate() {
+        let has_next = idx + 1 < total_candidates;
+        let (status, body_text) = match send_models_probe_request(
+            &client,
+            probe_url,
+            &endpoint_host,
+            api_key.as_deref().map(String::as_str),
         )
-    };
-    Ok(AiConnectionTestDto {
-        reachable: true,
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some((models, contexts, elapsed_ms)) = first_empty_success {
+                    return Ok(build_reachable_connection_dto(
+                        endpoint_host,
+                        is_local,
+                        models,
+                        contexts,
+                        elapsed_ms,
+                    ));
+                }
+                return Err(err);
+            }
+        };
+
+        if status.is_success() {
+            let (parsed_models, model_contexts) = parse_models_list_with_contexts(&body_text);
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if parsed_models.is_empty() && has_next && provider == AiProviderKind::Ollama {
+                if first_empty_success.is_none() {
+                    first_empty_success = Some((parsed_models, model_contexts, elapsed_ms));
+                }
+                continue;
+            }
+            return Ok(build_reachable_connection_dto(
+                endpoint_host,
+                is_local,
+                parsed_models,
+                model_contexts,
+                elapsed_ms,
+            ));
+        }
+
+        if matches!(status.as_u16(), 404 | 405) && has_next {
+            continue;
+        }
+        if let Some((models, contexts, elapsed_ms)) = first_empty_success {
+            return Ok(build_reachable_connection_dto(
+                endpoint_host,
+                is_local,
+                models,
+                contexts,
+                elapsed_ms,
+            ));
+        }
+        return Err(build_probe_http_status_error(
+            status,
+            &endpoint_host,
+            &body_text,
+            api_key.as_deref().map(String::as_str),
+        ));
+    }
+
+    let (models, contexts, elapsed_ms) =
+        first_empty_success.unwrap_or_else(|| (Vec::new(), BTreeMap::new(), 0));
+    Ok(build_reachable_connection_dto(
         endpoint_host,
-        is_local_endpoint: is_local,
-        models: parsed_models,
+        is_local,
+        models,
+        contexts,
         elapsed_ms,
-        message,
-    })
+    ))
 }
 
 fn build_task_system_prompt(task: AiAnalysisTaskKind, custom_question: Option<&str>) -> Result<String, AppError> {
@@ -1225,7 +1619,10 @@ fn parse_chat_completion_response(resp_text: &str) -> Result<(String, Option<Cha
     Ok((content, usage))
 }
 
-async fn read_bounded_http_body(mut resp: reqwest::Response) -> Result<String, AppError> {
+async fn read_bounded_http_body_with_limit(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, AppError> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|err| {
         AppError::new(
@@ -1234,12 +1631,12 @@ async fn read_bounded_http_body(mut resp: reqwest::Response) -> Result<String, A
             "请稍后重试分析请求。",
         )
     })? {
-        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(AppError::new(
                 "AI_RESPONSE_TOO_LARGE",
                 format!(
                     "AI 服务端返回响应体超过 {} MiB 安全上限，已中止读取。",
-                    MAX_HTTP_RESPONSE_BYTES / (1024 * 1024)
+                    max_bytes / (1024 * 1024)
                 ),
                 "请调低模型单次最大输出或缩小分析范围。",
             ));
@@ -1247,6 +1644,10 @@ async fn read_bounded_http_body(mut resp: reqwest::Response) -> Result<String, A
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_bounded_http_body(resp: reqwest::Response) -> Result<String, AppError> {
+    read_bounded_http_body_with_limit(resp, MAX_HTTP_RESPONSE_BYTES).await
 }
 
 async fn post_chat_completion_http(
@@ -1314,7 +1715,7 @@ pub async fn run_ai_analysis_with_paths(
         return Err(AppError::new(
             "AI_ANALYSIS_DISABLED",
             "AI 对话分析功能默认关闭，禁止向外发送任何聊天上下文。",
-            "请在配置卡片开启「启用 AI 对话分析」并保存后再操作。",
+            "请先在顶部开启「启用 AI 对话分析」开关后再操作。",
         ));
     }
     let cached = state.take_matching_preview(&input.confirmed_preview_hash)?;
@@ -1327,13 +1728,15 @@ pub async fn run_ai_analysis_with_paths(
         ));
     }
 
-    let api_key: Option<Zeroizing<String>> =
-        load_dpapi_secret(&workspace_dir.join(AI_KEY_DPAPI_FILE_NAME), AI_KEY_DPAPI_SCOPE)?;
+    let api_key: Option<Zeroizing<String>> = load_dpapi_secret(
+        &workspace_dir.join(AI_KEY_DPAPI_FILE_NAME),
+        AI_KEY_DPAPI_SCOPE,
+    )?;
     if !is_local && api_key.as_ref().is_none_or(|k| k.trim().is_empty()) {
         return Err(AppError::new(
             "AI_API_KEY_MISSING",
-            "远端 HTTPS 模型端点尚未配置 BYOK API Key。",
-            "请在「模型端点与 BYOK 凭据」填入 API Key 并保存后再发送。",
+            "远端 HTTPS 模型端点尚未配置 API Key。",
+            "请在「模型端点与密钥配置」填入 API Key 并保存后再发送。",
         ));
     }
 
@@ -1393,6 +1796,345 @@ pub async fn run_ai_analysis_with_paths(
 #[must_use]
 pub fn cancel_ai_analysis(state: &AiAnalysisState) -> bool {
     state.cancel()
+}
+
+// ---------------------------------------------------------------------------
+// 4.5 模型参数库本地缓存与定期同步（`models.dev`）
+// ---------------------------------------------------------------------------
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn provider_priority(provider_id: &str) -> u8 {
+    match provider_id {
+        "openai"
+        | "anthropic"
+        | "google"
+        | "deepseek"
+        | "xai"
+        | "alibaba"
+        | "alibaba-cn"
+        | "alibaba-coding-plan"
+        | "alibaba-coding-plan-cn"
+        | "zhipuai"
+        | "zhipuai-coding-plan"
+        | "moonshotai"
+        | "moonshotai-cn"
+        | "kimi-code-plan-cn"
+        | "kimi-code-plan-global"
+        | "minimax"
+        | "minimax-cn"
+        | "minimax-coding-plan"
+        | "minimax-cn-coding-plan"
+        | "volcengine"
+        | "volcengine-coding-plan"
+        | "doubao"
+        | "mistral"
+        | "meta"
+        | "cohere"
+        | "perplexity"
+        | "xiaomi"
+        | "xiaomi-token-plan-cn"
+        | "stepfun"
+        | "stepfun-ai"
+        | "tencent"
+        | "tencent-tokenhub"
+        | "tencent-coding-plan"
+        | "baidu"
+        | "ollama-cloud" => 2,
+        "openrouter"
+        | "siliconflow"
+        | "siliconflow-cn"
+        | "togetherai"
+        | "fireworks-ai"
+        | "groq"
+        | "deepinfra" => 1,
+        _ => 0,
+    }
+}
+
+fn build_catalog_dto(catalog: &PersistedAiModelCatalog, now_unix: u64) -> AiModelCatalogDto {
+    let is_stale = catalog.entries.is_empty()
+        || catalog
+            .updated_at_unix
+            .is_none_or(|ts| now_unix.saturating_sub(ts) >= MODEL_CATALOG_TTL_SECS);
+    AiModelCatalogDto {
+        updated_at_unix: catalog.updated_at_unix,
+        source: catalog.source.clone(),
+        model_count: catalog.entries.len(),
+        is_stale,
+        ttl_secs: MODEL_CATALOG_TTL_SECS,
+        entries: catalog.entries.clone(),
+    }
+}
+
+fn load_persisted_catalog_best_effort(workspace_dir: &Path) -> PersistedAiModelCatalog {
+    let catalog_path = workspace_dir.join(AI_MODEL_CATALOG_FILE_NAME);
+    if validate_regular_config_path(&catalog_path).is_err() || !catalog_path.exists() {
+        return PersistedAiModelCatalog::default();
+    }
+    let Ok(raw) = fs::read_to_string(&catalog_path) else {
+        return PersistedAiModelCatalog::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn insert_catalog_key(
+    ranked: &mut BTreeMap<String, (u8, AiModelCatalogEntry)>,
+    key: &str,
+    priority: u8,
+    entry: &AiModelCatalogEntry,
+) {
+    let trimmed = key.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return;
+    }
+    match ranked.get(&trimmed) {
+        Some((existing_prio, _)) if *existing_prio > priority => {}
+        _ => {
+            ranked.insert(trimmed, (priority, entry.clone()));
+        }
+    }
+}
+
+fn extract_catalog_entry(
+    model_key: &str,
+    model_obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(String, Option<String>, AiModelCatalogEntry)> {
+    let limit = model_obj.get("limit")?.as_object()?;
+    let context_window = limit.get("context").and_then(serde_json::Value::as_u64)?;
+    if !(2_048..=10_000_000).contains(&context_window) {
+        return None;
+    }
+    let max_output = limit
+        .get("output")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&v| v > 0);
+    let raw_id = model_obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model_key)
+        .to_owned();
+    let raw_name = model_obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&raw_id);
+    let canonical = model_obj
+        .get("canonical_model_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let reasoning = model_obj
+        .get("reasoning")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let supports_temperature = model_obj
+        .get("temperature")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let entry = AiModelCatalogEntry {
+        name: truncate_chars(raw_name, 96),
+        context_window,
+        max_output,
+        reasoning,
+        supports_temperature,
+    };
+    Some((raw_id, canonical, entry))
+}
+
+fn parse_models_dev_catalog(
+    body_text: &str,
+) -> Result<BTreeMap<String, AiModelCatalogEntry>, AppError> {
+    let root = serde_json::from_str::<serde_json::Value>(body_text).map_err(|err| {
+        AppError::new(
+            "AI_CATALOG_INVALID",
+            format!("解析在线模型参数库 JSON 失败: {err}"),
+            "在线模型库格式不符合预期，当前继续使用内置模型规则。",
+        )
+    })?;
+    let Some(providers) = root.as_object() else {
+        return Err(AppError::new(
+            "AI_CATALOG_INVALID",
+            "在线模型参数库顶层结构不是 JSON 对象。",
+            "当前继续使用内置模型规则。",
+        ));
+    };
+
+    let mut ranked: BTreeMap<String, (u8, AiModelCatalogEntry)> = BTreeMap::new();
+    for (provider_id, provider_val) in providers {
+        let prio = provider_priority(provider_id);
+        let Some(models_obj) = provider_val
+            .as_object()
+            .and_then(|p| p.get("models"))
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        for (model_key, model_val) in models_obj {
+            let Some(spec_obj) = model_val.as_object() else {
+                continue;
+            };
+            let Some((raw_id, canonical, entry)) = extract_catalog_entry(model_key, spec_obj)
+            else {
+                continue;
+            };
+            insert_catalog_key(&mut ranked, &raw_id, prio, &entry);
+            if let Some((_, short)) = raw_id.split_once('/') {
+                insert_catalog_key(&mut ranked, short, prio, &entry);
+            }
+            if let Some(canon) = canonical {
+                let canon_prio = prio.saturating_sub(1);
+                insert_catalog_key(&mut ranked, &canon, canon_prio, &entry);
+                if let Some((_, short)) = canon.split_once('/') {
+                    insert_catalog_key(&mut ranked, short, canon_prio, &entry);
+                }
+            }
+        }
+    }
+
+    if ranked.is_empty() {
+        return Err(AppError::new(
+            "AI_CATALOG_INVALID",
+            "在线模型参数库未解析出任何有效模型条目。",
+            "当前继续使用本地已有或内置模型规则。",
+        ));
+    }
+
+    let entries = ranked
+        .into_iter()
+        .take(MAX_MODEL_CATALOG_ENTRIES)
+        .map(|(k, (_, v))| (k, v))
+        .collect();
+    Ok(entries)
+}
+
+/// 只读加载本地缓存的在线模型参数库（绝不发起任何网络请求）。
+pub fn get_ai_model_catalog() -> Result<AiModelCatalogDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    get_ai_model_catalog_with_paths(&paths)
+}
+
+/// 使用指定 [`ConfigPaths`] 只读加载本地模型参数库缓存（零网络）。
+pub fn get_ai_model_catalog_with_paths(
+    paths: &ConfigPaths,
+) -> Result<AiModelCatalogDto, AppError> {
+    let workspace_dir = workspace_dir_from_paths(paths)?;
+    let catalog = load_persisted_catalog_best_effort(&workspace_dir);
+    Ok(build_catalog_dto(&catalog, now_unix_secs()))
+}
+
+async fn send_catalog_fetch_request(
+    client: &reqwest::Client,
+    catalog_url: &str,
+    etag: Option<&str>,
+) -> Result<reqwest::Response, AppError> {
+    let mut req = client
+        .get(catalog_url)
+        .header("User-Agent", "ChatFolio-ModelCatalog/1.0");
+    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("If-None-Match", tag);
+    }
+    req.send().await.map_err(|err| {
+        AppError::new(
+            "AI_CATALOG_FETCH_FAILED",
+            format!("同步在线模型参数库失败: {err}"),
+            "请检查网络连接或系统代理配置；期间仍可使用内置 2026 模型规则。",
+        )
+    })
+}
+
+/// 在 AI 分析已开启的前提下同步公开模型参数库（支持 7 天 TTL 跳过与 `ETag` 增量校验）。
+pub async fn refresh_ai_model_catalog(
+    state: &AiAnalysisState,
+    force: bool,
+) -> Result<AiModelCatalogDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    refresh_ai_model_catalog_with_paths_and_url(&paths, state, force, DEFAULT_MODEL_CATALOG_URL)
+        .await
+}
+
+/// 使用指定 [`ConfigPaths`] 与源 URL 同步在线模型参数库（支持本地 Mock 测试）。
+pub async fn refresh_ai_model_catalog_with_paths_and_url(
+    paths: &ConfigPaths,
+    state: &AiAnalysisState,
+    force: bool,
+    catalog_url: &str,
+) -> Result<AiModelCatalogDto, AppError> {
+    let workspace_dir = workspace_dir_from_paths(paths)?;
+    let cfg = load_persisted_config(&workspace_dir)?;
+    if !cfg.enabled {
+        return Err(AppError::new(
+            "AI_ANALYSIS_DISABLED",
+            "AI 对话分析功能默认关闭，当前禁止联网同步模型参数库。",
+            "如需更新在线模型库，请先在顶部开启「启用 AI 对话分析」开关。",
+        ));
+    }
+
+    let mut existing = load_persisted_catalog_best_effort(&workspace_dir);
+    let now = now_unix_secs();
+    let current_dto = build_catalog_dto(&existing, now);
+    if !force && (!cfg.auto_update_model_catalog || !current_dto.is_stale) {
+        return Ok(current_dto);
+    }
+
+    let _guard = state.try_begin_catalog_refresh()?;
+    let (_normalized, _host, is_local_url) = validate_ai_base_url(catalog_url)?;
+    let client = build_http_client(paths, is_local_url, MODEL_CATALOG_TIMEOUT_SECS)?;
+    let etag_header = (!existing.entries.is_empty())
+        .then_some(existing.etag.as_deref())
+        .flatten();
+    let resp = send_catalog_fetch_request(&client, catalog_url, etag_header).await?;
+    let status = resp.status();
+
+    if status == reqwest::StatusCode::NOT_MODIFIED && !existing.entries.is_empty() {
+        existing.updated_at_unix = Some(now);
+        write_json_file_atomic(
+            &workspace_dir,
+            AI_MODEL_CATALOG_FILE_NAME,
+            "ai-model-catalog",
+            &existing,
+        )?;
+        return Ok(build_catalog_dto(&existing, now));
+    }
+
+    if !status.is_success() {
+        return Err(AppError::new(
+            "AI_CATALOG_FETCH_FAILED",
+            format!("在线模型参数库返回异常状态 HTTP {}", status.as_u16()),
+            "请稍后重试；当前将继续使用已有或内置模型规则。",
+        ));
+    }
+
+    let next_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let body_text = read_bounded_http_body_with_limit(resp, MAX_MODEL_CATALOG_RESPONSE_BYTES).await?;
+    let entries = parse_models_dev_catalog(&body_text)?;
+    let persisted = PersistedAiModelCatalog {
+        schema_version: AI_MODEL_CATALOG_SCHEMA_VERSION,
+        updated_at_unix: Some(now),
+        source: DEFAULT_MODEL_CATALOG_SOURCE.to_owned(),
+        etag: next_etag,
+        entries,
+    };
+    write_json_file_atomic(
+        &workspace_dir,
+        AI_MODEL_CATALOG_FILE_NAME,
+        "ai-model-catalog",
+        &persisted,
+    )?;
+    Ok(build_catalog_dto(&persisted, now))
 }
 
 // ---------------------------------------------------------------------------
@@ -1458,7 +2200,10 @@ mod tests {
         let initial = must_ok(get_ai_analysis_config_with_paths(&paths), "读取默认配置");
         assert!(!initial.enabled);
         assert!(!initial.has_api_key);
-        assert!(initial.is_local_endpoint);
+        assert_eq!(initial.provider, AiProviderKind::OpenAiCompatible);
+        assert!(!initial.is_local_endpoint);
+        assert_eq!(initial.model, "gpt-5.4-mini");
+        assert_eq!(initial.max_context_tokens, DEFAULT_MAX_CONTEXT_TOKENS);
 
         // 默认关闭时 test_ai_connection 立即拒绝且零网络
         let rt = must_ok(tokio::runtime::Runtime::new(), "构建 tokio runtime");
@@ -1505,10 +2250,11 @@ mod tests {
                     enabled: true,
                     provider: AiProviderKind::OpenAiCompatible,
                     base_url: "https://api.example.invalid/v1/".to_owned(),
-                    model: "gpt-4o-mini".to_owned(),
+                    model: "gpt-5.4-mini".to_owned(),
                     max_context_tokens: 8000,
                     temperature_x100: 25,
                     timeout_secs: 60,
+                    auto_update_model_catalog: true,
                     new_api_key: Some(synth_key.clone()).into(),
                     clear_api_key: false,
                 },
@@ -1771,5 +2517,414 @@ mod tests {
         assert!(packed.payload.contains("第 25 个对话窗口核心内容"));
         assert!(!packed.payload.contains("第 1 个对话窗口核心内容"));
         assert_eq!(packed.source_message_count, packed.included_windows);
+    }
+
+    fn spawn_capture_server(
+        rt_handle: &tokio::runtime::Handle,
+        max_requests: u8,
+        responder: fn(&str) -> (&'static str, &'static str),
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let listener = must_ok(
+            rt_handle.block_on(TcpListener::bind("127.0.0.1:0")),
+            "绑定测试端口",
+        );
+        let addr = must_ok(listener.local_addr(), "获取测试端口");
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&reqs);
+        let task = rt_handle.spawn(async move {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let req = read_http_request(&mut stream).await;
+                let (status_line, json_body) = responder(&req);
+                reqs_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(req);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json_body.len(),
+                    json_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, task, reqs)
+    }
+
+    #[test]
+    fn test_ai_connection_draft_override_works_without_saving() {
+        let temp = must_ok(TempDir::new(), "创建草稿探测测试目录");
+        let (paths, _account_id) = setup_paths_and_account(temp.path());
+        let rt = must_ok(tokio::runtime::Runtime::new(), "创建 tokio runtime");
+
+        let draft_secret = ["sk-synth-", "draft-probe-1122"].concat();
+        let probe_dbg = format!(
+            "{:?}",
+            TestAiConnectionInput {
+                enabled: Some(true),
+                provider: Some(AiProviderKind::OpenAiCompatible),
+                base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+                api_key: Some(draft_secret.clone()).into(),
+                use_saved_api_key: Some(true),
+            }
+        );
+        assert!(!probe_dbg.contains(&draft_secret));
+        assert!(probe_dbg.contains("[REDACTED]"));
+
+        let Err(disabled_err) = rt.block_on(test_ai_connection_with_input_and_paths(
+            &paths,
+            Some(&TestAiConnectionInput {
+                enabled: Some(false),
+                base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+                ..TestAiConnectionInput::default()
+            }),
+        )) else {
+            panic!("草稿关闭态必须返回 AI_ANALYSIS_DISABLED");
+        };
+        assert_eq!(disabled_err.code, "AI_ANALYSIS_DISABLED");
+
+        let (addr1, server1, captured_reqs) = spawn_capture_server(rt.handle(), 1, |_| {
+            ("200 OK", r#"{"data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]}"#)
+        });
+        let draft_res = must_ok(
+            rt.block_on(test_ai_connection_with_input_and_paths(
+                &paths,
+                Some(&TestAiConnectionInput {
+                    enabled: Some(true),
+                    provider: Some(AiProviderKind::OpenAiCompatible),
+                    base_url: Some(format!("http://{addr1}/v1")),
+                    api_key: Some(draft_secret.clone()).into(),
+                    use_saved_api_key: Some(true),
+                }),
+            )),
+            "草稿直连探测模型",
+        );
+        assert_eq!(draft_res.models, vec!["deepseek-chat", "deepseek-reasoner"]);
+        assert!(!paths.default_workspace_dir.join(AI_CONFIG_FILE_NAME).exists());
+        assert!(!paths.default_workspace_dir.join(AI_KEY_DPAPI_FILE_NAME).exists());
+        rt.block_on(async {
+            let _ = server1.await;
+        });
+        let req_text = must_ok(
+            captured_reqs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .first()
+                .cloned()
+                .ok_or("未捕获到探测请求"),
+            "读取请求",
+        );
+        assert!(
+            req_text.contains(&format!("authorization: Bearer {draft_secret}"))
+                || req_text.contains(&format!("Authorization: Bearer {draft_secret}"))
+        );
+    }
+
+    #[test]
+    fn test_ai_connection_isolates_saved_dpapi_key_across_hosts() {
+        let temp = must_ok(TempDir::new(), "创建跨主机隔离测试目录");
+        let (paths, _account_id) = setup_paths_and_account(temp.path());
+        let state = AiAnalysisState::default();
+        let rt = must_ok(tokio::runtime::Runtime::new(), "创建 tokio runtime");
+
+        let saved_secret = ["sk-synth-", "saved-host1-secret"].concat();
+        let _ = must_ok(
+            save_ai_analysis_config_with_paths(
+                &paths,
+                &state,
+                &SaveAiAnalysisConfigInput {
+                    enabled: true,
+                    provider: AiProviderKind::OpenAiCompatible,
+                    base_url: "https://host1.example.invalid/v1".to_owned(),
+                    model: "deepseek-chat".to_owned(),
+                    new_api_key: Some(saved_secret.clone()).into(),
+                    ..SaveAiAnalysisConfigInput::default()
+                },
+            ),
+            "保存端点1密钥",
+        );
+
+        let (addr2, server2, cross_host_reqs) =
+            spawn_capture_server(rt.handle(), 1, |_| ("200 OK", r#"{"data":[{"id":"other-model"}]}"#));
+        let cross_res = must_ok(
+            rt.block_on(test_ai_connection_with_input_and_paths(
+                &paths,
+                Some(&TestAiConnectionInput {
+                    enabled: Some(true),
+                    provider: Some(AiProviderKind::OpenAiCompatible),
+                    base_url: Some(format!("http://{addr2}/v1")),
+                    api_key: None.into(),
+                    use_saved_api_key: Some(true),
+                }),
+            )),
+            "探测另一主机端口2",
+        );
+        assert_eq!(cross_res.models, vec!["other-model"]);
+        rt.block_on(async {
+            let _ = server2.await;
+        });
+        let req2 = must_ok(
+            cross_host_reqs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .first()
+                .cloned()
+                .ok_or("未捕获到跨主机探测请求"),
+            "读取跨主机请求",
+        );
+        assert!(!req2.contains(&saved_secret));
+    }
+
+    #[test]
+    fn models_probe_fallback_and_multi_format_parsing() {
+        assert_eq!(
+            parse_models_list_response(
+                r#"{"data":[{"id":"m-b"},{"id":"m-a"},{"id":"m-b"},{"name":"m-c"}]}"#
+            ),
+            vec!["m-b", "m-a", "m-c"]
+        );
+        assert_eq!(
+            parse_models_list_response(
+                r#"{"models":[{"name":"qwen2.5:7b"},{"model":"llama3.2"},"phi4"]}"#
+            ),
+            vec!["qwen2.5:7b", "llama3.2", "phi4"]
+        );
+        assert_eq!(
+            parse_models_list_response(r#"[{"id":"arr-1"},"arr-2",{"name":"arr-1"}]"#),
+            vec!["arr-1", "arr-2"]
+        );
+        let (ctx_models, ctx_map) = parse_models_list_with_contexts(
+            r#"{"data":[{"id":"glm-5","context_length":500000},{"id":"vllm-qwen","max_model_len":131072},{"id":"gemini-2.5-pro","inputTokenLimit":1000000},{"id":"router-m","top_provider":{"context_length":200000}},{"id":"bad-ctx","context_length":64}]}"#,
+        );
+        assert_eq!(
+            ctx_models,
+            vec!["glm-5", "vllm-qwen", "gemini-2.5-pro", "router-m", "bad-ctx"]
+        );
+        assert_eq!(ctx_map.get("glm-5").copied(), Some(500_000));
+        assert_eq!(ctx_map.get("vllm-qwen").copied(), Some(131_072));
+        assert_eq!(ctx_map.get("gemini-2.5-pro").copied(), Some(1_000_000));
+        assert_eq!(ctx_map.get("router-m").copied(), Some(200_000));
+        assert!(!ctx_map.contains_key("bad-ctx"));
+
+        let temp = must_ok(TempDir::new(), "创建回退探测测试目录");
+        let (paths, _account_id) = setup_paths_and_account(temp.path());
+        let rt = must_ok(tokio::runtime::Runtime::new(), "创建 tokio runtime");
+
+        let (ollama_addr, ollama_server, _) =
+            spawn_capture_server(rt.handle(), 2, |req| {
+                if req.starts_with("GET /api/tags") {
+                    ("200 OK", r#"{"models":[{"name":"qwen2.5:7b"},{"name":"qwen3:8b"}]}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                }
+            });
+        let ollama_res = must_ok(
+            rt.block_on(test_ai_connection_with_input_and_paths(
+                &paths,
+                Some(&TestAiConnectionInput {
+                    enabled: Some(true),
+                    provider: Some(AiProviderKind::Ollama),
+                    base_url: Some(format!("http://{ollama_addr}/v1")),
+                    ..TestAiConnectionInput::default()
+                }),
+            )),
+            "Ollama /api/tags 自动回退",
+        );
+        assert_eq!(ollama_res.models, vec!["qwen2.5:7b", "qwen3:8b"]);
+        rt.block_on(async {
+            let _ = ollama_server.await;
+        });
+
+        let (root_addr, root_server, _) =
+            spawn_capture_server(rt.handle(), 2, |req| {
+                if req.starts_with("GET /v1/models") {
+                    ("200 OK", r#"{"data":[{"id":"gpt-4o-mini"}]}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                }
+            });
+        let root_res = must_ok(
+            rt.block_on(test_ai_connection_with_input_and_paths(
+                &paths,
+                Some(&TestAiConnectionInput {
+                    enabled: Some(true),
+                    provider: Some(AiProviderKind::OpenAiCompatible),
+                    base_url: Some(format!("http://{root_addr}")),
+                    ..TestAiConnectionInput::default()
+                }),
+            )),
+            "根地址 /v1/models 自动回退",
+        );
+        assert_eq!(root_res.models, vec!["gpt-4o-mini"]);
+        rt.block_on(async {
+            let _ = root_server.await;
+        });
+    }
+
+    async fn spawn_catalog_mock_server() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let listener = must_ok(TcpListener::bind("127.0.0.1:0").await, "绑定 catalog 端口");
+        let addr = must_ok(listener.local_addr(), "获取 catalog 端口");
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&reqs);
+        let task = tokio::spawn(async move {
+            let sample_catalog = r#"{
+                "openrouter": {
+                    "models": {
+                        "deepseek/deepseek-v4": {
+                            "id": "deepseek/deepseek-v4",
+                            "name": "DeepSeek V4 (OpenRouter)",
+                            "reasoning": false,
+                            "temperature": true,
+                            "limit": { "context": 500000, "output": 32000 }
+                        }
+                    }
+                },
+                "deepseek": {
+                    "models": {
+                        "deepseek-v4": {
+                            "id": "deepseek-v4",
+                            "name": "DeepSeek V4",
+                            "canonical_model_id": "deepseek/deepseek-v4-official",
+                            "reasoning": true,
+                            "temperature": true,
+                            "limit": { "context": 1000000, "output": 64000 }
+                        }
+                    }
+                },
+                "openai": {
+                    "models": {
+                        "o4-mini": {
+                            "id": "o4-mini",
+                            "name": "OpenAI o4-mini",
+                            "reasoning": true,
+                            "temperature": false,
+                            "limit": { "context": 200000, "output": 100000 }
+                        }
+                    }
+                }
+            }"#;
+            for _ in 0..2_u8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let req = read_http_request(&mut stream).await;
+                let has_etag = req.contains("if-none-match: \"v1\"") || req.contains("If-None-Match: \"v1\"");
+                reqs_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(req);
+                let resp = if has_etag {
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sample_catalog.len(),
+                        sample_catalog
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, task, reqs)
+    }
+
+    #[test]
+    fn model_catalog_disabled_blocks_network_and_reads_empty_offline() {
+        let temp = must_ok(TempDir::new(), "创建模型库关闭拦截目录");
+        let (paths, _account_id) = setup_paths_and_account(temp.path());
+        let state = AiAnalysisState::default();
+        let rt = must_ok(tokio::runtime::Runtime::new(), "创建 tokio runtime");
+
+        let empty = must_ok(get_ai_model_catalog_with_paths(&paths), "离线读空缓存");
+        assert_eq!(empty.model_count, 0);
+        assert!(empty.is_stale);
+
+        let Err(disabled) = rt.block_on(refresh_ai_model_catalog_with_paths_and_url(
+            &paths,
+            &state,
+            true,
+            "http://127.0.0.1:9/api.json",
+        )) else {
+            panic!("关闭态刷新模型库必须拦截");
+        };
+        assert_eq!(disabled.code, "AI_ANALYSIS_DISABLED");
+    }
+
+    #[test]
+    fn model_catalog_parses_models_dev_and_respects_ttl_and_etag_304() {
+        let temp = must_ok(TempDir::new(), "创建模型库同步测试目录");
+        let (paths, _account_id) = setup_paths_and_account(temp.path());
+        let state = AiAnalysisState::default();
+        let rt = must_ok(tokio::runtime::Runtime::new(), "创建 tokio runtime");
+        let (addr, server_task, reqs) = rt.block_on(spawn_catalog_mock_server());
+        let url = format!("http://{addr}/api.json");
+
+        let _ = must_ok(
+            save_ai_analysis_config_with_paths(
+                &paths,
+                &state,
+                &SaveAiAnalysisConfigInput {
+                    enabled: true,
+                    ..SaveAiAnalysisConfigInput::default()
+                },
+            ),
+            "启用 AI 分析",
+        );
+
+        let first = must_ok(
+            rt.block_on(refresh_ai_model_catalog_with_paths_and_url(&paths, &state, false, &url)),
+            "首次拉取模型库",
+        );
+        assert!(!first.is_stale);
+        assert_eq!(
+            first.entries.get("deepseek-v4").map(|e| e.context_window),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            first.entries.get("o4-mini").map(|e| e.supports_temperature),
+            Some(false)
+        );
+
+        // TTL 未过期且 force=false 时应直接命中磁盘缓存（零网络）
+        let cached = must_ok(
+            rt.block_on(refresh_ai_model_catalog_with_paths_and_url(&paths, &state, false, &url)),
+            "TTL 内复用缓存",
+        );
+        assert_eq!(cached.model_count, first.model_count);
+        assert_eq!(
+            reqs.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+
+        // force=true 携带 If-None-Match 命中 304 保留缓存
+        let refreshed = must_ok(
+            rt.block_on(refresh_ai_model_catalog_with_paths_and_url(&paths, &state, true, &url)),
+            "force 触发 304 校验",
+        );
+        assert!(!refreshed.is_stale);
+        assert_eq!(refreshed.model_count, first.model_count);
+        assert_eq!(
+            reqs.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2
+        );
+        rt.block_on(async {
+            let _ = server_task.await;
+        });
     }
 }

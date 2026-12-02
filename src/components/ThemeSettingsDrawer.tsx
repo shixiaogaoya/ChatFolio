@@ -36,7 +36,7 @@ export const THEME_PRESET_OPTIONS: {
 }[] = [
   {
     id: "warm",
-    label: "暖纸陶土",
+    label: "Claude",
     swatch: "linear-gradient(135deg, #FAF9F5 0%, #F0D9CE 50%, #C96442 100%)",
     bgPreview: "#FAF9F5",
     primaryDot: "#C96442",
@@ -69,9 +69,9 @@ const MODE_OPTIONS: {
   label: string;
   icon: typeof Monitor;
 }[] = [
-  { id: "system", label: "系统", icon: Monitor },
   { id: "light", label: "浅色", icon: Sun },
   { id: "dark", label: "深色", icon: Moon },
+  { id: "system", label: "系统", icon: Monitor },
 ];
 
 const FONT_OPTIONS: {

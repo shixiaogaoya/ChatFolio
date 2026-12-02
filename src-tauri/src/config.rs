@@ -24,8 +24,8 @@ static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
-    #[default]
     System,
+    #[default]
     Light,
     Dark,
 }
@@ -35,7 +35,7 @@ pub enum ThemePreference {
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreset {
     #[default]
-    #[serde(alias = "anthropic")]
+    #[serde(alias = "anthropic", alias = "claude")]
     Warm,
     Neutral,
     Sage,
@@ -108,7 +108,7 @@ impl Default for GlobalConfig {
             active_account_id: None,
             update_check_enabled: false,
             proxy_url: None,
-            theme: ThemePreference::System,
+            theme: ThemePreference::Light,
             theme_preset: ThemePreset::Warm,
             font_family: FontPreference::Auto,
             ui_radius: RadiusPreference::Auto,
@@ -253,7 +253,7 @@ fn load_global_config_with_paths_locked(paths: &ConfigPaths) -> Result<GlobalCon
         active_account_id: None,
         update_check_enabled: false,
         proxy_url: None,
-        theme: ThemePreference::System,
+        theme: ThemePreference::Light,
         theme_preset: ThemePreset::Warm,
         font_family: FontPreference::Auto,
         ui_radius: RadiusPreference::Auto,
@@ -649,7 +649,8 @@ mod tests {
         assert_eq!(loaded.active_account_id, None);
         assert!(!loaded.update_check_enabled);
         assert_eq!(loaded.proxy_url, None);
-        assert_eq!(loaded.theme, ThemePreference::System);
+        assert_eq!(loaded.theme, ThemePreference::Light);
+        assert_eq!(loaded.theme_preset, ThemePreset::Warm);
         assert_eq!(loaded.ffmpeg_path, None);
 
         assert!(paths.default_workspace_dir.join("config.json").is_file());

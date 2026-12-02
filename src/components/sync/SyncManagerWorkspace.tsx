@@ -29,6 +29,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { ChartTooltipOverlay, useChartTooltip } from "@/components/ui/chart-tooltip";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -168,6 +169,10 @@ export function SyncManagerWorkspace({
   const [cleanReport, setCleanReport] =
     useState<MediaCacheCleanReportDto | null>(null);
   const [cleanError, setCleanError] = useState<AppError | null>(null);
+  const [hoveredCacheKind, setHoveredCacheKind] = useState<
+    "image" | "audio" | "other" | null
+  >(null);
+  const { tooltip, showTooltip, hideTooltip } = useChartTooltip();
 
   useEffect(() => {
     if (!showCleanMenu) {
@@ -632,7 +637,7 @@ export function SyncManagerWorkspace({
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border bg-background/60 p-4">
               <div className="text-xs text-muted-foreground">最近同步</div>
-              <div className="mt-1.5 truncate font-mono text-base font-semibold">
+              <div className="mt-1.5 truncate font-mono text-base font-semibold tabular-nums">
                 {overview?.last_synced_unix
                   ? formatMessageTime(overview.last_synced_unix)
                   : "暂无记录"}
@@ -641,7 +646,7 @@ export function SyncManagerWorkspace({
 
             <div className="rounded-xl border bg-background/60 p-4">
               <div className="text-xs text-muted-foreground">待更新库</div>
-              <div className="mt-1.5 font-mono text-lg font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums">
                 {diffPreview
                   ? `${changedDbs.length} / ${diffPreview.total_source_dbs}`
                   : "不可用"}
@@ -650,7 +655,7 @@ export function SyncManagerWorkspace({
 
             <div className="rounded-xl border bg-background/60 p-4">
               <div className="text-xs text-muted-foreground">待合并 WAL</div>
-              <div className="mt-1.5 font-mono text-lg font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums">
                 {diffPreview ? `${pendingWalDbs} 库` : "—"}
               </div>
             </div>
@@ -658,7 +663,7 @@ export function SyncManagerWorkspace({
             <div className="rounded-xl border bg-background/60 p-4">
               <div className="text-xs text-muted-foreground">全文索引</div>
               <div className="mt-1.5 flex items-center gap-2 text-sm font-medium">
-                <span className="font-mono text-lg font-semibold">
+                <span className="font-mono text-lg font-semibold tabular-nums">
                   {(ftsStatus?.indexed_messages ?? 0).toLocaleString()}
                 </span>
                 {ftsStatus?.exists ? (
@@ -1006,56 +1011,189 @@ export function SyncManagerWorkspace({
         </CardHeader>
 
         <CardContent className="space-y-4">
+          {/* 媒体缓存占比堆叠条（可悬停查看详细占比） */}
+          {(() => {
+            const totalBytes = mediaCache?.total_bytes ?? 0;
+            if (totalBytes <= 0 || !mediaCache) {
+              return null;
+            }
+            const segs: {
+              key: "image" | "audio" | "other";
+              label: string;
+              bytes: number;
+              files: number;
+              colorClass: string;
+              dotClass: string;
+            }[] = [
+              {
+                key: "image",
+                label: "图片缓存",
+                bytes: mediaCache.image_bytes,
+                files: mediaCache.image_files,
+                colorClass: "bg-primary",
+                dotClass: "bg-primary",
+              },
+              {
+                key: "audio",
+                label: "语音缓存",
+                bytes: mediaCache.audio_bytes,
+                files: mediaCache.audio_files,
+                colorClass: "bg-teal-600/80 dark:bg-teal-400/80",
+                dotClass: "bg-teal-600 dark:bg-teal-400",
+              },
+              {
+                key: "other",
+                label: "临时文件",
+                bytes: mediaCache.other_bytes,
+                files: mediaCache.other_files,
+                colorClass: "bg-amber-500/80",
+                dotClass: "bg-amber-500",
+              },
+            ];
+            return (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span>缓存空间占比分布</span>
+                  <div className="flex items-center gap-3">
+                    {segs.map((seg) => (
+                      <span key={seg.key} className="inline-flex items-center gap-1.5">
+                        <span className={cn("h-2 w-2 rounded-full", seg.dotClass)} />
+                        <span>{seg.label}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div
+                  className="flex h-3.5 w-full overflow-hidden rounded-full bg-muted/75"
+                  onMouseLeave={() => {
+                    setHoveredCacheKind(null);
+                    hideTooltip();
+                  }}
+                >
+                  {segs.map((seg) => {
+                    if (seg.bytes <= 0) {
+                      return null;
+                    }
+                    const pct = (seg.bytes / totalBytes) * 100;
+                    const isDimmed =
+                      hoveredCacheKind !== null && hoveredCacheKind !== seg.key;
+                    return (
+                      <div
+                        key={seg.key}
+                        onMouseEnter={(e) => {
+                          setHoveredCacheKind(seg.key);
+                          showTooltip(
+                            e.currentTarget,
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-1.5 font-medium text-foreground">
+                                <span className={cn("h-2.5 w-2.5 rounded-full", seg.dotClass)} />
+                                <span>{seg.label}</span>
+                              </div>
+                              <div className="flex items-center justify-between gap-3 font-mono tabular-nums">
+                                <span className="font-semibold text-foreground">
+                                  {formatByteSize(seg.bytes)}
+                                </span>
+                                <span className="text-muted-foreground">
+                                  {pct.toFixed(1)}% · {seg.files.toLocaleString()} 个
+                                </span>
+                              </div>
+                            </div>,
+                          );
+                        }}
+                        className={cn(
+                          "h-full min-w-[3px] cursor-pointer transition-all",
+                          seg.colorClass,
+                          isDimmed && "opacity-35",
+                        )}
+                        style={{ flexGrow: seg.bytes, flexBasis: 0 }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* 4 格媒体分类占用 */}
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div
+            className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"
+            onMouseLeave={() => {
+              setHoveredCacheKind(null);
+              hideTooltip();
+            }}
+          >
             <div className="rounded-xl border bg-background/60 p-4">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <HardDrive className="h-4 w-4" />
                 <span>总缓存</span>
               </div>
-              <div className="mt-1.5 font-mono text-lg font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums">
                 {formatByteSize(mediaCache?.total_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {(mediaCache?.total_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
 
-            <div className="rounded-xl border bg-background/60 p-4">
+            <div
+              onMouseEnter={() => setHoveredCacheKind("image")}
+              className={cn(
+                "rounded-xl border p-4 transition-colors",
+                hoveredCacheKind === "image"
+                  ? "border-primary/50 bg-primary/8"
+                  : "bg-background/60",
+              )}
+            >
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <FileImage className="h-4 w-4" />
                 <span>图片</span>
               </div>
-              <div className="mt-1.5 font-mono text-lg font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums">
                 {formatByteSize(mediaCache?.image_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {(mediaCache?.image_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
 
-            <div className="rounded-xl border bg-background/60 p-4">
+            <div
+              onMouseEnter={() => setHoveredCacheKind("audio")}
+              className={cn(
+                "rounded-xl border p-4 transition-colors",
+                hoveredCacheKind === "audio"
+                  ? "border-primary/50 bg-primary/8"
+                  : "bg-background/60",
+              )}
+            >
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <FileAudio className="h-4 w-4" />
                 <span>语音</span>
               </div>
-              <div className="mt-1.5 font-mono text-lg font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums">
                 {formatByteSize(mediaCache?.audio_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {(mediaCache?.audio_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
 
-            <div className="rounded-xl border bg-background/60 p-4">
+            <div
+              onMouseEnter={() => setHoveredCacheKind("other")}
+              className={cn(
+                "rounded-xl border p-4 transition-colors",
+                hoveredCacheKind === "other"
+                  ? "border-primary/50 bg-primary/8"
+                  : "bg-background/60",
+              )}
+            >
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <FileWarning className="h-4 w-4" />
                 <span>临时文件</span>
               </div>
-              <div className="mt-1.5 font-mono text-lg font-semibold">
+              <div className="mt-1.5 font-mono text-lg font-semibold tabular-nums">
                 {formatByteSize(mediaCache?.other_bytes ?? 0)}
               </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {(mediaCache?.other_files ?? 0).toLocaleString()} 个文件
               </div>
             </div>
@@ -1303,6 +1441,7 @@ export function SyncManagerWorkspace({
           )}
         </CardContent>
       </Card>
+      <ChartTooltipOverlay tooltip={tooltip} />
     </div>
   );
 }

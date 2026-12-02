@@ -337,6 +337,18 @@ pub fn format_annual_report_json(report: &AnnualReportData) -> Result<String, Db
     Ok(serde_json::to_string_pretty(report)?)
 }
 
+fn current_utc8_year() -> i32 {
+    let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return 2026;
+    };
+    let Ok(secs) = i64::try_from(dur.as_secs()) else {
+        return 2026;
+    };
+    split_utc8_parts(secs)
+        .and_then(|parts| i32::try_from(parts.year).ok())
+        .unwrap_or(2026)
+}
+
 /// 在严格只读与零网络请求的前提下生成个人（全账号）或双人（指定对象）年度报告。
 pub fn compute_annual_report(
     db: &AccountDb,
@@ -370,7 +382,7 @@ pub fn compute_annual_report(
     let target_year = query
         .year
         .or_else(|| available_years.first().copied())
-        .unwrap_or(2025);
+        .unwrap_or_else(current_utc8_year);
 
     if scan_cancelled {
         return Ok(build_empty_cancelled_report(
@@ -810,4 +822,32 @@ fn build_empty_cancelled_report(
         acc,
         true,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_utc8_year_is_at_least_2026_and_empty_db_uses_current_year() {
+        let now_year = current_utc8_year();
+        assert!(now_year >= 2026);
+
+        let dir = std::env::temp_dir().join(format!(
+            "chatfolio_annual_empty_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = match AccountDb::open_db_dir(&dir, "wxid_synthetic_empty", None) {
+            Ok(db) => db,
+            Err(err) => panic!("打开空目录失败: {err}"),
+        };
+        let report = match compute_annual_report(&db, &AnnualReportQuery::default(), None) {
+            Ok(r) => r,
+            Err(err) => panic!("空库年度报告计算失败: {err}"),
+        };
+        assert_eq!(report.year, now_year);
+        assert_eq!(report.available_years, Vec::<i32>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

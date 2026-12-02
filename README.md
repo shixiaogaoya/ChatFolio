@@ -54,7 +54,7 @@
 - **纯离线多格式归档导出**
   支持单账号、多账号及全账号按时间范围导出：**`file://` 双击直开分片 HTML**（按月 JSONP 懒加载 + 跨账号哈希去重 `assets/` + 媒体开关）、**Markdown 文本归档**，以及带 `next_since` 水位游标的 **结构化 JSON**。
 - **双来源接入与双分发形态**
-  支持本机多账号自动探测与手动指定离线 `xwechat_files` 目录 + 手填密钥导入，开放 `providers/` 外部 `KeyProvider` 扩展；提供 Windows NSIS 安装版与免安装便携版，内置「暖纸陶土 / 经典中性 / 林间松绿 / 静谧晴蓝」四套主题及字体、圆角、密度调节。
+  支持本机多账号自动探测与手动指定离线 `xwechat_files` 目录 + 手填密钥导入，开放 `providers/` 外部 `KeyProvider` 扩展；提供 Windows NSIS 安装版与免安装便携版，内置「Claude / 经典中性 / 林间松绿 / 静谧晴蓝」四套主题及字体、圆角、密度调节。
 
 ## 安全与隐私承诺
 
@@ -72,9 +72,9 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/assets/preview-light.png"><img src="docs/assets/preview-light.png" alt="浅色暖纸聊天浏览界面" /></a>
+      <a href="docs/assets/preview-light.png"><img src="docs/assets/preview-light.png" alt="浅色 Claude 主题聊天浏览界面" /></a>
       <br>
-      <sub><b>暖纸浅色主题</b> · 三栏聊天浏览、引用回复与微信内置表情</sub>
+      <sub><b>浅色 Claude 主题</b> · 三栏聊天浏览、引用回复与微信内置表情</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/preview-dark.png"><img src="docs/assets/preview-dark.png" alt="深色模式聊天浏览界面" /></a>

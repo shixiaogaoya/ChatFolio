@@ -46,6 +46,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { DateInput, type DateInputHandle } from "@/components/ui/date-input";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
@@ -467,6 +468,8 @@ export function ExportWorkspace({
 
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const startDateInputRef = useRef<DateInputHandle | null>(null);
+  const endDateInputRef = useRef<DateInputHandle | null>(null);
   const [mediaOptions, setMediaOptions] = useState<ExportMediaOptionsInput>({
     ...DEFAULT_MEDIA_OPTIONS,
   });
@@ -1156,9 +1159,9 @@ export function ExportWorkspace({
                   disabled={isExporting}
                   onClick={() => handleSelectTab(tab.id)}
                   className={cn(
-                    "flex cursor-pointer items-center justify-between rounded-md border px-3 py-2.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                    "flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     active
-                      ? "border-primary bg-accent font-medium text-accent-foreground"
+                      ? "border-primary bg-primary/8 font-medium text-foreground"
                       : "bg-background/60 text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                   )}
                 >
@@ -1167,7 +1170,7 @@ export function ExportWorkspace({
                     <span className="truncate">{tab.label}</span>
                   </span>
                   <Badge
-                    variant={active ? "default" : "success"}
+                    variant={active ? "default" : "secondary"}
                     className="ml-2 shrink-0 px-1.5 py-0 text-[10px]"
                   >
                     {tab.badge}
@@ -1616,13 +1619,14 @@ export function ExportWorkspace({
                     >
                       起始日期
                     </label>
-                    <Input
+                    <DateInput
+                      ref={startDateInputRef}
                       id="export-start-date"
-                      type="date"
+                      ariaLabel="起始日期"
                       value={startDate}
                       disabled={isExporting}
-                      onChange={(e) => setStartDate(e.target.value)}
-                      className="font-mono text-sm"
+                      onChange={setStartDate}
+                      onComplete={() => endDateInputRef.current?.focusYear()}
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -1632,13 +1636,16 @@ export function ExportWorkspace({
                     >
                       结束日期
                     </label>
-                    <Input
+                    <DateInput
+                      ref={endDateInputRef}
                       id="export-end-date"
-                      type="date"
+                      ariaLabel="结束日期"
                       value={endDate}
                       disabled={isExporting}
-                      onChange={(e) => setEndDate(e.target.value)}
-                      className="font-mono text-sm"
+                      onChange={setEndDate}
+                      onBackspaceFromStart={() =>
+                        startDateInputRef.current?.focusDay()
+                      }
                     />
                   </div>
                 </div>

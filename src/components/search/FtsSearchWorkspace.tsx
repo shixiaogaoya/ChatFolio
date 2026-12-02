@@ -2,7 +2,6 @@ import {
   AlertCircle,
   ArrowUpRight,
   Calendar,
-  Check,
   ChevronDown,
   ChevronUp,
   Database,
@@ -30,7 +29,9 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { DateInput, type DateInputHandle } from "@/components/ui/date-input";
 import { Input } from "@/components/ui/input";
+import { Select, type SelectOption } from "@/components/ui/select";
 import {
   formatByteSize,
   formatMessageTime,
@@ -143,104 +144,6 @@ function formatProgressPhase(phase: string): string {
   }
 }
 
-interface FilterSelectOption {
-  value: string;
-  label: string;
-}
-
-function FilterSelect({
-  id,
-  value,
-  options,
-  onChange,
-}: {
-  id: string;
-  value: string;
-  options: FilterSelectOption[];
-  onChange: (value: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const currentLabel =
-    options.find((opt) => opt.value === value)?.label ?? options[0]?.label ?? "";
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(event.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
-
-  return (
-    <div ref={containerRef} className="relative">
-      <button
-        id={id}
-        type="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => setOpen((prev) => !prev)}
-        className="flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-card px-3.5 text-left text-sm text-foreground shadow-xs transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <span className="truncate">{currentLabel}</span>
-        <ChevronDown
-          className={cn(
-            "h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150",
-            open && "rotate-180",
-          )}
-        />
-      </button>
-
-      {open && (
-        <div
-          role="listbox"
-          className="absolute left-0 z-30 mt-1.5 max-h-64 w-full min-w-[10rem] overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
-        >
-          {options.map((opt) => {
-            const selected = opt.value === value;
-            return (
-              <button
-                key={opt.value || "__all__"}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                onClick={() => {
-                  setOpen(false);
-                  onChange(opt.value);
-                }}
-                className={cn(
-                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent",
-                  selected && "bg-accent/60 font-medium",
-                )}
-              >
-                <span className="truncate">{opt.label}</span>
-                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function FtsSearchWorkspace({
   activeAccountId,
   onNavigateToWizard,
@@ -270,6 +173,8 @@ export function FtsSearchWorkspace({
   const [selectedKind, setSelectedKind] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const startDateInputRef = useRef<DateInputHandle | null>(null);
+  const endDateInputRef = useRef<DateInputHandle | null>(null);
   const [sortBy, setSortBy] = useState<FtsSortBy>("timestamp_desc");
   const [showFilters, setShowFilters] = useState(false);
   const [showIndexMenu, setShowIndexMenu] = useState(false);
@@ -953,15 +858,18 @@ export function FtsSearchWorkspace({
                     >
                       会话范围
                     </label>
-                    <FilterSelect
+                    <Select
                       id="fts-filter-session"
+                      ariaLabel="选择会话范围"
                       value={selectedSessionId}
                       options={[
                         { value: "", label: `全部会话 (${sessions.length})` },
-                        ...sessions.map((s) => ({
-                          value: s.session_id,
-                          label: formatSessionDisplayTitle(s),
-                        })),
+                        ...sessions.map(
+                          (s): SelectOption => ({
+                            value: s.session_id,
+                            label: formatSessionDisplayTitle(s),
+                          }),
+                        ),
                       ]}
                       onChange={(next) => {
                         setSelectedSessionId(next);
@@ -990,8 +898,10 @@ export function FtsSearchWorkspace({
                     >
                       消息类型
                     </label>
-                    <FilterSelect
+                    <Select
                       id="fts-filter-kind"
+                      ariaLabel="选择消息类型"
+                      searchable={false}
                       value={selectedKind}
                       options={KIND_OPTIONS}
                       onChange={(next) => {
@@ -1039,8 +949,10 @@ export function FtsSearchWorkspace({
                     >
                       结果排序
                     </label>
-                    <FilterSelect
+                    <Select
                       id="fts-filter-sort"
+                      ariaLabel="选择结果排序"
+                      searchable={false}
                       value={sortBy}
                       options={[
                         { value: "timestamp_desc", label: "按时间倒序" },
@@ -1078,22 +990,26 @@ export function FtsSearchWorkspace({
                       <span>起止日期</span>
                     </label>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Input
+                      <DateInput
+                        ref={startDateInputRef}
                         id="fts-filter-start-date"
-                        aria-label="开始日期"
-                        type="date"
-                        className="h-10 w-40 px-2.5 text-sm"
+                        ariaLabel="开始日期"
+                        className="w-48"
                         value={startDate}
-                        onChange={(e) => setStartDate(e.target.value)}
+                        onChange={setStartDate}
+                        onComplete={() => endDateInputRef.current?.focusYear()}
                       />
                       <span className="text-xs text-muted-foreground">—</span>
-                      <Input
+                      <DateInput
+                        ref={endDateInputRef}
                         id="fts-filter-end-date"
-                        aria-label="结束日期"
-                        type="date"
-                        className="h-10 w-40 px-2.5 text-sm"
+                        ariaLabel="结束日期"
+                        className="w-48"
                         value={endDate}
-                        onChange={(e) => setEndDate(e.target.value)}
+                        onChange={setEndDate}
+                        onBackspaceFromStart={() =>
+                          startDateInputRef.current?.focusDay()
+                        }
                       />
                     </div>
                   </div>

@@ -3,7 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 import {
   cancelSyntheticAiAnalysis,
   getSyntheticAiAnalysisConfig,
+  getSyntheticAiModelCatalog,
   prepareSyntheticAiAnalysisPreview,
+  refreshSyntheticAiModelCatalog,
   runSyntheticAiAnalysis,
   saveSyntheticAiAnalysisConfig,
   testSyntheticAiConnection,
@@ -120,7 +122,7 @@ export function normalizeGlobalConfigAppearance(
       ? rawPreset
       : "warm";
   return {
-    theme: cfg.theme ?? "system",
+    theme: cfg.theme ?? "light",
     theme_preset: themePreset,
     font_family: cfg.font_family ?? "auto",
     ui_radius: cfg.ui_radius ?? "auto",
@@ -965,7 +967,7 @@ const DEMO_GLOBAL_CONFIG: GlobalConfig = {
   active_account_id: "wxid_synthetic_demo_01",
   update_check_enabled: false,
   proxy_url: null,
-  theme: "system",
+  theme: "light",
   theme_preset: "warm",
   font_family: "auto",
   ui_radius: "auto",
@@ -2844,6 +2846,7 @@ export interface AiAnalysisConfigDto {
   max_context_tokens: number;
   temperature_x100: number;
   timeout_secs: number;
+  auto_update_model_catalog: boolean;
   has_api_key: boolean;
   api_key_fingerprint: string | null;
   is_local_endpoint: boolean;
@@ -2857,8 +2860,34 @@ export interface SaveAiAnalysisConfigInput {
   max_context_tokens: number;
   temperature_x100: number;
   timeout_secs: number;
+  auto_update_model_catalog?: boolean;
   new_api_key?: string | null;
   clear_api_key?: boolean;
+}
+
+export interface AiModelCatalogEntryDto {
+  name: string;
+  context_window: number;
+  max_output?: number | null;
+  reasoning: boolean;
+  supports_temperature: boolean;
+}
+
+export interface AiModelCatalogDto {
+  updated_at_unix: number | null;
+  source: string;
+  model_count: number;
+  is_stale: boolean;
+  ttl_secs: number;
+  entries: Record<string, AiModelCatalogEntryDto>;
+}
+
+export interface TestAiConnectionInput {
+  enabled?: boolean;
+  provider?: AiProviderKind;
+  base_url?: string;
+  api_key?: string | null;
+  use_saved_api_key?: boolean;
 }
 
 export interface AiConnectionTestDto {
@@ -2866,6 +2895,7 @@ export interface AiConnectionTestDto {
   endpoint_host: string;
   is_local_endpoint: boolean;
   models: string[];
+  model_contexts?: Record<string, number>;
   elapsed_ms: number;
   message: string;
 }
@@ -2935,11 +2965,16 @@ export async function saveAiAnalysisConfig(
   return invoke<AiAnalysisConfigDto>("save_ai_analysis_config", { input });
 }
 
-export async function testAiConnection(): Promise<AiConnectionTestDto> {
+export async function testAiConnection(
+  input?: TestAiConnectionInput,
+): Promise<AiConnectionTestDto> {
   if (!isTauriRuntime()) {
-    return testSyntheticAiConnection();
+    return testSyntheticAiConnection(input);
   }
-  return invoke<AiConnectionTestDto>("test_ai_connection");
+  return invoke<AiConnectionTestDto>(
+    "test_ai_connection",
+    input ? { input } : {},
+  );
 }
 
 export async function prepareAiAnalysisPreview(
@@ -2965,4 +3000,20 @@ export async function cancelAiAnalysis(): Promise<boolean> {
     return cancelSyntheticAiAnalysis();
   }
   return invoke<boolean>("cancel_ai_analysis");
+}
+
+export async function getAiModelCatalog(): Promise<AiModelCatalogDto> {
+  if (!isTauriRuntime()) {
+    return getSyntheticAiModelCatalog();
+  }
+  return invoke<AiModelCatalogDto>("get_ai_model_catalog");
+}
+
+export async function refreshAiModelCatalog(
+  force = false,
+): Promise<AiModelCatalogDto> {
+  if (!isTauriRuntime()) {
+    return refreshSyntheticAiModelCatalog(force);
+  }
+  return invoke<AiModelCatalogDto>("refresh_ai_model_catalog", { force });
 }
