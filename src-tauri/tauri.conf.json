@@ -1,6 +1,6 @@
 {
   "productName": "ChatFolio",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "io.github.shixiaogaoya.chatfolio",
   "build": {
     "beforeDevCommand": "npm run dev",
