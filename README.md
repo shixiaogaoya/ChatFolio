@@ -5,7 +5,7 @@
 <h1 align="center">ChatFolio · 语册</h1>
 
 <p align="center">
-  <strong>在 Windows 上只读备份微信 PC 4.x 聊天记录，离线浏览、检索并装订归档。</strong>
+  <strong>在 Windows 上只读备份微信 PC 4.x 聊天记录，离线浏览、检索、洞察统计并多格式归档。</strong>
   <br>
   基于 Tauri v2 + Rust · 核心层零联网 · 源目录严格只读 · MPL-2.0
 </p>
@@ -46,15 +46,19 @@
 ## 核心特性
 
 - **原生面向微信 PC 4.x 存储结构**
-  支持 SQLCipher 4 并行增量解密、`raw_enc_key` 与 `passphrase` 双模式、运行期 `-wal` 帧解密合并及 `.tmp` 原子落盘；完整读取 `contact`、`session`、`message_*` / `biz_message_*` 分片与附属库，解码 Zstd 压缩消息与 XML 卡片。
-- **离线多媒体解码与诚实降级**
-  支持 V1 异或、动态 V2（`kvcomm` 或离线 `KeySet` 兜底 + 样本魔数头校验）及 4.x 分桶 `AES-128-CBC` 自定义表情；内置 SILK v3 纯 C 编解码器直转 24kHz WAV；`WxAM`（`wxgf`）通过随包裁剪版 LGPL `ffmpeg` 离线解帧，不可解时诚实降级展示缩略图。
+  支持 SQLCipher 4 并行增量解密、`raw_enc_key` 与 `passphrase` 双模式、运行期 `-wal` 帧解密合并及 `.tmp` 原子落盘；完整读取 `contact`、`session`、`message_*` / `biz_message_*` 分片与附属库，解码 Zstd 压缩消息与 XML 卡片，并支持外置扫 Key `JSON` 规则表与明文 SQLite 目录直接导入。
+- **离线多媒体解码与浏览增强**
+  支持 V1 异或、动态 V2（`kvcomm` 或离线 `KeySet` 兜底 + 样本魔数头校验）及 4.x 分桶 `AES-128-CBC` 自定义表情；内置图片灯箱（缩放/旋转/画廊翻页/另存原图）、受控视频播放与文件定位；内置 SILK v3 纯 C 编解码器直转 24kHz WAV，支持进度拖动、倍速与连播并读取本地语音转文字缓存；`WxAM`（`wxgf`）通过随包裁剪版 LGPL `ffmpeg` 离线解帧并支持动图表情，不可解时诚实降级展示缩略图。
 - **三栏虚拟滚动浏览与中文短词检索**
-  基于 `@tanstack/react-virtual` 构建流畅三栏界面，自动收纳服务号、订阅号与折叠群聊，支持 16 种消息类型及合并转发递归展开；独立 `fts.db` 预分词索引支持 **1–2 字中文短词** 与英数前缀秒级查询，并可一键定位跳转至上下文消息。
+  基于 `@tanstack/react-virtual` 构建流畅三栏界面，自动收纳服务号、订阅号与折叠群聊，支持 16 种消息类型及合并转发递归展开与子媒体预览；独立 `fts.db` 预分词索引同步收录正文与语音转文字结果，支持 **1–2 字中文短词** 与英数前缀秒级查询，搭配多维筛选、连续自动跳转日期区间与一键定位原文。
+- **纯离线数据洞察与多年度报告**
+  全部统计在本地只读库完成：提供消息收发比、连续聊天天数、联系人与群成员互动排行、`24×7` 活跃热力图、月度趋势与媒体类型分布图及本地分词词云；内置多年度报告（自动支持 **2026 及历史各年度** 切换）与可脱离软件打开的 `file://` 纯离线分享报告。
 - **纯离线多格式归档导出**
-  支持单账号、多账号及全账号按时间范围导出：**`file://` 双击直开分片 HTML**（按月 JSONP 懒加载 + 跨账号哈希去重 `assets/` + 媒体开关）、**Markdown 文本归档**，以及带 `next_since` 水位游标的 **结构化 JSON**。
-- **双来源接入与双分发形态**
-  支持本机多账号自动探测与手动指定离线 `xwechat_files` 目录 + 手填密钥导入，开放 `providers/` 外部 `KeyProvider` 扩展；提供 Windows NSIS 安装版与免安装便携版，内置「Claude / 经典中性 / 林间松绿 / 静谧晴蓝」四套主题及字体、圆角、密度调节。
+  支持单账号、多账号及全账号按时间区间导出：**`file://` 双击直开分片 HTML**（按月 JSONP 懒加载、跨月搜索、日期时间轴跳转、引用定位原文与哈希去重 `assets/`）、**Markdown 归档**、带 `next_since` 水位游标的 **结构化 JSON**、**Office 办公格式（CSV / XLSX / DOCX / TXT / 联系人名录）**，以及切窗合并去噪后的 **AI 脱敏语料（JSONL ChatML / ShareGPT 与 Prompt 包）**。
+- **可选 AI 对话分析工作台（默认关闭）**
+  遵循零联网边界，仅桌面端用户显式开启后运行：支持 OpenAI 兼容 HTTPS 接口（默认 `gpt-5.4-mini`）及本机 Ollama / LM Studio，API Key 经 Windows DPAPI 独立加密保存；内置 **2,587 条 `models.dev` 离线模型库** 并支持 7 天定期更新与智能上下文/参数推荐，覆盖关系摘要、话题聚类、待办提取、情绪趋势与自定义问答，每次外发前均强制展示脱敏预览确认。
+- **双来源接入与 Claude 默认主题**
+  支持本机多账号自动探测、离线目录 + 手填密钥导入，开放 `providers/` 外部 `KeyProvider` 扩展；提供 Windows NSIS 安装版与免安装便携版，默认采用 **浅色 Claude** 暖纸主题（内置「Claude / 经典中性 / 林间松绿 / 静谧晴蓝」四套主题及深浅模式、字体、圆角与密度调节）。
 
 ## 安全与隐私承诺
 
@@ -74,24 +78,36 @@
     <td width="50%" align="center">
       <a href="docs/assets/preview-light.png"><img src="docs/assets/preview-light.png" alt="浅色 Claude 主题聊天浏览界面" /></a>
       <br>
-      <sub><b>浅色 Claude 主题</b> · 三栏聊天浏览、引用回复与微信内置表情</sub>
+      <sub><b>浅色 Claude 主题</b> · 三栏聊天浏览、多形态只读卡片与分组收纳</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/preview-dark.png"><img src="docs/assets/preview-dark.png" alt="深色模式聊天浏览界面" /></a>
       <br>
-      <sub><b>深色阅读模式</b> · 分组收纳服务号、订阅号与折叠群聊</sub>
+      <sub><b>深色阅读模式</b> · 一键切换深浅外观，护眼低对比长文阅读</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="docs/assets/preview-search.png"><img src="docs/assets/preview-search.png" alt="中文短词全文检索界面" /></a>
       <br>
-      <sub><b>中文短词全文检索</b> · FTS5 预分词高亮命中与上下文跳转</sub>
+      <sub><b>中文短词全文检索</b> · FTS5 预分词高亮、多维筛选与连续日期输入</sub>
     </td>
+    <td width="50%" align="center">
+      <a href="docs/assets/preview-stats.png"><img src="docs/assets/preview-stats.png" alt="纯离线数据洞察界面" /></a>
+      <br>
+      <sub><b>纯离线数据洞察</b> · 24×7 活跃热力图、收发分布与多年度报告</sub>
+    </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <a href="docs/assets/preview-export.png"><img src="docs/assets/preview-export.png" alt="多格式离线导出界面" /></a>
       <br>
-      <sub><b>多格式离线导出</b> · HTML / Markdown / 游标 JSON 与媒体开关</sub>
+      <sub><b>多格式离线导出</b> · HTML / Markdown / JSON / Office / AI 脱敏语料</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/assets/preview-ai.png"><img src="docs/assets/preview-ai.png" alt="可选 AI 对话分析工作台界面" /></a>
+      <br>
+      <sub><b>可选 AI 对话分析</b> · 默认关闭、内置 models.dev 模型库与智能推荐</sub>
     </td>
   </tr>
 </table>
@@ -107,15 +123,17 @@
 
 ### 三步完成首次备份与归档
 
-1. **初始化账号**：打开「引导与账号」，选择本机检测到的微信账号，或指定已拷贝的离线 `xwechat_files` 目录并导入密钥，将数据库副本解密至独立工作目录。
-2. **浏览、检索与同步**：在「聊天浏览」查看会话与图文语音卡片；在「全文检索」建立或增量更新 `fts.db` 索引；日常使用「增量同步」合并最新消息并按需清理媒体缓存。
+1. **初始化账号**：打开「引导与账号」，选择本机检测到的微信账号，或指定已拷贝的离线 `xwechat_files` 目录（或明文 SQLite 目录）并导入密钥，将数据库副本解密至独立工作目录。
+2. **浏览、检索与洞察**：在「聊天浏览」查看会话、灯箱大图与倍速语音；在「全文检索」建立或增量更新 `fts.db` 索引；使用「数据洞察」生成离线统计与多年度报告，日常通过「增量同步」合并新消息，也可按需开启「AI 对话分析」。
 3. **离线导出归档**：在「离线导出」选择单/多/全账号、会话范围、时间区间与导出格式：
 
 | 导出格式 | 适用场景与特点 |
 | :--- | :--- |
-| **HTML** | 解压或移动整个导出目录后**双击 `index.html` 即可浏览**；按月 JSONP 分片加载，`assets/` 内容哈希去重，可按需关闭媒体 |
+| **HTML** | 解压或移动整个导出目录后**双击 `index.html` 即可浏览**；支持跨月搜索、日期跳转、`assets/` 去重与媒体开关 |
 | **Markdown** | 生成结构清晰、易于检索和纳入 Git / 笔记库长期保存的纯文本归档 |
 | **JSON** | 输出结构化消息记录，并支持写入与接续 `next_since` 增量导出游标 |
+| **Office（CSV / XLSX / DOCX / TXT / 联系人）** | 生成可直接用 Excel / Word 打开的表格、文档与联系人名录（带公式注入防护与脱敏选项） |
+| **AI 语料（JSONL / Prompt）** | 按对话间隔切窗合并并经规则脱敏，输出 ChatML / ShareGPT JSONL 与上下文 Prompt 包 |
 
 ## 常见问题
 
@@ -173,7 +191,7 @@ npm run tauri dev
 ### 延伸文档
 
 - [架构与技术说明](docs/architecture.md) · Rust 核心 crates 分层、工作目录布局与外部 `KeyProvider` 协议
-- [OpenSpec 规范索引](openspec/README.md) · 能力域规格与 18 个小切片的验收留痕
+- [OpenSpec 规范索引](openspec/README.md) · 能力域规格与 28 个已归档小切片（M0–M8）的验收留痕
 - [参与贡献](CONTRIBUTING.md) · 开发环境、合成测试样本规范与提交前本地门禁
 - [安全政策](SECURITY.md) · 工程红线与漏洞私密报告渠道
 - [发布指南](docs/release.md) · minisign 密钥、CI 双段打包与首发脱敏核验
