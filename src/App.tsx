@@ -65,6 +65,7 @@ import {
   isTauriRuntime,
   loadGlobalConfig,
   normalizeGlobalConfigAppearance,
+  onLiveSyncStatus,
   pickDirectory,
   resolveRuntimeMode,
   resolveShellFfmpegSource,
@@ -109,7 +110,7 @@ const PRIMARY_NAV: NavItem[] = [
   },
   {
     id: "sync",
-    label: "增量同步",
+    label: "同步管理",
     icon: RefreshCw,
   },
   {
@@ -181,6 +182,7 @@ function configsEqual(
     a.workspace_dir.trim() === b.workspace_dir.trim() &&
     a.active_account_id === b.active_account_id &&
     a.update_check_enabled === b.update_check_enabled &&
+    (a.live_sync_enabled ?? true) === (b.live_sync_enabled ?? true) &&
     (a.proxy_url ?? "") === (b.proxy_url ?? "") &&
     (a.ffmpeg_path ?? "") === (b.ffmpeg_path ?? "") &&
     appA.theme === appB.theme &&
@@ -320,6 +322,38 @@ export default function App() {
     void loadInitialState();
   }, [loadInitialState]);
 
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void onLiveSyncStatus((status) => {
+      if (!active) {
+        return;
+      }
+      setSavedConfig((prev) =>
+        prev && (prev.live_sync_enabled ?? true) !== status.enabled
+          ? { ...prev, live_sync_enabled: status.enabled }
+          : prev,
+      );
+      setDraftConfig((prev) =>
+        prev && (prev.live_sync_enabled ?? true) !== status.enabled
+          ? { ...prev, live_sync_enabled: status.enabled }
+          : prev,
+      );
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
   const activeAccountId =
     savedConfig?.active_account_id ?? draftConfig?.active_account_id ?? null;
 
@@ -445,6 +479,8 @@ export default function App() {
                 ui_density: persisted.ui_density,
                 active_account_id: persisted.active_account_id,
                 ffmpeg_path: persisted.ffmpeg_path ?? null,
+                live_sync_enabled:
+                  persisted.live_sync_enabled ?? prev.live_sync_enabled,
               }
             : persisted,
         );
@@ -476,6 +512,8 @@ export default function App() {
                 ...prev,
                 active_account_id: latestConfig.active_account_id,
                 ffmpeg_path: latestConfig.ffmpeg_path ?? null,
+                live_sync_enabled:
+                  latestConfig.live_sync_enabled ?? prev.live_sync_enabled,
               }
             : latestConfig,
         );
@@ -957,7 +995,14 @@ export default function App() {
               jumpTarget={pendingJumpTarget}
               onJumpTargetConsumed={() => setPendingJumpTarget(null)}
               refreshNonce={workspaceRefreshNonce}
-              onNavigateToWizard={() => setActiveNav("wizard")}
+              onNavigateToWizard={() => {
+                userPickedNavRef.current = true;
+                setActiveNav("wizard");
+              }}
+              onNavigateToSync={() => {
+                userPickedNavRef.current = true;
+                setActiveNav("sync");
+              }}
             />
           </main>
         )}

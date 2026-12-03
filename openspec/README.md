@@ -60,6 +60,13 @@
 | [`add-ai-corpus`](./changes/archive/2026-12-01-add-ai-corpus/proposal.md) | M8 AI 语料与对话分析 | `exporter`、`analytics` | 纯离线 AI 语料导出引擎：按对话间隔切窗、连发合并、系统噪声过滤，输出 JSONL（ChatML / ShareGPT）与 Prompt 包及可配置隐私脱敏管道 | 已归档（含未实测留痕） |
 | [`add-ai-analysis`](./changes/archive/2026-12-01-add-ai-analysis/proposal.md) | M8 AI 语料与对话分析 | `ai-analysis` | 桌面宿主层（`src-tauri`）默认关闭的对话分析工作台：关系摘要、话题聚类、待办提取、情绪趋势与自定义问答，支持本机 Ollama / BYOK 云端 API 且发送前强制脱敏预览 | 已归档（含未实测留痕） |
 
+## V2.1 实时同步演进规划
+
+| 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| [`add-wal-fastsync`](./changes/archive/2026-12-03-add-wal-fastsync/proposal.md) | V2.1 实时自动同步 | `sqlcipher-decrypt` | `core-crypto` WAL-only 增量帧快路径直补、`.cfpatch` 崩断回滚与启动自愈、`DerivedDbKeyCache` 与两阶段锁外准备提交接口 | 已归档（含未实测留痕） |
+| [`add-live-sync`](./changes/archive/2026-12-03-add-live-sync/proposal.md) | V2.1 实时自动同步 | `live-sync` | 本机账号启动默认开启的被动只读监听防抖引擎、保活视频流的瞬时切换守卫、延迟 FTS 合并与聊天界面无感增量刷新 | 已归档（含未实测留痕） |
+
 ## 工作目录统一布局
 
 所有运行期数据严格隔离于用户指定工作目录，不写入或锁定原始 `xwechat_files`；V1 同时支持本机多账号切换与手动指定离线目录加手填密钥导入：
@@ -89,6 +96,7 @@ workspace/
 | `updater` | 签名检查与发布 | `src-tauri` | 基于 `tauri-plugin-updater` 的 GitHub Releases 检查、minisign 验签、代理/开关控制，以及 NSIS / Portable ZIP 发布核验 |
 | `analytics` | 离线统计与年报（V2 规划中） | `crates/core-analytics`（规划） | 纯离线消息统计、互动排行、本地分词词云及个人/双人年度报告生成与静态导出 |
 | `ai-analysis` | 对话分析工作台（V2 规划中） | `src-tauri` / `src`（规划） | 基于脱敏语料的对话摘要、话题/待办提取与可选本机 Ollama / BYOK 云端问答（核心层仍严格零联网） |
+| `live-sync` | 实时自动同步 | `src-tauri` / `src` | 微信本机账号被动只读监听、防抖单飞、非侵入瞬时切换、延迟 FTS 追平及聊天界面无感增量刷新 |
 
 ## 常用校验与工作流命令
 

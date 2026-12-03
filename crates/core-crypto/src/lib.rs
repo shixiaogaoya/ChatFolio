@@ -3,28 +3,35 @@
 mod cipher;
 mod error;
 mod key;
+mod patch;
 mod pipeline;
 pub mod test_support;
 mod wal;
 
 pub use cipher::{
-    DerivedDbKeys, HMAC_SIZE, IV_SIZE, KeyVerifyStatus, decrypt_page, decrypt_page_into,
-    verify_first_page, verify_first_page_file, verify_first_page_file_with_mode,
-    verify_first_page_with_mode, verify_page_hmac,
+    DerivedDbKeyCache, DerivedDbKeys, HMAC_SIZE, IV_SIZE, KeyVerifyStatus, decrypt_page,
+    decrypt_page_into, verify_first_page, verify_first_page_file,
+    verify_first_page_file_with_mode, verify_first_page_with_mode, verify_page_hmac,
 };
 pub use error::CryptoError;
 pub use key::{
     EMOTICON_AES_KEY_BYTES, KeyHex, KeyMode, KeySet, MASTER_KEY_BYTES, OfflineEmoticonKey,
     OfflineV2MediaKey, ResolvedKeyMode, V2_AES_KEY_BYTES, normalize_rel_path,
 };
+pub use patch::{
+    CFPATCH_MAGIC, CFPATCH_VERSION, WalPatchRecoveryReport, cfpatch_path_for,
+    recover_pending_wal_patches,
+};
 pub use pipeline::{
     DbDecryptOutcome, DecryptAccountOptions, DecryptDbStats, DecryptManifest, DecryptSummary,
-    ManifestEntry, SyncDbChangeReason, SyncDbDiffItem, SyncDiffPreview, decrypt_account,
-    decrypt_database, inspect_account_sync_diff, verify_decrypted_sqlite_smoke, wal_path_for,
+    ManifestEntry, PreparedAccountSync, SyncDbChangeReason, SyncDbDiffItem, SyncDiffPreview,
+    SyncPrepareOptions, commit_prepared_account_sync, decrypt_account, decrypt_database,
+    inspect_account_sync_diff, prepare_account_sync, verify_decrypted_sqlite_smoke, wal_path_for,
 };
 pub use wal::{
     WAL_FORMAT_VERSION, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE,
-    merge_wal_into_decrypted_file, wal_checksum,
+    WalDeltaFrame, WalDeltaPlan, WalDeltaResult, merge_wal_into_decrypted_file,
+    parse_wal_delta_frames, wal_checksum,
 };
 
 /// `SQLCipher` 4 默认分页大小（字节）。

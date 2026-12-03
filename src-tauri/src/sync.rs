@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chatfolio_core_crypto::{
-    DecryptAccountOptions, DecryptManifest, decrypt_account, inspect_account_sync_diff,
+    DecryptAccountOptions, DecryptManifest, SyncPrepareOptions, commit_prepared_account_sync,
+    decrypt_account, inspect_account_sync_diff, prepare_account_sync,
 };
 pub use chatfolio_core_crypto::{
     SyncDbChangeReason, SyncDbDiffItem as SyncDbDiffItemDto, SyncDiffPreview as SyncDiffPreviewDto,
@@ -235,6 +236,16 @@ pub fn run_incremental_sync(
     )
 }
 
+struct SyncRunContext<'a> {
+    workspace_dir: &'a Path,
+    account_id: &'a str,
+    viewer: &'a ViewerState,
+    fts: &'a FtsState,
+    input: &'a RunIncrementalSyncInput,
+    on_sync_progress: Option<&'a (dyn Fn(SyncProgressDto) + Send + Sync)>,
+    on_fts_progress: Option<&'a (dyn Fn(FtsIndexProgressDto) + Send + Sync)>,
+}
+
 /// 使用指定 [`ConfigPaths`] 执行增量同步流水线（支持注入进度回调以供集成单元测试断言）。
 pub fn run_incremental_sync_with_paths(
     paths: &ConfigPaths,
@@ -249,83 +260,96 @@ pub fn run_incremental_sync_with_paths(
         fts::resolve_target_account_id_with_paths(paths, input.account_id.as_deref())?;
     let workspace_dir = PathBuf::from(&cfg.workspace_dir);
 
-    // 固定无环锁序：先 FtsDecryptGuard（阻塞新索引/检索并排空在途检索）→ 再 ViewerState::acquire_write_guard（排空只读浏览并关句柄）
-    let exclusive_guards =
-        setup::acquire_account_exclusive_guards(&target_account_id, viewer, Some(fts))?;
-
-    emit_sync_stage(
+    let ctx = SyncRunContext {
+        workspace_dir: &workspace_dir,
+        account_id: &target_account_id,
+        viewer,
+        fts,
+        input,
         on_sync_progress,
-        &target_account_id,
-        SyncProgressStage::VerifyingVault,
-        "正在校验工作目录隔离边界与 DPAPI 保险库...",
-    );
+        on_fts_progress,
+    };
 
-    let vault_meta = load_vault_meta_or_reject_plaintext(&workspace_dir, &target_account_id)?;
+    if input.force_full_decrypt {
+        run_incremental_sync_full(&ctx)
+    } else {
+        run_incremental_sync_two_phase(&ctx)
+    }
+}
 
-    let db_storage_path = setup::validate_db_storage_dir(&vault_meta.db_storage_dir)?;
-    if fs::read_dir(db_storage_path).is_err() {
+fn validate_sync_source_and_vault(
+    workspace_dir: &Path,
+    account_id: &str,
+) -> Result<(chatfolio_core_key::VaultMetadata, PathBuf, chatfolio_core_key::LoadedVault), AppError> {
+    let vault_meta = load_vault_meta_or_reject_plaintext(workspace_dir, account_id)?;
+    let db_storage_path = setup::validate_db_storage_dir(&vault_meta.db_storage_dir)?.to_path_buf();
+    if fs::read_dir(&db_storage_path).is_err() {
         return Err(KeyError::NoDatabaseFound {
             db_storage_dir: vault_meta.db_storage_dir,
         }
         .into());
     }
-    setup::ensure_no_workspace_overlap(&workspace_dir, db_storage_path)?;
+    setup::ensure_no_workspace_overlap(workspace_dir, &db_storage_path)?;
+    let loaded = load_and_verify_vault(workspace_dir, account_id, Some(&db_storage_path), &[])?;
+    Ok((vault_meta, db_storage_path, loaded))
+}
 
-    let loaded = load_and_verify_vault(
-        &workspace_dir,
-        &target_account_id,
-        Some(db_storage_path),
-        &[],
-    )?;
+fn run_incremental_sync_full(ctx: &SyncRunContext<'_>) -> Result<IncrementalSyncReportDto, AppError> {
+    // 固定无环锁序：先 FtsDecryptGuard（阻塞新索引/检索并排空在途检索）→ 再 ViewerState::acquire_write_guard（排空只读浏览并关句柄）
+    let exclusive_guards =
+        setup::acquire_account_exclusive_guards(ctx.account_id, ctx.viewer, Some(ctx.fts))?;
 
     emit_sync_stage(
-        on_sync_progress,
-        &target_account_id,
+        ctx.on_sync_progress,
+        ctx.account_id,
+        SyncProgressStage::VerifyingVault,
+        "正在校验工作目录隔离边界与 DPAPI 保险库...",
+    );
+
+    let (vault_meta, db_storage_path, loaded) =
+        validate_sync_source_and_vault(ctx.workspace_dir, ctx.account_id)?;
+
+    emit_sync_stage(
+        ctx.on_sync_progress,
+        ctx.account_id,
         SyncProgressStage::DecryptingDbs,
-        if input.force_full_decrypt {
-            "正在全量重解数据库并合并运行期 -wal 帧..."
-        } else {
-            "正在增量解密变更数据库并合并运行期 -wal 帧..."
-        },
+        "正在全量重解数据库并合并运行期 -wal 帧...",
     );
 
     let mut options = DecryptAccountOptions::for_workspace(
-        db_storage_path,
-        &workspace_dir,
-        &target_account_id,
+        &db_storage_path,
+        ctx.workspace_dir,
+        ctx.account_id,
     );
-    options.force_full = input.force_full_decrypt;
+    options.force_full = true;
 
+    ctx.viewer.recover_wal_patches(&options.target_db_dir())?;
     let decrypt_result = decrypt_account(&options, &loaded.key_set);
     // 无论解密成功或失败，立刻释放并擦除内存密钥副本。
     drop(loaded);
     let summary = decrypt_result?;
 
-    viewer.invalidate_all();
+    ctx.viewer.invalidate_all();
 
     let (wal_dbs_merged, wal_frames_applied, entries) =
         setup::summarize_decrypt_entries(summary.entries);
     let last_synced_unix = read_manifest_last_synced_unix(&options.manifest_path());
 
-    let fts_report = if input.update_fts || input.rebuild_fts {
+    let fts_report = if ctx.input.update_fts || ctx.input.rebuild_fts {
         emit_sync_stage(
-            on_sync_progress,
-            &target_account_id,
+            ctx.on_sync_progress,
+            ctx.account_id,
             SyncProgressStage::UpdatingFts,
-            if input.rebuild_fts {
-                "正在原子全量重建全文索引 fts.db..."
-            } else {
-                "正在联动增量更新全文索引 fts.db..."
-            },
+            fts_stage_message(ctx.input.rebuild_fts),
         );
         let report = run_fts_sync_under_exclusive_guards(
-            &workspace_dir,
-            &target_account_id,
+            ctx.workspace_dir,
+            ctx.account_id,
             &vault_meta.wxid,
             &options.target_db_dir(),
-            fts,
-            input.rebuild_fts,
-            on_fts_progress,
+            ctx.fts,
+            ctx.input.rebuild_fts,
+            ctx.on_fts_progress,
         )?;
         Some(report)
     } else {
@@ -334,29 +358,221 @@ pub fn run_incremental_sync_with_paths(
 
     drop(exclusive_guards);
 
-    let media_cache =
-        AccountMediaCache::inspect_stats_in_workspace(&workspace_dir, &target_account_id)?;
+    finalize_sync_report(
+        ctx,
+        last_synced_unix,
+        summary.total_found,
+        summary.decrypted,
+        summary.skipped,
+        wal_dbs_merged,
+        wal_frames_applied,
+        entries,
+        fts_report,
+    )
+}
+
+fn run_incremental_sync_two_phase(
+    ctx: &SyncRunContext<'_>,
+) -> Result<IncrementalSyncReportDto, AppError> {
+    // 阶段 1：仅持 AccountReadGuard（允许多读者前台并发浏览，并阻断并发写锁修改 .cfpatch / db/）
+    let mut prepare_read_guard = Some(ctx.viewer.acquire_read_guard(ctx.account_id)?);
 
     emit_sync_stage(
-        on_sync_progress,
-        &target_account_id,
+        ctx.on_sync_progress,
+        ctx.account_id,
+        SyncProgressStage::VerifyingVault,
+        "正在校验工作目录隔离边界与 DPAPI 保险库...",
+    );
+
+    let (vault_meta, db_storage_path, loaded) =
+        validate_sync_source_and_vault(ctx.workspace_dir, ctx.account_id)?;
+
+    let mut options = DecryptAccountOptions::for_workspace(
+        &db_storage_path,
+        ctx.workspace_dir,
+        ctx.account_id,
+    );
+    options.force_full = false;
+    let target_db_dir = options.target_db_dir();
+
+    if has_pending_wal_patch_files(&target_db_dir) {
+        drop(prepare_read_guard.take());
+        let recovery_guards =
+            setup::acquire_account_exclusive_guards(ctx.account_id, ctx.viewer, Some(ctx.fts))?;
+        ctx.viewer.recover_wal_patches(&target_db_dir)?;
+        drop(recovery_guards);
+        prepare_read_guard = Some(ctx.viewer.acquire_read_guard(ctx.account_id)?);
+    } else {
+        ctx.viewer.recover_wal_patches(&target_db_dir)?;
+    }
+
+    emit_sync_stage(
+        ctx.on_sync_progress,
+        ctx.account_id,
+        SyncProgressStage::DecryptingDbs,
+        "正在增量解密变更数据库并合并运行期 -wal 帧...",
+    );
+
+    let prepare_result =
+        prepare_account_sync(&options, &loaded.key_set, &SyncPrepareOptions::default(), None);
+    // 无论准备成功或失败，立刻释放并擦除内存密钥副本。
+    drop(loaded);
+    let prepared = prepare_result?;
+    drop(prepare_read_guard.take());
+
+    // 阶段 2：仅当存在待提交变更时才按固定锁序抢写锁提交；无变更不抢写锁直接结束
+    let (total_found, decrypted, skipped, wal_dbs_merged, wal_frames_applied, entries) =
+        if prepared.has_pending_changes() {
+            let exclusive_guards =
+                setup::acquire_account_exclusive_guards(ctx.account_id, ctx.viewer, Some(ctx.fts))?;
+            let summary = commit_prepared_account_sync(prepared)?;
+            ctx.viewer.invalidate_all();
+            drop(exclusive_guards);
+
+            let (wal_dbs, wal_frames, dto_entries) =
+                setup::summarize_decrypt_entries(summary.entries);
+            (
+                summary.total_found,
+                summary.decrypted,
+                summary.skipped,
+                wal_dbs,
+                wal_frames,
+                dto_entries,
+            )
+        } else {
+            let total = prepared.total_found();
+            let skipped_count = prepared.skipped_count();
+            drop(prepared);
+            let dto_entries =
+                build_skipped_entries_from_manifest(&db_storage_path, &options.manifest_path())?;
+            (total, 0, skipped_count, 0, 0, dto_entries)
+        };
+
+    let last_synced_unix = read_manifest_last_synced_unix(&options.manifest_path());
+
+    let fts_report = if ctx.input.update_fts || ctx.input.rebuild_fts {
+        emit_sync_stage(
+            ctx.on_sync_progress,
+            ctx.account_id,
+            SyncProgressStage::UpdatingFts,
+            fts_stage_message(ctx.input.rebuild_fts),
+        );
+        let report = run_fts_sync_with_read_guard(ctx, &vault_meta.wxid, &target_db_dir)?;
+        Some(report)
+    } else {
+        None
+    };
+
+    finalize_sync_report(
+        ctx,
+        last_synced_unix,
+        total_found,
+        decrypted,
+        skipped,
+        wal_dbs_merged,
+        wal_frames_applied,
+        entries,
+        fts_report,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_sync_report(
+    ctx: &SyncRunContext<'_>,
+    last_synced_unix: Option<u64>,
+    total_found: usize,
+    decrypted: usize,
+    skipped: usize,
+    wal_dbs_merged: usize,
+    wal_frames_applied: usize,
+    entries: Vec<DecryptEntryDto>,
+    fts_report: Option<FtsSyncSummaryDto>,
+) -> Result<IncrementalSyncReportDto, AppError> {
+    let media_cache =
+        AccountMediaCache::inspect_stats_in_workspace(ctx.workspace_dir, ctx.account_id)?;
+
+    emit_sync_stage(
+        ctx.on_sync_progress,
+        ctx.account_id,
         SyncProgressStage::Completed,
         "增量同步与索引联动已完成。",
     );
 
     Ok(IncrementalSyncReportDto {
-        account_id: target_account_id,
+        account_id: ctx.account_id.to_owned(),
         source_available: true,
         last_synced_unix,
-        total_found: summary.total_found,
-        decrypted: summary.decrypted,
-        skipped: summary.skipped,
+        total_found,
+        decrypted,
+        skipped,
         wal_dbs_merged,
         wal_frames_applied,
         entries,
         fts_report,
         media_cache,
     })
+}
+
+const fn fts_stage_message(rebuild_fts: bool) -> &'static str {
+    if rebuild_fts {
+        "正在原子全量重建全文索引 fts.db..."
+    } else {
+        "正在联动增量更新全文索引 fts.db..."
+    }
+}
+
+pub(crate) fn has_pending_wal_patch_files(dir: &Path) -> bool {
+    has_pending_wal_patch_files_recursive(dir, 0)
+}
+
+fn has_pending_wal_patch_files_recursive(dir: &Path, depth: usize) -> bool {
+    if depth > 8 || !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if has_pending_wal_patch_files_recursive(&entry.path(), depth + 1) {
+                return true;
+            }
+        } else if file_type.is_file()
+            && let Some(name) = entry.file_name().to_str()
+            && (name.ends_with(".cfpatch") || name.ends_with(".cfpatch.tmp"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_skipped_entries_from_manifest(
+    db_storage_dir: &Path,
+    manifest_path: &Path,
+) -> Result<Vec<DecryptEntryDto>, AppError> {
+    let manifest = DecryptManifest::load_or_default(manifest_path)?;
+    let mut entries = Vec::with_capacity(manifest.entries.len());
+    for (rel_path, entry) in manifest.entries {
+        let mut source_path = db_storage_dir.to_path_buf();
+        for part in rel_path.split('/') {
+            if !part.is_empty() {
+                source_path.push(part);
+            }
+        }
+        if source_path.is_file() {
+            entries.push(DecryptEntryDto {
+                relative_path: rel_path,
+                skipped: true,
+                page_count: entry.page_count,
+                wal_frames_applied: entry.wal_frames_applied,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 /// 纯只读统计指定账号（或当前激活账号）`media-cache/` 占用情况（目录不存在时返回全 0 且不创建目录）。
@@ -488,13 +704,57 @@ fn load_vault_overview_metadata(
     }
 }
 
-fn read_manifest_last_synced_unix(manifest_path: &Path) -> Option<u64> {
+pub(crate) fn read_manifest_last_synced_unix(manifest_path: &Path) -> Option<u64> {
     if !manifest_path.is_file() {
         return None;
     }
     DecryptManifest::load_or_default(manifest_path)
         .ok()
         .and_then(|manifest| manifest.last_synced_unix)
+}
+
+fn build_fts_account_binding(
+    account_id: &str,
+    vault_wxid: &str,
+    decrypted_db_dir: &Path,
+) -> AccountBinding {
+    let wxid = if vault_wxid.trim().is_empty() {
+        setup::extract_wxid_from_account_id(account_id)
+    } else {
+        vault_wxid.trim().to_owned()
+    };
+    AccountBinding {
+        account_id: account_id.to_owned(),
+        wxid: wxid.clone(),
+        display_name: wxid,
+        source_account_dir: None,
+        decrypted_db_dir: decrypted_db_dir.to_path_buf(),
+    }
+}
+
+fn run_fts_sync_with_read_guard(
+    ctx: &SyncRunContext<'_>,
+    vault_wxid: &str,
+    decrypted_db_dir: &Path,
+) -> Result<FtsSyncSummaryDto, AppError> {
+    let (_index_guard, cancel_flag) = ctx.fts.begin_indexing(ctx.account_id)?;
+    let _read_guard = ctx.viewer.acquire_read_guard(ctx.account_id)?;
+    let binding = build_fts_account_binding(ctx.account_id, vault_wxid, decrypted_db_dir);
+    let db_guard = CloseAccountDbGuard(AccountDb::open(binding)?);
+    let fts_input = SyncFtsIndexInput {
+        account_id: Some(ctx.account_id.to_owned()),
+        rebuild: ctx.input.rebuild_fts,
+        batch_size: None,
+    };
+    fts::sync_fts_index_core(
+        ctx.workspace_dir,
+        ctx.account_id,
+        &db_guard.0,
+        ctx.fts,
+        &fts_input,
+        Some(cancel_flag.as_ref()),
+        ctx.on_fts_progress,
+    )
 }
 
 fn run_fts_sync_under_exclusive_guards(
@@ -506,18 +766,7 @@ fn run_fts_sync_under_exclusive_guards(
     rebuild: bool,
     on_fts_progress: Option<&(dyn Fn(FtsIndexProgressDto) + Send + Sync)>,
 ) -> Result<FtsSyncSummaryDto, AppError> {
-    let wxid = if vault_wxid.trim().is_empty() {
-        setup::extract_wxid_from_account_id(account_id)
-    } else {
-        vault_wxid.trim().to_owned()
-    };
-    let binding = AccountBinding {
-        account_id: account_id.to_owned(),
-        wxid: wxid.clone(),
-        display_name: wxid,
-        source_account_dir: None,
-        decrypted_db_dir: decrypted_db_dir.to_path_buf(),
-    };
+    let binding = build_fts_account_binding(account_id, vault_wxid, decrypted_db_dir);
     let db_guard = CloseAccountDbGuard(AccountDb::open(binding)?);
     let fts_input = SyncFtsIndexInput {
         account_id: Some(account_id.to_owned()),
@@ -574,10 +823,15 @@ mod tests {
     use std::time::Duration;
 
     use chatfolio_core_crypto::test_support::{
-        SyntheticWalFrame, build_encrypted_wal, write_synthetic_encrypted_db,
+        SyntheticWalFrame, build_encrypted_wal, build_plaintext_sqlite_with_reserve,
+        write_synthetic_encrypted_db,
     };
-    use chatfolio_core_crypto::{KeyHex, SALT_SIZE, SQLCIPHER4_PAGE_SIZE};
+    use chatfolio_core_crypto::{
+        CFPATCH_MAGIC, CFPATCH_VERSION, KeyHex, SALT_SIZE, SQLCIPHER4_PAGE_SIZE, cfpatch_path_for,
+        wal_path_for,
+    };
     use chatfolio_core_key::{AccountSourceKind, KeySet, VaultMetadata, save_verified_vault};
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use crate::config::GlobalConfig;
@@ -1483,5 +1737,663 @@ mod tests {
         );
         assert!(report.cancelled);
         assert!(!fts.is_indexing(&account_id));
+    }
+
+    fn build_msg_wal_frames(
+        scratch: &Path,
+        name: &str,
+        rows_sql: &str,
+    ) -> Vec<SyntheticWalFrame> {
+        let msg_table = format!("Msg_{}", compute_md5_hex_for_test("wxid_synthetic_bob"));
+        let sql = format!(
+            "CREATE TABLE Name2Id(rowid INTEGER PRIMARY KEY, user_name TEXT NOT NULL);
+             INSERT INTO Name2Id(rowid, user_name) VALUES (1, 'wxid_synthetic_bob');
+             CREATE TABLE {msg_table}(
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER NOT NULL,
+                local_type INTEGER NOT NULL,
+                sort_seq INTEGER NOT NULL,
+                real_sender_id INTEGER NOT NULL,
+                create_time INTEGER NOT NULL,
+                status INTEGER DEFAULT 2,
+                message_content TEXT NOT NULL,
+                compress_content BLOB
+             );
+             {rows_sql}"
+        );
+        let plain = must_ok(
+            build_plaintext_sqlite_with_reserve(scratch, name, &[&sql]),
+            "构造消息 WAL 明文页",
+        );
+        let (chunks, _) = plain.as_chunks::<SQLCIPHER4_PAGE_SIZE>();
+        let total_pages = u32::try_from(chunks.len()).unwrap_or(1);
+        chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, chunk)| {
+                let pgno = u32::try_from(idx + 1).ok()?;
+                Some(SyntheticWalFrame {
+                    pgno,
+                    db_size: if pgno == total_pages { total_pages } else { 0 },
+                    plain_page: chunk.to_vec(),
+                })
+            })
+            .collect()
+    }
+
+    struct PassphraseWalAppendCtx<'a> {
+        scratch: &'a Path,
+        key: KeyHex,
+        db_salt: [u8; SALT_SIZE],
+        wal_salts: (u32, u32),
+        wal_path: PathBuf,
+        frames: Vec<SyntheticWalFrame>,
+        wal_bytes: Vec<u8>,
+    }
+
+    impl<'a> PassphraseWalAppendCtx<'a> {
+        fn init(
+            scratch: &'a Path,
+            key: KeyHex,
+            db_salt: [u8; SALT_SIZE],
+            wal_salts: (u32, u32),
+            wal_path: PathBuf,
+            init_name: &str,
+            init_rows_sql: &str,
+        ) -> Self {
+            let frames = build_msg_wal_frames(scratch, init_name, init_rows_sql);
+            let wal_bytes = must_ok(
+                build_encrypted_wal(&key, &db_salt, wal_salts, 1, false, &frames),
+                "生成初始加密 WAL",
+            );
+            must_ok(fs::write(&wal_path, &wal_bytes), "写入初始 -wal");
+            Self {
+                scratch,
+                key,
+                db_salt,
+                wal_salts,
+                wal_path,
+                frames,
+                wal_bytes,
+            }
+        }
+
+        fn append(&mut self, tmp_name: &str, rows_sql: &str) {
+            let tx = build_msg_wal_frames(self.scratch, tmp_name, rows_sql);
+            self.frames.extend(tx);
+            let next_wal = must_ok(
+                build_encrypted_wal(
+                    &self.key,
+                    &self.db_salt,
+                    self.wal_salts,
+                    1,
+                    false,
+                    &self.frames,
+                ),
+                "续算追加加密 WAL",
+            );
+            let mut file = must_ok(
+                fs::OpenOptions::new().append(true).open(&self.wal_path),
+                "以追加模式打开源 -wal",
+            );
+            must_ok(
+                file.write_all(&next_wal[self.wal_bytes.len()..]),
+                "仅在源 -wal 末尾追加新事务帧",
+            );
+            self.wal_bytes = next_wal;
+        }
+    }
+
+    fn write_synthetic_cfpatch_page1(target_db: &Path, original_bytes: &[u8]) -> PathBuf {
+        assert!(original_bytes.len() >= SQLCIPHER4_PAGE_SIZE);
+        assert!(original_bytes.len().is_multiple_of(SQLCIPHER4_PAGE_SIZE));
+        let page_size_u32 = u32::try_from(SQLCIPHER4_PAGE_SIZE).unwrap_or(4096);
+        let original_target_len = u64::try_from(original_bytes.len()).unwrap_or(0);
+        let original_page_count =
+            u32::try_from(original_bytes.len() / SQLCIPHER4_PAGE_SIZE).unwrap_or(1);
+
+        let mut payload = Vec::with_capacity(4 + SQLCIPHER4_PAGE_SIZE);
+        payload.extend_from_slice(&1_u32.to_le_bytes());
+        payload.extend_from_slice(&original_bytes[..SQLCIPHER4_PAGE_SIZE]);
+        let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
+
+        let mut patch_bytes = Vec::with_capacity(64 + payload.len());
+        patch_bytes.extend_from_slice(CFPATCH_MAGIC);
+        patch_bytes.extend_from_slice(&CFPATCH_VERSION.to_le_bytes());
+        patch_bytes.extend_from_slice(&page_size_u32.to_le_bytes());
+        patch_bytes.extend_from_slice(&original_page_count.to_le_bytes());
+        patch_bytes.extend_from_slice(&original_target_len.to_le_bytes());
+        patch_bytes.extend_from_slice(&1_u32.to_le_bytes());
+        patch_bytes.extend_from_slice(&payload_sha256);
+        patch_bytes.extend_from_slice(&payload);
+
+        let cfpatch_path = cfpatch_path_for(target_db);
+        must_ok(fs::write(&cfpatch_path, &patch_bytes), "写入合成 .cfpatch");
+        cfpatch_path
+    }
+
+    fn has_any_temp_or_patch_files(dir: &Path) -> bool {
+        if !dir.exists() {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if has_any_temp_or_patch_files(&path) {
+                    return true;
+                }
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("tmp") || ext.eq_ignore_ascii_case("cfpatch")
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn incremental_sync_two_phase_uses_wal_fast_patch_and_skips_write_lock_when_unchanged() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let account_id = "wxid_synthetic_fastpath";
+        let (paths, workspace_dir, db_storage, _) =
+            setup_encrypted_chat_account(temp.path(), account_id, SYNTHETIC_HEX_A, TEST_SALT);
+        let viewer = ViewerState::default();
+        let fts = FtsState::default();
+
+        let wal_scratch = temp.path().join("wal_append_scratch");
+        must_ok(fs::create_dir_all(&wal_scratch), "创建 WAL 构造目录");
+        let key = must_ok(KeyHex::from_passphrase_hex(SYNTHETIC_HEX_A), "解析测试密钥");
+        let msg_src = db_storage.join("message").join("message_0.db");
+        let msg_table = format!("Msg_{}", compute_md5_hex_for_test("wxid_synthetic_bob"));
+        let mut wal_ctx = PassphraseWalAppendCtx::init(
+            &wal_scratch,
+            key,
+            TEST_SALT,
+            (0x1357_2468, 0x9bdf_ace0),
+            wal_path_for(&msg_src),
+            "tx1.sqlite",
+            &format!(
+                "INSERT INTO {msg_table}(local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content)
+                 VALUES (1, 1001, 1, 1700000100, 1, 1700000100, '初始归档关键词Alpha');"
+            ),
+        );
+
+        // 1. 首次同步建立清单基线（含 WAL 基线与 target_change_counter）
+        let first = must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "首次同步应成功",
+        );
+        assert_eq!(first.total_found, 3);
+        assert_eq!(first.decrypted, 3);
+
+        let manifest_path = workspace_dir
+            .join("accounts")
+            .join(account_id)
+            .join("manifest.json");
+        let manifest_after_first =
+            must_ok(DecryptManifest::load_or_default(&manifest_path), "读取首次 manifest");
+        let msg_entry_first = manifest_after_first
+            .entries
+            .get("message/message_0.db")
+            .unwrap_or_else(|| panic!("manifest 必须包含 message/message_0.db"));
+        assert!(msg_entry_first.wal_salt1.is_some());
+        assert!(msg_entry_first.wal_committed_frames.is_some());
+        assert!(msg_entry_first.target_change_counter.is_some());
+        let first_committed_frames = msg_entry_first.wal_committed_frames.unwrap_or(0);
+
+        // 2. 打开只读浏览会话并保持在途 AccountReadGuard：无变更同步不得抢写锁也不得失效会话
+        let bob = must_ok(
+            viewer::get_viewer_contact_with_paths(&paths, &viewer, "wxid_synthetic_bob"),
+            "打开只读会话",
+        );
+        assert!(bob.is_some());
+        assert!(viewer.has_cached_session());
+
+        let held_reader = must_ok(viewer.acquire_read_guard(account_id), "模拟前台在途读请求");
+        let noop_sync = must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "无变更时两阶段同步不得抢写锁阻塞，应直接结束",
+        );
+        assert_eq!(noop_sync.total_found, 3);
+        assert_eq!(noop_sync.decrypted, 0);
+        assert_eq!(noop_sync.skipped, 3);
+        assert_eq!(noop_sync.wal_dbs_merged, 0);
+        assert_eq!(noop_sync.wal_frames_applied, 0);
+        assert_eq!(noop_sync.entries.len(), 3);
+        assert!(noop_sync.entries.iter().all(|e| e.skipped));
+        assert!(viewer.has_cached_session());
+        drop(held_reader);
+
+        // 3. 仅在 -wal 末尾追加新事务帧（源 .db 不动），验证概览识别与快路径提交
+        wal_ctx.append(
+            "tx2.sqlite",
+            &format!(
+                "INSERT INTO {msg_table}(local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content)
+                 VALUES
+                   (1, 1001, 1, 1700000100, 1, 1700000100, '初始归档关键词Alpha'),
+                   (2, 1002, 1, 1700000200, 1, 1700000200, '快路径新增消息FastPath77');"
+            ),
+        );
+
+        let overview_wal = must_ok(
+            get_sync_overview_with_paths(&paths, &viewer, &fts, None),
+            "追加 WAL 后获取概览",
+        );
+        let diff_wal = overview_wal
+            .diff_preview
+            .as_ref()
+            .unwrap_or_else(|| panic!("应存在 diff_preview"));
+        assert_eq!(diff_wal.pending_wal_dbs, 1);
+        assert_eq!(diff_wal.changed_dbs.len(), 1);
+        assert_eq!(diff_wal.changed_dbs[0].relative_path, "message/message_0.db");
+        assert_eq!(diff_wal.changed_dbs[0].reason, SyncDbChangeReason::WalModified);
+
+        let fast_sync = must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "WAL 快路径增量同步应成功",
+        );
+        assert_eq!(fast_sync.total_found, 3);
+        assert_eq!(fast_sync.decrypted, 1);
+        assert_eq!(fast_sync.skipped, 2);
+        assert_eq!(fast_sync.wal_dbs_merged, 1);
+        assert!(fast_sync.wal_frames_applied >= 1);
+        assert!(!viewer.has_cached_session());
+
+        let manifest_after_fast =
+            must_ok(DecryptManifest::load_or_default(&manifest_path), "读取快路径后 manifest");
+        let msg_entry_fast = manifest_after_fast
+            .entries
+            .get("message/message_0.db")
+            .unwrap_or_else(|| panic!("manifest 必须包含 message/message_0.db"));
+        assert!(msg_entry_fast.wal_committed_frames.unwrap_or(0) > first_committed_frames);
+
+        // 4. 新消息须同时在 FTS 检索与 Viewer 会话浏览中立即可见
+        let search_hit = must_ok(
+            fts::search_fts_messages_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &SearchFtsMessagesInput {
+                    account_id: None,
+                    query: "FastPath77".to_owned(),
+                    session_id: None,
+                    sender_query: None,
+                    kind: None,
+                    start_timestamp: None,
+                    end_timestamp: None,
+                    sort_by: FtsSortByDto::TimestampDesc,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            ),
+            "FTS 检索快路径新增消息",
+        );
+        assert_eq!(search_hit.total_hits, 1);
+
+        let msgs = must_ok(
+            viewer::get_session_messages_with_paths(
+                &paths,
+                &viewer,
+                &viewer::GetSessionMessagesInput {
+                    session_id: "wxid_synthetic_bob".to_owned(),
+                    before: None,
+                    limit: 10,
+                },
+            ),
+            "Viewer 浏览快路径修补后的会话消息",
+        );
+        assert!(
+            msgs.messages
+                .iter()
+                .any(|m| m.text.contains("FastPath77"))
+        );
+    }
+
+    #[test]
+    fn incremental_sync_recovers_pending_cfpatch_before_applying_new_wal() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let account_id = "wxid_synthetic_heal";
+        let (paths, workspace_dir, db_storage, _) =
+            setup_encrypted_chat_account(temp.path(), account_id, SYNTHETIC_HEX_A, TEST_SALT);
+        let viewer = ViewerState::default();
+        let fts = FtsState::default();
+
+        let wal_scratch = temp.path().join("heal_wal_scratch");
+        must_ok(fs::create_dir_all(&wal_scratch), "创建 WAL 构造目录");
+        let key = must_ok(KeyHex::from_passphrase_hex(SYNTHETIC_HEX_A), "解析测试密钥");
+        let msg_src = db_storage.join("message").join("message_0.db");
+        let msg_table = format!("Msg_{}", compute_md5_hex_for_test("wxid_synthetic_bob"));
+        let mut wal_ctx = PassphraseWalAppendCtx::init(
+            &wal_scratch,
+            key,
+            TEST_SALT,
+            (0x2222_1111, 0x4444_3333),
+            wal_path_for(&msg_src),
+            "tx1.sqlite",
+            &format!(
+                "INSERT INTO {msg_table}(local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content)
+                 VALUES (1, 1001, 1, 1700000100, 1, 1700000100, '初始归档关键词Alpha');"
+            ),
+        );
+
+        must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "首次同步",
+        );
+
+        // 先打开一次 ViewerSession 验证即使已有会话缓存，同步自愈仍会排空句柄并安全恢复
+        let _ = must_ok(
+            viewer::get_viewer_account_context_with_paths(&paths, &viewer),
+            "打开 ViewerSession",
+        );
+        assert!(viewer.has_cached_session());
+
+        let target_db_dir = workspace_dir.join("accounts").join(account_id).join("db");
+        let target_msg_db = target_db_dir.join("message").join("message_0.db");
+        let intact_bytes = must_ok(fs::read(&target_msg_db), "读取完好明文库");
+
+        // 模拟崩断现场：写好 .cfpatch 与残缺 .cfpatch.tmp 并破坏第 1 页，同时源 -wal 追加新消息
+        let patch_path = write_synthetic_cfpatch_page1(&target_msg_db, &intact_bytes);
+        let orphan_tmp = target_db_dir
+            .join("message")
+            .join(".message_0.db.888.cfpatch.tmp");
+        must_ok(fs::write(&orphan_tmp, b"partial-patch"), "写入残缺 .cfpatch.tmp");
+
+        let mut corrupted = intact_bytes;
+        corrupted[..SQLCIPHER4_PAGE_SIZE].fill(0xaa);
+        must_ok(fs::write(&target_msg_db, &corrupted), "破坏明文库第 1 页");
+
+        wal_ctx.append(
+            "tx2.sqlite",
+            &format!(
+                "INSERT INTO {msg_table}(local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content)
+                 VALUES
+                   (1, 1001, 1, 1700000100, 1, 1700000100, '初始归档关键词Alpha'),
+                   (2, 1002, 1, 1700000200, 1, 1700000200, '自愈后再同步Heal88');"
+            ),
+        );
+
+        let healed = must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "存在残余 .cfpatch 时增量同步应先自愈再应用新 WAL",
+        );
+        assert_eq!(healed.decrypted, 1);
+        assert_eq!(healed.skipped, 2);
+        assert!(!patch_path.exists());
+        assert!(!orphan_tmp.exists());
+        assert!(!has_any_temp_or_patch_files(&target_db_dir));
+
+        for keyword in ["Alpha", "Heal88"] {
+            let hit = must_ok(
+                fts::search_fts_messages_with_paths(
+                    &paths,
+                    &viewer,
+                    &fts,
+                    &SearchFtsMessagesInput {
+                        account_id: None,
+                        query: keyword.to_owned(),
+                        session_id: None,
+                        sender_query: None,
+                        kind: None,
+                        start_timestamp: None,
+                        end_timestamp: None,
+                        sort_by: FtsSortByDto::TimestampDesc,
+                        limit: Some(10),
+                        offset: Some(0),
+                    },
+                ),
+                "自愈同步后检索消息",
+            );
+            assert_eq!(hit.total_hits, 1, "关键词 {keyword} 应可检索");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn two_phase_sync_aborts_on_source_modified_during_prepare_without_touching_plaintext() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let account_id = "wxid_synthetic_race";
+        let (paths, workspace_dir, db_storage, _) =
+            setup_encrypted_chat_account(temp.path(), account_id, SYNTHETIC_HEX_A, TEST_SALT);
+        let viewer = ViewerState::default();
+        let fts = FtsState::default();
+
+        must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "首次同步",
+        );
+
+        let target_db_dir = workspace_dir.join("accounts").join(account_id).join("db");
+        let target_msg_db = target_db_dir.join("message").join("message_0.db");
+        let original_msg_bytes = must_ok(fs::read(&target_msg_db), "读取原有明文库");
+
+        // 构造一版合法 WAL 使锁外 prepare 进入 WalFastPatch 准备路径
+        let wal_scratch = temp.path().join("race_wal_scratch");
+        must_ok(fs::create_dir_all(&wal_scratch), "创建 WAL 构造目录");
+        let key = must_ok(KeyHex::from_passphrase_hex(SYNTHETIC_HEX_A), "解析测试密钥");
+        let msg_src = db_storage.join("message").join("message_0.db");
+        let msg_table = format!("Msg_{}", compute_md5_hex_for_test("wxid_synthetic_bob"));
+        let wal_frames = build_msg_wal_frames(
+            &wal_scratch,
+            "tx_race.sqlite",
+            &format!(
+                "INSERT INTO {msg_table}(local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content)
+                 VALUES
+                   (1, 1001, 1, 1700000100, 1, 1700000100, '初始归档关键词Alpha'),
+                   (2, 1002, 1, 1700000200, 1, 1700000200, '并发竞争测试Msg');"
+            ),
+        );
+        let wal_bytes_1 = must_ok(
+            build_encrypted_wal(
+                &key,
+                &TEST_SALT,
+                (0xaaaa_1111, 0xbbbb_2222),
+                1,
+                false,
+                &wal_frames,
+            ),
+            "生成第一组 WAL",
+        );
+        let wal_path = wal_path_for(&msg_src);
+        must_ok(fs::write(&wal_path, &wal_bytes_1), "写入源 -wal");
+
+        // 持有 FtsSearchGuard：同步线程在锁外 prepare 完成后进入 acquire_decrypt_guard 并阻塞在此
+        let search_guard = must_ok(fts.acquire_search_guard(account_id), "持住 FtsSearchGuard");
+        let paths_bg = paths.clone();
+        let viewer_bg = viewer.clone();
+        let fts_bg = fts.clone();
+        let sync_thread = thread::spawn(move || {
+            run_incremental_sync_with_paths(
+                &paths_bg,
+                &viewer_bg,
+                &fts_bg,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            )
+        });
+
+        // 确定性等待：直到 fts.acquire_search_guard 返回 ACCOUNT_BUSY（表明 prepare 已完成且同步线程正等待写锁）
+        let mut entered_decrypt_wait = false;
+        for _ in 0..500 {
+            if let Err(err) = fts.acquire_search_guard(account_id)
+                && err.code == "ACCOUNT_BUSY"
+            {
+                entered_decrypt_wait = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(entered_decrypt_wait, "同步线程应在锁外 prepare 后阻塞在 acquire_decrypt_guard");
+
+        // 在 prepare 与 commit 之间换盐并变更长度改写源 -wal，确保触发 SourceModifiedDuringDecrypt
+        let mut wal_bytes_resalt = must_ok(
+            build_encrypted_wal(
+                &key,
+                &TEST_SALT,
+                (0xcccc_3333, 0xdddd_4444),
+                2,
+                false,
+                &wal_frames,
+            ),
+            "生成换盐 WAL",
+        );
+        wal_bytes_resalt.extend_from_slice(&[0_u8; 64]);
+        must_ok(fs::write(&wal_path, &wal_bytes_resalt), "在提交前换盐改写源 -wal");
+        drop(search_guard);
+
+        let sync_err = must_err(
+            sync_thread
+                .join()
+                .unwrap_or_else(|err| panic!("同步线程 panic: {err:?}")),
+            "源 -wal 换盐变更必须触发 SourceModifiedDuringDecrypt",
+        );
+        assert_eq!(sync_err.code, "CRYPTO_ERROR");
+        assert!(!has_any_temp_or_patch_files(&target_db_dir));
+        assert_eq!(
+            must_ok(fs::read(&target_msg_db), "失败后原有明文库字节不得改变"),
+            original_msg_bytes
+        );
+
+        let search_after = must_ok(
+            fts::search_fts_messages_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &SearchFtsMessagesInput {
+                    account_id: None,
+                    query: "Alpha".to_owned(),
+                    session_id: None,
+                    sender_query: None,
+                    kind: None,
+                    start_timestamp: None,
+                    end_timestamp: None,
+                    sort_by: FtsSortByDto::TimestampDesc,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            ),
+            "失败后原有 FTS 索引必须继续可用",
+        );
+        assert_eq!(search_after.total_hits, 1);
+    }
+
+    #[test]
+    fn force_full_decrypt_true_redecrypts_all_and_respects_exclusive_lock_order() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let account_id = "wxid_synthetic_force";
+        let (paths, _workspace_dir, _db_storage, _) =
+            setup_encrypted_chat_account(temp.path(), account_id, SYNTHETIC_HEX_A, TEST_SALT);
+        let viewer = ViewerState::default();
+        let fts = FtsState::default();
+
+        must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput::default(),
+                None,
+                None,
+            ),
+            "首次同步",
+        );
+
+        let _ = must_ok(
+            viewer::get_viewer_account_context_with_paths(&paths, &viewer),
+            "建立 ViewerSession",
+        );
+        assert!(viewer.has_cached_session());
+
+        let (idx_guard, _cancel) = must_ok(fts.begin_indexing(account_id), "占住 FtsIndexGuard");
+        let busy_err = must_err(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput {
+                    account_id: None,
+                    force_full_decrypt: true,
+                    update_fts: true,
+                    rebuild_fts: false,
+                },
+                None,
+                None,
+            ),
+            "force_full_decrypt=true 在索引进行中仍须返回 ACCOUNT_BUSY",
+        );
+        assert_eq!(busy_err.code, "ACCOUNT_BUSY");
+        drop(idx_guard);
+
+        let full = must_ok(
+            run_incremental_sync_with_paths(
+                &paths,
+                &viewer,
+                &fts,
+                &RunIncrementalSyncInput {
+                    account_id: None,
+                    force_full_decrypt: true,
+                    update_fts: true,
+                    rebuild_fts: false,
+                },
+                None,
+                None,
+            ),
+            "force_full_decrypt=true 应强制全量重解全部库",
+        );
+        assert_eq!(full.total_found, 3);
+        assert_eq!(full.decrypted, 3);
+        assert_eq!(full.skipped, 0);
+        assert!(!viewer.has_cached_session());
     }
 }

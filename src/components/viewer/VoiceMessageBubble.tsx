@@ -298,8 +298,16 @@ export function VoiceMessageBubble({
       )}
 
       {hasError && voiceState.errorMessage && (
-        <div className="max-w-72 text-[11px] text-destructive">
-          {voiceState.errorMessage}
+        <div className="flex max-w-72 flex-wrap items-center gap-2 text-[11px] text-destructive">
+          <span>{voiceState.errorMessage}</span>
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => onToggleVoice(message)}
+            className="inline-flex cursor-pointer items-center rounded border border-destructive/35 px-1.5 py-0.5 text-[10px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+          >
+            点击重试
+          </button>
         </div>
       )}
     </div>

@@ -20,6 +20,10 @@ const BOOTSTRAP_FILE_NAME: &str = "bootstrap.json";
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
 
+const fn default_true() -> bool {
+    true
+}
+
 /// 界面主题偏好。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,6 +99,8 @@ pub struct GlobalConfig {
     pub ui_density: DensityPreference,
     #[serde(default)]
     pub ffmpeg_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub live_sync_enabled: bool,
 }
 
 impl Default for GlobalConfig {
@@ -114,6 +120,7 @@ impl Default for GlobalConfig {
             ui_radius: RadiusPreference::Auto,
             ui_density: DensityPreference::Default,
             ffmpeg_path: None,
+            live_sync_enabled: true,
         }
     }
 }
@@ -259,6 +266,7 @@ fn load_global_config_with_paths_locked(paths: &ConfigPaths) -> Result<GlobalCon
         ui_radius: RadiusPreference::Auto,
         ui_density: DensityPreference::Default,
         ffmpeg_path: None,
+        live_sync_enabled: true,
     };
     save_global_config_with_paths_locked(paths, initial)
 }
@@ -290,6 +298,19 @@ pub(crate) fn update_active_account_id_with_paths(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cfg = load_global_config_with_paths_locked(paths)?;
     cfg.active_account_id = account_id;
+    save_global_config_with_paths_locked(paths, cfg)
+}
+
+/// 在模块级配置写锁内原子读改写 `GlobalConfig.live_sync_enabled`，避免与并发设置保存互相覆写。
+pub(crate) fn update_live_sync_enabled_with_paths(
+    paths: &ConfigPaths,
+    enabled: bool,
+) -> Result<GlobalConfig, String> {
+    let _io_guard = CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cfg = load_global_config_with_paths_locked(paths)?;
+    cfg.live_sync_enabled = enabled;
     save_global_config_with_paths_locked(paths, cfg)
 }
 
@@ -652,6 +673,7 @@ mod tests {
         assert_eq!(loaded.theme, ThemePreference::Light);
         assert_eq!(loaded.theme_preset, ThemePreset::Warm);
         assert_eq!(loaded.ffmpeg_path, None);
+        assert!(loaded.live_sync_enabled);
 
         assert!(paths.default_workspace_dir.join("config.json").is_file());
         assert!(paths.bootstrap_file().is_file());
@@ -676,6 +698,7 @@ mod tests {
             ui_radius: RadiusPreference::Lg,
             ui_density: DensityPreference::Compact,
             ffmpeg_path: Some(format!(" {} ", ffmpeg_bin.display())),
+            live_sync_enabled: false,
         };
 
         let saved = must_ok(save_global_config_with_paths(&paths, updated), "save config");
@@ -691,6 +714,7 @@ mod tests {
             saved.ffmpeg_path.as_deref(),
             Some(ffmpeg_bin.to_string_lossy().as_ref())
         );
+        assert!(!saved.live_sync_enabled);
 
         let reloaded = must_ok(load_global_config_with_paths(&paths), "reload config");
         assert_eq!(reloaded, saved);
@@ -808,6 +832,7 @@ mod tests {
         assert!(!loaded.update_check_enabled);
         assert_eq!(loaded.active_account_id, None);
         assert_eq!(loaded.proxy_url, None);
+        assert!(loaded.live_sync_enabled);
     }
 
     #[test]
@@ -1045,5 +1070,62 @@ mod tests {
         );
         assert_eq!(created.active_account_id.as_deref(), Some("wxid_fresh_01"));
         assert!(fresh_paths.default_workspace_dir.join("config.json").is_file());
+    }
+
+    #[test]
+    fn legacy_config_missing_live_sync_enabled_defaults_to_true_and_roundtrips_false() {
+        let temp = must_ok(TempDir::new(), "create temp dir");
+        let paths = test_paths(&temp);
+        must_ok(
+            fs::create_dir_all(&paths.default_workspace_dir),
+            "mkdir workspace",
+        );
+
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "workspace_dir": paths.default_workspace_dir.to_string_lossy(),
+            "active_account_id": "wxid_synthetic_live_cfg",
+            "update_check_enabled": false,
+            "proxy_url": null,
+            "theme": "light",
+            "theme_preset": "warm",
+            "font_family": "auto",
+            "ui_radius": "auto",
+            "ui_density": "default",
+            "ffmpeg_path": null
+        });
+        must_ok(
+            fs::write(
+                paths.default_workspace_dir.join("config.json"),
+                legacy_json.to_string(),
+            ),
+            "write legacy config without live_sync_enabled",
+        );
+
+        let loaded = must_ok(load_global_config_with_paths(&paths), "load legacy config");
+        assert!(loaded.live_sync_enabled);
+        assert_eq!(
+            loaded.active_account_id.as_deref(),
+            Some("wxid_synthetic_live_cfg")
+        );
+
+        let toggled_off = must_ok(
+            update_live_sync_enabled_with_paths(&paths, false),
+            "persist live_sync_enabled=false",
+        );
+        assert!(!toggled_off.live_sync_enabled);
+        assert_eq!(
+            toggled_off.active_account_id.as_deref(),
+            Some("wxid_synthetic_live_cfg")
+        );
+
+        let reloaded = must_ok(load_global_config_with_paths(&paths), "reload config");
+        assert!(!reloaded.live_sync_enabled);
+
+        let toggled_on = must_ok(
+            update_live_sync_enabled_with_paths(&paths, true),
+            "persist live_sync_enabled=true",
+        );
+        assert!(toggled_on.live_sync_enabled);
     }
 }

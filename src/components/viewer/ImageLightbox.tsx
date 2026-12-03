@@ -60,6 +60,9 @@ export function ImageLightbox({
   }, [items, activeId]);
 
   const currentItem = activeIndex >= 0 ? items[activeIndex] : null;
+  const currentItemId = currentItem?.id ?? null;
+  const currentItemRef = useRef<LightboxMediaItem | null>(currentItem);
+  currentItemRef.current = currentItem;
 
   const [loading, setLoading] = useState(false);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -118,7 +121,8 @@ export function ImageLightbox({
   }, [activeIndex, items, onSelectId]);
 
   useEffect(() => {
-    if (!currentItem) {
+    const itemSnapshot = currentItemRef.current;
+    if (!currentItemId || !itemSnapshot) {
       return;
     }
     resetTransform();
@@ -133,13 +137,13 @@ export function ImageLightbox({
     let cancelled = false;
     void mediaLoader
       .loadImageUrl({
-        md5: currentItem.md5,
-        localFileStem: currentItem.localFileStem,
-        thumbMd5: currentItem.thumbMd5,
-        recordDataId: currentItem.recordDataId,
-        timestamp: currentItem.timestamp,
-        sessionId: currentItem.sessionId,
-        kind: currentItem.kind,
+        md5: itemSnapshot.md5,
+        localFileStem: itemSnapshot.localFileStem,
+        thumbMd5: itemSnapshot.thumbMd5,
+        recordDataId: itemSnapshot.recordDataId,
+        timestamp: itemSnapshot.timestamp,
+        sessionId: itemSnapshot.sessionId,
+        kind: itemSnapshot.kind,
         variant: "original",
         isStale: () => cancelled,
       })
@@ -173,7 +177,7 @@ export function ImageLightbox({
     return () => {
       cancelled = true;
     };
-  }, [currentItem, mediaLoader, onAccountBusy, resetTransform]);
+  }, [currentItemId, mediaLoader, onAccountBusy, resetTransform]);
 
   useEffect(() => {
     if (!poolKey || !imageUrl) {

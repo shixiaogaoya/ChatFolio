@@ -1,6 +1,8 @@
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
+  BellRing,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,11 +14,13 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
+  Radio,
   RefreshCw,
   RotateCw,
   Search,
   ShieldAlert,
   Trash2,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -41,20 +45,30 @@ import {
   type CleanMediaCacheInput,
   cleanMediaCache,
   type FtsSyncSummaryDto,
+  getLiveSyncStatus,
   getMediaCacheStats,
   getSyncOverview,
   type IncrementalSyncReportDto,
+  isDesktopHost,
+  type LiveSyncStateKind,
+  type LiveSyncStatusDto,
+  type LiveSyncUpdatedEventDto,
   type MediaCacheCleanReportDto,
   type MediaCacheCleanScope,
   type MediaCacheStatsDto,
+  onLiveSyncStatus,
+  onLiveSyncUpdated,
   onSyncProgress,
   parseAppError,
   runIncrementalSync,
+  setLiveSyncEnabled,
+  simulateSyntheticLiveMessage,
   type SyncDiffReason,
   type SyncOverviewDto,
   type SyncProgressDto,
   type SyncProgressStage,
   syncFtsIndex,
+  triggerLiveSyncNow,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
@@ -72,6 +86,28 @@ const SYNC_STAGES: { stage: SyncProgressStage; label: string }[] = [
   { stage: "updating_fts", label: "联动全文索引" },
   { stage: "completed", label: "同步完成" },
 ];
+
+const LIVE_SYNC_STATE_META: Record<
+  LiveSyncStateKind,
+  {
+    label: string;
+    variant:
+      | "default"
+      | "secondary"
+      | "outline"
+      | "success"
+      | "warning"
+      | "destructive";
+  }
+> = {
+  watching: { label: "实时监听中", variant: "success" },
+  syncing: { label: "正在同步", variant: "default" },
+  paused: { label: "已暂停", variant: "secondary" },
+  unsupported_source: { label: "不支持自动监听", variant: "outline" },
+  source_unavailable: { label: "源目录不可用", variant: "warning" },
+  needs_rescan: { label: "需重扫分片密钥", variant: "warning" },
+  error: { label: "同步异常", variant: "destructive" },
+};
 
 const DIFF_REASON_META: Record<
   SyncDiffReason,
@@ -135,10 +171,20 @@ export function SyncManagerWorkspace({
 }: SyncManagerWorkspaceProps) {
   const accountSeqRef = useRef(0);
   const cleanMenuRef = useRef<HTMLDivElement | null>(null);
+  const desktopHost = isDesktopHost();
 
   const [overview, setOverview] = useState<SyncOverviewDto | null>(null);
   const [loading, setLoading] = useState(false);
   const [overviewError, setOverviewError] = useState<AppError | null>(null);
+
+  const [liveStatus, setLiveStatus] = useState<LiveSyncStatusDto | null>(null);
+  const [liveStatusLoading, setLiveStatusLoading] = useState(false);
+  const [isTogglingLiveSync, setIsTogglingLiveSync] = useState(false);
+  const [isTriggeringLiveSync, setIsTriggeringLiveSync] = useState(false);
+  const [isSimulatingLiveMsg, setIsSimulatingLiveMsg] = useState(false);
+  const [liveSyncError, setLiveSyncError] = useState<AppError | null>(null);
+  const [lastLiveEvent, setLastLiveEvent] =
+    useState<LiveSyncUpdatedEventDto | null>(null);
 
   const [updateFts, setUpdateFts] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -199,31 +245,68 @@ export function SyncManagerWorkspace({
     };
   }, [showCleanMenu]);
 
-  const loadOverview = useCallback(async () => {
-    const capturedSeq = accountSeqRef.current;
-    setLoading(true);
-    setOverviewError(null);
+  const loadOverview = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      const capturedSeq = accountSeqRef.current;
+      if (!options.silent) {
+        setLoading(true);
+        setOverviewError(null);
+      }
 
+      if (!activeAccountId) {
+        setOverview(null);
+        if (!options.silent) {
+          setLoading(false);
+        }
+        return;
+      }
+
+      try {
+        const next = await getSyncOverview(activeAccountId);
+        if (capturedSeq !== accountSeqRef.current) {
+          return;
+        }
+        setOverview(next);
+        setOverviewError(null);
+      } catch (err) {
+        if (capturedSeq !== accountSeqRef.current) {
+          return;
+        }
+        if (!options.silent) {
+          setOverviewError(parseAppError(err));
+        }
+      } finally {
+        if (capturedSeq === accountSeqRef.current && !options.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [activeAccountId],
+  );
+
+  const loadLiveSyncStatus = useCallback(async () => {
+    const capturedSeq = accountSeqRef.current;
     if (!activeAccountId) {
-      setOverview(null);
-      setLoading(false);
+      setLiveStatus(null);
+      setLiveStatusLoading(false);
       return;
     }
-
+    setLiveStatusLoading(true);
     try {
-      const next = await getSyncOverview(activeAccountId);
+      const status = await getLiveSyncStatus();
       if (capturedSeq !== accountSeqRef.current) {
         return;
       }
-      setOverview(next);
+      if (!status.account_id || status.account_id === activeAccountId) {
+        setLiveStatus(status);
+      }
     } catch (err) {
-      if (capturedSeq !== accountSeqRef.current) {
-        return;
+      if (capturedSeq === accountSeqRef.current) {
+        setLiveSyncError(parseAppError(err));
       }
-      setOverviewError(parseAppError(err));
     } finally {
       if (capturedSeq === accountSeqRef.current) {
-        setLoading(false);
+        setLiveStatusLoading(false);
       }
     }
   }, [activeAccountId]);
@@ -232,6 +315,9 @@ export function SyncManagerWorkspace({
     accountSeqRef.current += 1;
     setOverview(null);
     setOverviewError(null);
+    setLiveStatus(null);
+    setLiveSyncError(null);
+    setLastLiveEvent(null);
     setSyncProgress(null);
     setLastSyncReport(null);
     setSyncError(null);
@@ -244,13 +330,19 @@ export function SyncManagerWorkspace({
     setIsFtsSyncing(false);
     setIsDryRunning(false);
     setIsCleaning(false);
+    setIsTogglingLiveSync(false);
+    setIsTriggeringLiveSync(false);
+    setIsSimulatingLiveMsg(false);
 
     void loadOverview();
-  }, [activeAccountId, loadOverview]);
+    void loadLiveSyncStatus();
+  }, [activeAccountId, loadOverview, loadLiveSyncStatus]);
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | null = null;
+    let unlistenProgress: (() => void) | null = null;
+    let unlistenLiveStatus: (() => void) | null = null;
+    let unlistenLiveUpdated: (() => void) | null = null;
 
     void onSyncProgress((progress) => {
       if (!active) {
@@ -265,15 +357,120 @@ export function SyncManagerWorkspace({
       if (!active) {
         fn();
       } else {
-        unlisten = fn;
+        unlistenProgress = fn;
+      }
+    });
+
+    void onLiveSyncStatus((status) => {
+      if (!active) {
+        return;
+      }
+      if (activeAccountId && status.account_id && status.account_id !== activeAccountId) {
+        return;
+      }
+      setLiveStatus(status);
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlistenLiveStatus = fn;
+      }
+    });
+
+    void onLiveSyncUpdated((event) => {
+      if (!active) {
+        return;
+      }
+      if (!activeAccountId || event.account_id !== activeAccountId) {
+        return;
+      }
+      setLastLiveEvent(event);
+      setLiveSyncError(null);
+      void loadOverview({ silent: true });
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlistenLiveUpdated = fn;
       }
     });
 
     return () => {
       active = false;
-      unlisten?.();
+      unlistenProgress?.();
+      unlistenLiveStatus?.();
+      unlistenLiveUpdated?.();
     };
-  }, [activeAccountId, overview?.account_id]);
+  }, [activeAccountId, overview?.account_id, loadOverview]);
+
+  const handleToggleLiveSync = async (nextEnabled: boolean) => {
+    if (!activeAccountId || isTogglingLiveSync) {
+      return;
+    }
+    const capturedSeq = accountSeqRef.current;
+    setIsTogglingLiveSync(true);
+    setLiveSyncError(null);
+    try {
+      const updated = await setLiveSyncEnabled(nextEnabled);
+      if (capturedSeq !== accountSeqRef.current) {
+        return;
+      }
+      setLiveStatus(updated);
+    } catch (err) {
+      if (capturedSeq === accountSeqRef.current) {
+        setLiveSyncError(parseAppError(err));
+      }
+    } finally {
+      if (capturedSeq === accountSeqRef.current) {
+        setIsTogglingLiveSync(false);
+      }
+    }
+  };
+
+  const handleTriggerLiveSyncNow = async () => {
+    if (!activeAccountId || isTriggeringLiveSync) {
+      return;
+    }
+    const capturedSeq = accountSeqRef.current;
+    setIsTriggeringLiveSync(true);
+    setLiveSyncError(null);
+    try {
+      const updated = await triggerLiveSyncNow();
+      if (capturedSeq !== accountSeqRef.current) {
+        return;
+      }
+      setLiveStatus(updated);
+      void loadOverview({ silent: true });
+    } catch (err) {
+      if (capturedSeq === accountSeqRef.current) {
+        setLiveSyncError(parseAppError(err));
+      }
+    } finally {
+      if (capturedSeq === accountSeqRef.current) {
+        setIsTriggeringLiveSync(false);
+      }
+    }
+  };
+
+  const handleSimulateLiveMessage = async () => {
+    if (desktopHost || isSimulatingLiveMsg) {
+      return;
+    }
+    const capturedSeq = accountSeqRef.current;
+    setIsSimulatingLiveMsg(true);
+    setLiveSyncError(null);
+    try {
+      await simulateSyntheticLiveMessage(null);
+    } catch (err) {
+      if (capturedSeq === accountSeqRef.current) {
+        setLiveSyncError(parseAppError(err));
+      }
+    } finally {
+      if (capturedSeq === accountSeqRef.current) {
+        setIsSimulatingLiveMsg(false);
+      }
+    }
+  };
 
   const handleRunIncrementalSync = async () => {
     if (!activeAccountId || !overview?.source_available) {
@@ -468,12 +665,12 @@ export function SyncManagerWorkspace({
           </div>
           <CardDescription>
             {overviewError?.message ||
-              "日常增量同步与媒体缓存治理需要在「引导与账号」中先绑定密钥保险库（vault.dpapi）并完成首次并行解密。"}
+              "实时同步管理与媒体缓存治理需要在「引导与账号」中先绑定密钥保险库（vault.dpapi）并完成首次并行解密。"}
           </CardDescription>
         </CardHeader>
         <CardContent className="text-xs text-muted-foreground">
           {overviewError?.hint ||
-            "完成首次解密后，此处可只读预览源 db_storage 变更与待合并 -wal 帧，一键增量更新本地副本与全文索引，并按分类安全清理 media-cache/。"}
+            "完成首次解密后，本机账号默认开启自动实时只读监听并即时合并 -wal 增量帧，也可手动执行全库同步与安全清理 media-cache/。"}
         </CardContent>
         <CardFooter className="justify-between border-t pt-4">
           <Button
@@ -534,6 +731,22 @@ export function SyncManagerWorkspace({
   const activeStageOrder = syncProgress
     ? getStageOrder(syncProgress.stage)
     : -1;
+  const liveStateMeta = liveStatus
+    ? LIVE_SYNC_STATE_META[liveStatus.state]
+    : null;
+  const latestSyncedUnix =
+    Math.max(
+      liveStatus?.last_synced_unix ?? 0,
+      overview?.last_synced_unix ?? 0,
+    ) || null;
+  const canTriggerLiveCheck =
+    Boolean(activeAccountId) &&
+    !loading &&
+    !isSyncing &&
+    !isTriggeringLiveSync &&
+    liveStatus?.state !== "paused" &&
+    liveStatus?.state !== "unsupported_source" &&
+    liveStatus?.state !== "source_unavailable";
 
   return (
     <div className="space-y-6">
@@ -559,26 +772,87 @@ export function SyncManagerWorkspace({
         </div>
       )}
 
-      {/* 顶部账号概览与一键增量刷新区 */}
+      {/* 顶部实时同步总控卡 */}
       <Card>
         <CardHeader className="pb-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div
               className="flex flex-wrap items-center gap-2.5"
               title={overview?.db_storage_dir || undefined}
             >
               <Database className="h-4.5 w-4.5 text-primary" />
-              <CardTitle>增量同步</CardTitle>
+              <CardTitle>同步管理</CardTitle>
+              {liveStateMeta && (
+                <Badge
+                  variant={liveStateMeta.variant}
+                  className="gap-1.5 font-sans tabular-nums"
+                >
+                  {liveStatus?.state === "syncing" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Radio className="h-3 w-3" />
+                  )}
+                  <span>{liveStateMeta.label}</span>
+                </Badge>
+              )}
               {overview && (
-                <Badge variant={sourceAvailable ? "success" : "warning"}>
+                <Badge
+                  variant={sourceAvailable ? "success" : "warning"}
+                  className="font-sans"
+                >
                   {sourceAvailable ? "源目录在线" : "源目录不可用"}
+                </Badge>
+              )}
+              {liveStatus?.fts_pending && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 font-sans text-[11px] tabular-nums"
+                >
+                  <Activity className="h-3 w-3 text-primary" />
+                  <span>索引追平中</span>
                 </Badge>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-2 rounded-lg border bg-background/70 px-2.5 py-1 font-sans text-xs">
+                <Switch
+                  aria-label="自动实时同步"
+                  checked={liveStatus?.enabled ?? true}
+                  disabled={
+                    liveStatusLoading || isTogglingLiveSync || !liveStatus
+                  }
+                  onCheckedChange={(checked) =>
+                    void handleToggleLiveSync(checked)
+                  }
+                />
+                <span className="font-medium text-foreground">
+                  {liveStatus?.enabled === false ? "已暂停实时同步" : "自动实时同步"}
+                </span>
+              </div>
+
               <Button
                 type="button"
+                size="sm"
+                disabled={!canTriggerLiveCheck}
+                onClick={() => void handleTriggerLiveSyncNow()}
+                title={
+                  liveStatus?.state === "paused"
+                    ? "实时同步已暂停，请先开启自动实时同步或点击「立即全库同步」"
+                    : "立即执行一次单飞增量检测与 WAL 快路径同步"
+                }
+              >
+                {isTriggeringLiveSync ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Zap className="h-3.5 w-3.5" />
+                )}
+                <span>{isTriggeringLiveSync ? "检测中..." : "立即检测"}</span>
+              </Button>
+
+              <Button
+                type="button"
+                variant="outline"
                 size="sm"
                 disabled={
                   loading ||
@@ -594,7 +868,7 @@ export function SyncManagerWorkspace({
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
-                <span>{isSyncing ? "同步中..." : "增量同步"}</span>
+                <span>{isSyncing ? "全库同步中..." : "立即全库同步"}</span>
               </Button>
 
               <Button
@@ -614,13 +888,42 @@ export function SyncManagerWorkspace({
                 <span>更新索引</span>
               </Button>
 
+              {!desktopHost && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={
+                    isSimulatingLiveMsg ||
+                    isSyncing ||
+                    liveStatus?.enabled === false
+                  }
+                  onClick={() => void handleSimulateLiveMessage()}
+                  title={
+                    liveStatus?.enabled === false
+                      ? "请先恢复自动实时同步后再模拟新消息"
+                      : "使用 wxid_synthetic_* 数据触发模拟收到新消息事件"
+                  }
+                >
+                  {isSimulatingLiveMsg ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <BellRing className="h-3.5 w-3.5" />
+                  )}
+                  <span>模拟收到新消息</span>
+                </Button>
+              )}
+
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
                 className="h-8 w-8"
                 disabled={loading || isSyncing}
-                onClick={() => void loadOverview()}
+                onClick={() => {
+                  void loadOverview();
+                  void loadLiveSyncStatus();
+                }}
                 title="刷新状态"
                 aria-label="刷新状态"
               >
@@ -633,13 +936,117 @@ export function SyncManagerWorkspace({
         </CardHeader>
 
         <CardContent className="space-y-4">
+          {/* 实时同步状态摘要与分片缺失/异常诊断 */}
+          {liveStatus && (
+            <div className="rounded-lg border bg-background/50 px-4 py-3 font-sans text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  {liveStatus.status_message}
+                </span>
+                <div className="flex flex-wrap items-center gap-3 text-muted-foreground tabular-nums">
+                  <span>
+                    最近变更：
+                    {liveStatus.last_change_detected_unix
+                      ? formatMessageTime(liveStatus.last_change_detected_unix)
+                      : "暂无"}
+                  </span>
+                  <span>
+                    快路径 {liveStatus.last_fast_patched_count} 库 · 全解{" "}
+                    {liveStatus.last_full_decrypted_count} 库
+                  </span>
+                </div>
+              </div>
+
+              {(liveStatus.state === "needs_rescan" ||
+                liveStatus.missing_key_dbs.length > 0) && (
+                <div className="flex flex-col gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        检测到新数据库分片缺少解密密钥（其余已知分片仍照常实时更新）
+                      </span>
+                    </div>
+                    {liveStatus.missing_key_dbs.length > 0 && (
+                      <div className="font-mono text-[11px] opacity-90 break-all">
+                        缺失密钥分片：{liveStatus.missing_key_dbs.join("、")}
+                      </div>
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0 border-amber-500/50 bg-background/80 text-xs"
+                    onClick={onNavigateToWizard}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>前往向导重扫密钥</span>
+                  </Button>
+                </div>
+              )}
+
+              {(liveStatus.state === "error" || liveStatus.last_error_message) && (
+                <div className="flex items-start gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-destructive">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div className="space-y-0.5">
+                    <div className="font-medium">
+                      {liveStatus.last_error_code
+                        ? `[${liveStatus.last_error_code}] `
+                        : ""}
+                      {liveStatus.last_error_message || "实时监听出现异常"}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {liveStatus.state === "unsupported_source" && (
+                <div className="text-[11px] text-muted-foreground">
+                  离线备份目录或明文直导账号不启动后台文件监听，可使用右上角「立即全库同步」按需手动刷新。
+                </div>
+              )}
+            </div>
+          )}
+
+          {liveSyncError && (
+            <div className="flex items-start gap-2.5 rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-0.5">
+                <div className="font-medium">
+                  [{liveSyncError.code}] {liveSyncError.message}
+                </div>
+                {liveSyncError.hint && (
+                  <div className="opacity-90">{liveSyncError.hint}</div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {lastLiveEvent && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2 font-sans text-xs text-emerald-800 dark:text-emerald-200 tabular-nums">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  最近自动同步：变更 {lastLiveEvent.changed_dbs.length} 个库（快路径{" "}
+                  {lastLiveEvent.fast_patched_count} / 全解{" "}
+                  {lastLiveEvent.full_decrypted_count} · WAL{" "}
+                  {lastLiveEvent.wal_frames_applied} 帧）
+                  {lastLiveEvent.fts_scheduled ? " · 已排期延迟追平 FTS" : ""}
+                </span>
+              </div>
+              <span className="text-[11px] opacity-80">
+                {formatMessageTime(lastLiveEvent.synced_at_unix)}
+              </span>
+            </div>
+          )}
+
           {/* 4 格状态摘要 */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border bg-background/60 p-4">
               <div className="text-xs text-muted-foreground">最近同步</div>
-              <div className="mt-1.5 truncate font-mono text-base font-semibold tabular-nums">
-                {overview?.last_synced_unix
-                  ? formatMessageTime(overview.last_synced_unix)
+              <div className="mt-1.5 truncate font-sans text-base font-semibold tabular-nums">
+                {latestSyncedUnix
+                  ? formatMessageTime(latestSyncedUnix)
                   : "暂无记录"}
               </div>
             </div>

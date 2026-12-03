@@ -6,6 +6,7 @@ import {
   Layers,
   Loader2,
   Quote as QuoteIcon,
+  RotateCw,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -37,6 +38,7 @@ import { cn } from "@/lib/utils";
 export interface MessageBubbleProps {
   message: ViewerMessageDto;
   isGroupSession: boolean;
+  isLiveArrived?: boolean;
   mediaLoader: ViewerMediaLoader;
   avatarPool: BlobUrlPool;
   missingAvatars: Set<string>;
@@ -133,12 +135,14 @@ function ForwardedInlineThumb({
 
 function LazyImageOrEmojiBody({
   message,
+  isLiveArrived = false,
   mediaLoader,
   onOpenDetail,
   onOpenLightboxItem,
   onAccountBusy,
 }: {
   message: ViewerMessageDto;
+  isLiveArrived?: boolean;
   mediaLoader: ViewerMediaLoader;
   onOpenDetail: (message: ViewerMessageDto, mode: DetailModalMode) => void;
   onOpenLightboxItem?: (itemId: string) => void;
@@ -150,11 +154,16 @@ function LazyImageOrEmojiBody({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [autoRetrying, setAutoRetrying] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [poolKey, setPoolKey] = useState<string | null>(null);
   const [resolved, setResolved] = useState<ResolvedMediaDto | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [imageLoadFailed, setImageLoadFailed] = useState(false);
+
+  const autoRetriedRef = useRef(false);
+  const forceRefreshNextRef = useRef(false);
 
   const md5 = isImageOrEmoji ? content.md5 : null;
   const localFileStem =
@@ -165,11 +174,15 @@ function LazyImageOrEmojiBody({
   useEffect(() => {
     setInView(false);
     setLoading(false);
+    setAutoRetrying(false);
+    setRetrySeq(0);
     setImageUrl(null);
     setPoolKey(null);
     setResolved(null);
     setErrorMsg(null);
     setImageLoadFailed(false);
+    autoRetriedRef.current = false;
+    forceRefreshNextRef.current = false;
   }, [message.shard, message.local_id, message.server_id, md5, localFileStem]);
 
   useEffect(() => {
@@ -204,8 +217,29 @@ function LazyImageOrEmojiBody({
       return;
     }
     let cancelled = false;
+    let retryTimer: number | null = null;
+    const useForceRefresh = forceRefreshNextRef.current;
+    forceRefreshNextRef.current = false;
+
     setLoading(true);
+    setAutoRetrying(false);
     setErrorMsg(null);
+
+    const scheduleAutoRetryOnce = () => {
+      if (!isLiveArrived || autoRetriedRef.current || cancelled) {
+        return false;
+      }
+      autoRetriedRef.current = true;
+      setAutoRetrying(true);
+      retryTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          forceRefreshNextRef.current = true;
+          setAutoRetrying(false);
+          setRetrySeq((seq) => seq + 1);
+        }
+      }, 700);
+      return true;
+    };
 
     void mediaLoader
       .loadImageUrl({
@@ -215,6 +249,7 @@ function LazyImageOrEmojiBody({
         sessionId: message.session_id,
         kind,
         variant: "thumb",
+        forceRefresh: useForceRefresh,
         isStale: () => cancelled,
       })
       .then((res) => {
@@ -225,6 +260,13 @@ function LazyImageOrEmojiBody({
         setPoolKey(res.poolKey);
         setImageLoadFailed(false);
         setImageUrl(res.url);
+
+        if (
+          !res.url &&
+          (res.resolved.status === "not_found" || !res.resolved.cache_key)
+        ) {
+          scheduleAutoRetryOnce();
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) {
@@ -233,6 +275,9 @@ function LazyImageOrEmojiBody({
         const parsed = parseAppError(err);
         if (parsed.code === "ACCOUNT_BUSY") {
           onAccountBusy?.(parsed);
+        }
+        if (parsed.code === "MEDIA_NOT_FOUND" && scheduleAutoRetryOnce()) {
+          return;
         }
         setErrorMsg(`[${parsed.code}] ${parsed.message}`);
       })
@@ -244,6 +289,9 @@ function LazyImageOrEmojiBody({
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
     };
   }, [
     isImageOrEmoji,
@@ -257,7 +305,19 @@ function LazyImageOrEmojiBody({
     message.session_id,
     mediaLoader,
     onAccountBusy,
+    isLiveArrived,
+    retrySeq,
   ]);
+
+  const handleManualRetry = () => {
+    if (loading || autoRetrying || !hasMediaKey) {
+      return;
+    }
+    forceRefreshNextRef.current = true;
+    setImageLoadFailed(false);
+    setErrorMsg(null);
+    setRetrySeq((seq) => seq + 1);
+  };
 
   useEffect(() => {
     if (!poolKey || !imageUrl) {
@@ -278,12 +338,14 @@ function LazyImageOrEmojiBody({
     const isFallbackThumbnail =
       hasDecodedImage && resolved?.status === "fallback_thumbnail";
     const emojiMissing =
-      !hasMediaKey ||
-      !md5 ||
-      resolved?.status === "not_found" ||
-      (!loading && resolved !== null && !imageUrl) ||
-      Boolean(errorMsg) ||
-      imageLoadFailed;
+      !loading &&
+      !autoRetrying &&
+      (!hasMediaKey ||
+        !md5 ||
+        resolved?.status === "not_found" ||
+        (resolved !== null && !imageUrl) ||
+        Boolean(errorMsg) ||
+        imageLoadFailed);
 
     if (emojiMissing) {
       const fallbackReason = imageLoadFailed
@@ -292,13 +354,23 @@ function LazyImageOrEmojiBody({
           resolved?.fallback_reason ||
           (!hasMediaKey ? "缺少表情索引" : undefined);
       return (
-        <div ref={containerRef}>
+        <div ref={containerRef} className="space-y-1">
           <MessageCardView
             content={content}
             isSelf={message.is_self}
             fallbackReason={fallbackReason}
             onAccountBusy={onAccountBusy}
           />
+          {hasMediaKey && md5 && (
+            <button
+              type="button"
+              onClick={handleManualRetry}
+              className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent"
+            >
+              <RotateCw className="h-3 w-3" />
+              <span>重试加载表情</span>
+            </button>
+          )}
         </div>
       );
     }
@@ -349,7 +421,7 @@ function LazyImageOrEmojiBody({
           ) : (
             <div className="flex flex-col items-center gap-1 text-[11px] text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>加载表情</span>
+              <span>{autoRetrying ? "等待落盘" : "加载表情"}</span>
             </div>
           )}
         </button>
@@ -370,6 +442,12 @@ function LazyImageOrEmojiBody({
     }
   };
 
+  const showImageRetryButton =
+    hasMediaKey &&
+    !loading &&
+    !autoRetrying &&
+    (!imageUrl || imageLoadFailed || Boolean(errorMsg));
+
   return (
     <div ref={containerRef} className="space-y-1">
       <button
@@ -383,10 +461,10 @@ function LazyImageOrEmojiBody({
             <ImageOff className="h-5 w-5 opacity-70" />
             <span>图片缺少本地索引</span>
           </div>
-        ) : loading ? (
+        ) : loading || autoRetrying ? (
           <div className="flex flex-col items-center gap-1.5 p-4 text-xs text-muted-foreground">
             <Loader2 className="h-5 w-5 animate-spin" />
-            <span>加载图片...</span>
+            <span>{autoRetrying ? "等待媒体落盘重试..." : "加载图片..."}</span>
           </div>
         ) : imageUrl && !imageLoadFailed ? (
           <>
@@ -416,6 +494,18 @@ function LazyImageOrEmojiBody({
           </div>
         )}
       </button>
+      {showImageRetryButton && (
+        <div>
+          <button
+            type="button"
+            onClick={handleManualRetry}
+            className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent"
+          >
+            <RotateCw className="h-3 w-3" />
+            <span>点击重试</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -423,6 +513,7 @@ function LazyImageOrEmojiBody({
 export function MessageBubble({
   message,
   isGroupSession,
+  isLiveArrived = false,
   mediaLoader,
   avatarPool,
   missingAvatars,
@@ -519,6 +610,7 @@ export function MessageBubble({
         return (
           <LazyImageOrEmojiBody
             message={message}
+            isLiveArrived={isLiveArrived}
             mediaLoader={mediaLoader}
             onOpenDetail={onOpenDetail}
             onOpenLightboxItem={onOpenLightboxItem}

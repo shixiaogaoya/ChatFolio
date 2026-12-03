@@ -40,6 +40,7 @@ use crate::fts::{
     GetSessionMessagesAroundInput, SearchFtsMessagesInput, SyncFtsIndexInput,
     ViewerMessageAroundDto,
 };
+use crate::live_sync::{LiveSyncManager, LiveSyncStatusDto};
 use crate::portable::{self, RuntimeMode};
 use crate::setup::{
     self, DecryptRunSummaryDto, ExternalProviderItem, ImportManualKeyInput,
@@ -261,14 +262,17 @@ pub fn load_global_config() -> Result<GlobalConfig, String> {
     config::load_global_config()
 }
 
-/// 校验并原子持久化 `GlobalConfig`（保持 `Result<GlobalConfig, String>` 兼容签名，关键配置变更时释放旧 `ViewerSession`）。
+/// 校验并原子持久化 `GlobalConfig`（保持 `Result<GlobalConfig, String>` 兼容签名，关键配置变更时释放旧 `ViewerSession` 并重配实时同步）。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn save_global_config(
     viewer_state: tauri::State<'_, ViewerState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     config: GlobalConfig,
 ) -> Result<GlobalConfig, String> {
-    viewer::save_global_config_with_viewer(config, viewer_state.inner())
+    let saved = viewer::save_global_config_with_viewer(config, viewer_state.inner())?;
+    live_sync.reconfigure();
+    Ok(saved)
 }
 
 async fn run_blocking_setup<F, T>(task: F) -> Result<T, AppError>
@@ -304,9 +308,11 @@ pub async fn list_external_providers() -> Result<Vec<ExternalProviderItem>, Setu
 pub async fn scan_account_key(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, ActiveScanState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: ScanAccountKeyInput,
 ) -> Result<VaultSummaryDto, SetupErrorDto> {
     let slot_guard = state.begin()?;
+    let live_sync_mgr = live_sync.inner().clone();
     run_blocking_setup(move || {
         let active_guard = slot_guard;
         let cancel_flag = Arc::clone(&active_guard.flag);
@@ -318,6 +324,9 @@ pub async fn scan_account_key(
         let control = ScanControl::with_cancel_and_progress(Some(&cancel_flag), Some(&on_progress));
         let result = setup::scan_account_key_with_control(&input, &control);
         drop(active_guard);
+        if result.is_ok() {
+            live_sync_mgr.reconfigure();
+        }
         result
     })
     .await
@@ -356,18 +365,34 @@ pub async fn pick_directory(
 
 /// 手动导入单主密钥或 `KeySet` JSON（及可选离线 V2 媒体密钥），验真后保存至 `vault.dpapi`。
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub async fn import_manual_key(
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: ImportManualKeyInput,
 ) -> Result<VaultSummaryDto, SetupErrorDto> {
-    run_blocking_setup(move || setup::import_manual_key(&input)).await
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || {
+        let summary = setup::import_manual_key(&input)?;
+        live_sync_mgr.reconfigure();
+        Ok(summary)
+    })
+    .await
 }
 
 /// 在用户显式确认后调用外部 `KeyProvider` CLI 扩展获取密钥并验真入库。
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub async fn run_external_key_provider(
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: RunExternalProviderInput,
 ) -> Result<VaultSummaryDto, SetupErrorDto> {
-    run_blocking_setup(move || setup::run_external_key_provider(&input)).await
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || {
+        let summary = setup::run_external_key_provider(&input)?;
+        live_sync_mgr.reconfigure();
+        Ok(summary)
+    })
+    .await
 }
 
 /// 读取并复验指定账号的 `vault.dpapi`，不存在时返回 `Ok(None)`。
@@ -396,12 +421,16 @@ pub async fn get_key_rules_diagnostics(
 pub async fn import_plaintext_db_dir(
     viewer_state: tauri::State<'_, ViewerState>,
     fts_state: tauri::State<'_, FtsState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: ImportPlaintextDbDirInput,
 ) -> Result<ImportPlaintextDbResultDto, SetupErrorDto> {
     let viewer = viewer_state.inner().clone();
     let fts = fts_state.inner().clone();
+    let live_sync_mgr = live_sync.inner().clone();
     run_blocking_setup(move || {
-        setup::import_plaintext_db_dir_with_viewer_and_fts(&input, &viewer, &fts)
+        let res = setup::import_plaintext_db_dir_with_viewer_and_fts(&input, &viewer, &fts)?;
+        live_sync_mgr.reconfigure();
+        Ok(res)
     })
     .await
 }
@@ -413,25 +442,36 @@ pub async fn import_plaintext_db_dir(
 pub async fn run_initial_decrypt(
     viewer_state: tauri::State<'_, ViewerState>,
     fts_state: tauri::State<'_, FtsState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: RunInitialDecryptInput,
 ) -> Result<DecryptRunSummaryDto, SetupErrorDto> {
     let viewer = viewer_state.inner().clone();
     let fts = fts_state.inner().clone();
+    let live_sync_mgr = live_sync.inner().clone();
     run_blocking_setup(move || {
-        setup::run_initial_decrypt_with_viewer_and_fts(&input, &viewer, &fts)
+        let summary = setup::run_initial_decrypt_with_viewer_and_fts(&input, &viewer, &fts)?;
+        live_sync_mgr.reconfigure();
+        Ok(summary)
     })
     .await
 }
 
-/// 校验并原子切换 `GlobalConfig.active_account_id`，同时释放旧 `ViewerSession` 只读句柄。
+/// 校验并原子切换 `GlobalConfig.active_account_id`，同时释放旧 `ViewerSession` 只读句柄并重配实时同步监听。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn switch_active_account(
     viewer_state: tauri::State<'_, ViewerState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     account_id: String,
 ) -> Result<GlobalConfig, SetupErrorDto> {
     let viewer = viewer_state.inner().clone();
-    run_blocking_setup(move || setup::switch_active_account_with_viewer(&account_id, &viewer)).await
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || {
+        let cfg = setup::switch_active_account_with_viewer(&account_id, &viewer)?;
+        live_sync_mgr.reconfigure();
+        Ok(cfg)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -740,11 +780,18 @@ pub async fn sync_fts_index(
     app_handle: tauri::AppHandle,
     viewer_state: tauri::State<'_, ViewerState>,
     fts_state: tauri::State<'_, FtsState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: SyncFtsIndexInput,
 ) -> Result<FtsSyncSummaryDto, AppError> {
     let viewer = viewer_state.inner().clone();
     let fts = fts_state.inner().clone();
-    run_blocking_setup(move || fts::sync_fts_index(&app_handle, &viewer, &fts, &input)).await
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || {
+        let summary = fts::sync_fts_index(&app_handle, &viewer, &fts, &input)?;
+        live_sync_mgr.on_manual_fts_completed(&summary);
+        Ok(summary)
+    })
+    .await
 }
 
 /// 协作式中止指定账号（或当前激活账号）正在执行的 `fts.db` 索引构建任务。
@@ -839,12 +886,52 @@ pub async fn run_incremental_sync(
     app_handle: tauri::AppHandle,
     viewer_state: tauri::State<'_, ViewerState>,
     fts_state: tauri::State<'_, FtsState>,
+    live_sync: tauri::State<'_, LiveSyncManager>,
     input: RunIncrementalSyncInput,
 ) -> Result<IncrementalSyncReportDto, AppError> {
     let viewer = viewer_state.inner().clone();
     let fts = fts_state.inner().clone();
-    run_blocking_setup(move || sync::run_incremental_sync(&app_handle, &viewer, &fts, &input))
-        .await
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || {
+        let report = sync::run_incremental_sync(&app_handle, &viewer, &fts, &input)?;
+        live_sync_mgr.on_manual_sync_completed(&report);
+        Ok(report)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// add-live-sync 3 个实时同步状态查询与控制 IPC 命令
+// ---------------------------------------------------------------------------
+
+/// 只读获取当前实时同步状态快照（绝不含密钥明文）。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_live_sync_status(
+    live_sync: tauri::State<'_, LiveSyncManager>,
+) -> Result<LiveSyncStatusDto, AppError> {
+    Ok(live_sync.get_status())
+}
+
+/// 一键开启或暂停全局实时同步并原子持久化 `GlobalConfig.live_sync_enabled`。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn set_live_sync_enabled(
+    live_sync: tauri::State<'_, LiveSyncManager>,
+    enabled: bool,
+) -> Result<LiveSyncStatusDto, AppError> {
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || live_sync_mgr.set_enabled(enabled)).await
+}
+
+/// 立即触发一次实时同步核心库增量检查与追平，并返回最新状态快照。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn trigger_live_sync_now(
+    live_sync: tauri::State<'_, LiveSyncManager>,
+) -> Result<LiveSyncStatusDto, AppError> {
+    let live_sync_mgr = live_sync.inner().clone();
+    run_blocking_setup(move || live_sync_mgr.trigger_now()).await
 }
 
 /// 纯只读统计指定账号（或当前激活账号）`media-cache/` 占用情况。

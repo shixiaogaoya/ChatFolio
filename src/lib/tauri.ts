@@ -37,10 +37,17 @@ import {
 } from "@/lib/syntheticSearchDemo";
 import {
   cleanSyntheticMediaCache,
+  getSyntheticLiveSyncEnabled,
+  getSyntheticLiveSyncStatus,
   getSyntheticMediaCacheStats,
   getSyntheticSyncOverview,
+  onSyntheticLiveStatus,
+  onSyntheticLiveUpdated,
   onSyntheticSyncProgress,
   runSyntheticIncrementalSync,
+  setSyntheticLiveSyncEnabled,
+  simulateSyntheticLiveMessage as runSyntheticLiveMessageDemo,
+  triggerSyntheticLiveSyncNow,
 } from "@/lib/syntheticSyncDemo";
 import {
   getSyntheticAttachmentMetadata,
@@ -106,6 +113,7 @@ export interface GlobalConfig {
   ui_radius?: RadiusPreference;
   ui_density?: DensityPreference;
   ffmpeg_path?: string | null;
+  live_sync_enabled?: boolean;
 }
 
 export function normalizeGlobalConfigAppearance(
@@ -973,6 +981,7 @@ const DEMO_GLOBAL_CONFIG: GlobalConfig = {
   ui_radius: "auto",
   ui_density: "default",
   ffmpeg_path: null,
+  live_sync_enabled: true,
 };
 
 const DEMO_SETUP_ACCOUNTS: SetupAccountItem[] = [
@@ -1341,7 +1350,10 @@ export async function getDefaultExportDir(): Promise<string> {
 
 export async function loadGlobalConfig(): Promise<GlobalConfig> {
   if (!isTauriRuntime()) {
-    return { ...DEMO_GLOBAL_CONFIG };
+    return {
+      ...DEMO_GLOBAL_CONFIG,
+      live_sync_enabled: getSyntheticLiveSyncEnabled(),
+    };
   }
   return invoke<GlobalConfig>("load_global_config");
 }
@@ -2062,6 +2074,109 @@ export async function cleanMediaCache(
     return cleanSyntheticMediaCache(input);
   }
   return invoke<MediaCacheCleanReportDto>("clean_media_cache", { input });
+}
+
+// ---------------------------------------------------------------------------
+// add-live-sync 实时自动同步 IPC 契约（与 Rust 1:1 锁定对齐）
+// ---------------------------------------------------------------------------
+
+export type LiveSyncStateKind =
+  | "watching"
+  | "syncing"
+  | "paused"
+  | "unsupported_source"
+  | "source_unavailable"
+  | "needs_rescan"
+  | "error";
+
+export interface LiveSyncStatusDto {
+  enabled: boolean;
+  account_id: string | null;
+  state: LiveSyncStateKind;
+  status_message: string;
+  last_synced_unix: number | null;
+  last_change_detected_unix: number | null;
+  last_fast_patched_count: number;
+  last_full_decrypted_count: number;
+  missing_key_dbs: string[];
+  fts_pending: boolean;
+  last_error_code: string | null;
+  last_error_message: string | null;
+}
+
+export interface LiveSyncUpdatedEventDto {
+  account_id: string;
+  synced_at_unix: number;
+  changed_dbs: string[];
+  fast_patched_count: number;
+  full_decrypted_count: number;
+  wal_frames_applied: number;
+  contact_changed: boolean;
+  session_changed: boolean;
+  message_changed: boolean;
+  missing_key_dbs: string[];
+  fts_scheduled: boolean;
+}
+
+export async function getLiveSyncStatus(): Promise<LiveSyncStatusDto> {
+  if (!isTauriRuntime()) {
+    return getSyntheticLiveSyncStatus(DEMO_GLOBAL_CONFIG.active_account_id);
+  }
+  return invoke<LiveSyncStatusDto>("get_live_sync_status");
+}
+
+export async function setLiveSyncEnabled(
+  enabled: boolean,
+): Promise<LiveSyncStatusDto> {
+  if (!isTauriRuntime()) {
+    DEMO_GLOBAL_CONFIG.live_sync_enabled = enabled;
+    return setSyntheticLiveSyncEnabled(
+      enabled,
+      DEMO_GLOBAL_CONFIG.active_account_id,
+    );
+  }
+  return invoke<LiveSyncStatusDto>("set_live_sync_enabled", { enabled });
+}
+
+export async function triggerLiveSyncNow(): Promise<LiveSyncStatusDto> {
+  if (!isTauriRuntime()) {
+    return triggerSyntheticLiveSyncNow(DEMO_GLOBAL_CONFIG.active_account_id);
+  }
+  return invoke<LiveSyncStatusDto>("trigger_live_sync_now");
+}
+
+export async function onLiveSyncStatus(
+  handler: (status: LiveSyncStatusDto) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return onSyntheticLiveStatus(handler);
+  }
+  return listen<LiveSyncStatusDto>("sync:live-status", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onLiveSyncUpdated(
+  handler: (event: LiveSyncUpdatedEventDto) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return onSyntheticLiveUpdated(handler);
+  }
+  return listen<LiveSyncUpdatedEventDto>("sync:live-updated", (event) => {
+    handler(event.payload);
+  });
+}
+
+/**
+ * 仅用于 `!isDesktopHost()` 浏览器预览演示：基于 `wxid_synthetic_*` 数据模拟收到新消息并驱动 `sync:live-updated`。
+ */
+export async function simulateSyntheticLiveMessage(
+  sessionId?: string | null,
+): Promise<LiveSyncUpdatedEventDto | null> {
+  if (isTauriRuntime()) {
+    return null;
+  }
+  return runSyntheticLiveMessageDemo(sessionId);
 }
 
 // ---------------------------------------------------------------------------

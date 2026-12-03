@@ -20,6 +20,7 @@ chatfolio-core-db = { path = "../crates/core-db" }
 chatfolio-core-export = { path = "../crates/core-export" }
 chatfolio-core-key = { path = "../crates/core-key" }
 chatfolio-core-media = { path = "../crates/core-media" }
+notify = "8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rfd = "0.15"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

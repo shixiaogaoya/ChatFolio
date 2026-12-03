@@ -52,6 +52,8 @@ export interface MessageStreamPaneProps {
   messages: ViewerMessageDto[];
   hasMore: boolean;
   hasNewer?: boolean;
+  anchorNewMessageCount?: number;
+  liveArrivedKeys?: Set<string>;
   isLoadingInitial: boolean;
   isLoadingOlder: boolean;
   isLoadingNewer?: boolean;
@@ -71,6 +73,7 @@ export interface MessageStreamPaneProps {
   onLoadOlder: () => Promise<boolean> | boolean;
   onLoadNewer?: () => Promise<boolean> | boolean;
   onReturnToLatest?: () => void;
+  onClearAnchorNewMessages?: () => void;
   onRefreshSession: () => void;
   onToggleVoice: (message: ViewerMessageDto) => void;
   onSeekVoice: (message: ViewerMessageDto, timeSec: number) => void;
@@ -91,12 +94,27 @@ interface ScrollAnchorSnapshot {
   previousFirstKey: string | null;
 }
 
+interface ProgrammaticBottomScrollState {
+  seq: number;
+  sessionId: string | null;
+  targetMaxTop: number;
+  lastRetriedMaxTop: number;
+  lastScrollTop: number;
+  lastScrollHeight: number;
+  stalledFrames: number;
+  stableBottomFrames: number;
+  startedAt: number;
+  rafId: number | null;
+}
+
 export function MessageStreamPane({
   accountContext,
   session,
   messages,
   hasMore,
   hasNewer = false,
+  anchorNewMessageCount = 0,
+  liveArrivedKeys,
   isLoadingInitial,
   isLoadingOlder,
   isLoadingNewer = false,
@@ -111,6 +129,7 @@ export function MessageStreamPane({
   onLoadOlder,
   onLoadNewer,
   onReturnToLatest,
+  onClearAnchorNewMessages,
   onRefreshSession,
   onToggleVoice,
   onSeekVoice,
@@ -126,6 +145,8 @@ export function MessageStreamPane({
 }: MessageStreamPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
+  const isNearBottomRef = useRef(true);
+  const [unseenBottomCount, setUnseenBottomCount] = useState(0);
   const [activeHighlightKey, setActiveHighlightKey] = useState<string | null>(
     null,
   );
@@ -140,6 +161,17 @@ export function MessageStreamPane({
   const userScrolledAfterAnchorRef = useRef(false);
   const highlightTimerRef = useRef<number | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const prevTailSnapshotRef = useRef<{
+    sessionId: string | null;
+    count: number;
+    lastKey: string | null;
+  }>({ sessionId: null, count: 0, lastKey: null });
+  const programmaticBottomRef = useRef<ProgrammaticBottomScrollState | null>(
+    null,
+  );
+  const programmaticBottomSeqRef = useRef(0);
+  const messagesCountRef = useRef(messages.length);
+  messagesCountRef.current = messages.length;
 
   const virtualizer = useVirtualizer({
     count: messages.length,
@@ -159,20 +191,159 @@ export function MessageStreamPane({
     instance,
   ) => item.start < (instance.scrollOffset ?? 0);
 
+  const cancelProgrammaticBottomScroll = useCallback(() => {
+    const active = programmaticBottomRef.current;
+    if (!active) {
+      return;
+    }
+    if (active.rafId !== null) {
+      window.cancelAnimationFrame(active.rafId);
+    }
+    programmaticBottomRef.current = null;
+  }, []);
+
+  const startProgrammaticBottomScroll = useCallback(
+    (targetSessionId: string | null) => {
+      const scrollEl = scrollRef.current;
+      const count = messagesCountRef.current;
+      if (!scrollEl || count <= 0) {
+        return;
+      }
+
+      cancelProgrammaticBottomScroll();
+
+      const seq = ++programmaticBottomSeqRef.current;
+      isNearBottomRef.current = true;
+      setIsNearBottom(true);
+      setUnseenBottomCount(0);
+
+      const initialMaxTop = Math.max(
+        0,
+        scrollEl.scrollHeight - scrollEl.clientHeight,
+      );
+      const state: ProgrammaticBottomScrollState = {
+        seq,
+        sessionId: targetSessionId,
+        targetMaxTop: initialMaxTop,
+        lastRetriedMaxTop: initialMaxTop,
+        lastScrollTop: scrollEl.scrollTop,
+        lastScrollHeight: scrollEl.scrollHeight,
+        stalledFrames: 0,
+        stableBottomFrames: 0,
+        startedAt: performance.now(),
+        rafId: null,
+      };
+      programmaticBottomRef.current = state;
+
+      virtualizer.scrollToIndex(count - 1, {
+        align: "end",
+        behavior: "smooth",
+      });
+
+      const step = () => {
+        const current = programmaticBottomRef.current;
+        const el = scrollRef.current;
+        const currentCount = messagesCountRef.current;
+        if (
+          current !== state ||
+          state.seq !== programmaticBottomSeqRef.current ||
+          !el ||
+          activeSessionIdRef.current !== targetSessionId ||
+          currentCount <= 0
+        ) {
+          return;
+        }
+
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        const currentTop = el.scrollTop;
+        const gap = maxTop - currentTop;
+        const heightChanged =
+          Math.abs(el.scrollHeight - state.lastScrollHeight) > 1;
+        const moved = Math.abs(currentTop - state.lastScrollTop) > 0.5;
+
+        state.lastScrollHeight = el.scrollHeight;
+        state.lastScrollTop = currentTop;
+
+        if (gap <= 2 && !heightChanged) {
+          state.stableBottomFrames += 1;
+          state.stalledFrames = 0;
+        } else {
+          state.stableBottomFrames = 0;
+          state.stalledFrames = moved ? 0 : state.stalledFrames + 1;
+        }
+
+        const elapsed = performance.now() - state.startedAt;
+        if (
+          (state.stableBottomFrames >= 8 && elapsed >= 350) ||
+          elapsed >= 2500
+        ) {
+          if (gap > 2) {
+            virtualizer.scrollToIndex(currentCount - 1, {
+              align: "end",
+              behavior: "instant",
+            });
+            el.scrollTop = maxTop;
+          }
+          programmaticBottomRef.current = null;
+          isNearBottomRef.current = true;
+          setIsNearBottom(true);
+          return;
+        }
+
+        if (gap > 2) {
+          const nearPreviousTarget = state.targetMaxTop - currentTop <= 180;
+          const targetGrew = maxTop > state.lastRetriedMaxTop + 1;
+          if (targetGrew && (nearPreviousTarget || state.stalledFrames >= 2)) {
+            state.lastRetriedMaxTop = maxTop;
+            state.targetMaxTop = maxTop;
+            state.stalledFrames = 0;
+            virtualizer.scrollToIndex(currentCount - 1, {
+              align: "end",
+              behavior: "smooth",
+            });
+          } else if (state.stalledFrames >= 4) {
+            state.lastRetriedMaxTop = maxTop;
+            state.targetMaxTop = maxTop;
+            state.stalledFrames = 0;
+            virtualizer.scrollToIndex(currentCount - 1, {
+              align: "end",
+              behavior: "instant",
+            });
+            el.scrollTop = maxTop;
+          }
+        }
+
+        state.rafId = window.requestAnimationFrame(step);
+      };
+
+      state.rafId = window.requestAnimationFrame(step);
+    },
+    [cancelProgrammaticBottomScroll, virtualizer],
+  );
+
   useEffect(() => {
     const nextSessionId = session?.session_id ?? null;
     if (activeSessionIdRef.current !== nextSessionId) {
       activeSessionIdRef.current = nextSessionId;
+      cancelProgrammaticBottomScroll();
       pendingAnchorRef.current = null;
       isLoadingOlderLockRef.current = false;
       isLoadingNewerLockRef.current = false;
       shouldScrollToBottomRef.current = !highlightedAnchor;
-      setIsNearBottom(!highlightedAnchor);
+      const initialNearBottom = !highlightedAnchor;
+      isNearBottomRef.current = initialNearBottom;
+      setIsNearBottom(initialNearBottom);
+      setUnseenBottomCount(0);
+      prevTailSnapshotRef.current = {
+        sessionId: nextSessionId,
+        count: 0,
+        lastKey: null,
+      };
       if (!highlightedAnchor) {
         setActiveHighlightKey(null);
       }
     }
-  }, [session?.session_id, highlightedAnchor]);
+  }, [session?.session_id, highlightedAnchor, cancelProgrammaticBottomScroll]);
 
   useEffect(() => {
     if (!highlightedAnchor) {
@@ -180,23 +351,39 @@ export function MessageStreamPane({
       setActiveHighlightKey(null);
       return;
     }
+    cancelProgrammaticBottomScroll();
     shouldScrollToBottomRef.current = false;
-  }, [highlightedAnchor]);
+  }, [highlightedAnchor, cancelProgrammaticBottomScroll]);
 
   useEffect(() => {
     return () => {
+      cancelProgrammaticBottomScroll();
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
       anchorRetryTimersRef.current.forEach((id) => window.clearTimeout(id));
       anchorRetryTimersRef.current = [];
     };
-  }, []);
+  }, [cancelProgrammaticBottomScroll]);
 
-  // 初次进入会话吸底、锚点定位居中及向上翻页 Scroll Anchoring 精确校正 scrollTop
+  // 初次进入会话吸底、锚点定位居中、向上翻页 Scroll Anchoring 及无感新消息追加滚动联动
   useLayoutEffect(() => {
+    const currentSessionId = session?.session_id ?? null;
+    const count = messages.length;
+    const lastKey = count > 0 ? getViewerMessageKey(messages[count - 1]) : null;
+    const prevSnapshot = prevTailSnapshotRef.current;
+
+    const syncSnapshot = () => {
+      prevTailSnapshotRef.current = {
+        sessionId: currentSessionId,
+        count,
+        lastKey,
+      };
+    };
+
     const scrollEl = scrollRef.current;
-    if (!scrollEl || messages.length === 0) {
+    if (!scrollEl || count === 0) {
+      syncSnapshot();
       return;
     }
 
@@ -204,6 +391,7 @@ export function MessageStreamPane({
     if (anchor) {
       const currentFirstKey = getViewerMessageKey(messages[0]);
       if (currentFirstKey !== anchor.previousFirstKey) {
+        cancelProgrammaticBottomScroll();
         const anchorIndex = messages.findIndex(
           (msg) => getViewerMessageKey(msg) === anchor.key,
         );
@@ -225,6 +413,7 @@ export function MessageStreamPane({
           }
         }
         pendingAnchorRef.current = null;
+        syncSnapshot();
         return;
       }
     }
@@ -234,8 +423,11 @@ export function MessageStreamPane({
       !isLoadingInitial &&
       scrolledAnchorNonceRef.current !== highlightedAnchor.nonce
     ) {
+      cancelProgrammaticBottomScroll();
       scrolledAnchorNonceRef.current = highlightedAnchor.nonce;
       shouldScrollToBottomRef.current = false;
+      isNearBottomRef.current = false;
+      setIsNearBottom(false);
       userScrolledAfterAnchorRef.current = false;
       anchorSuppressLoadOlderUntilRef.current = performance.now() + 800;
       anchorRetryTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -310,27 +502,70 @@ export function MessageStreamPane({
           }, 3000);
         }
       }
+      syncSnapshot();
       return;
     }
 
     if (shouldScrollToBottomRef.current && !isLoadingInitial) {
+      cancelProgrammaticBottomScroll();
       shouldScrollToBottomRef.current = false;
-      const lastIndex = messages.length - 1;
+      const lastIndex = count - 1;
       virtualizer.scrollToIndex(lastIndex, {
         align: "end",
         behavior: "instant",
       });
+      isNearBottomRef.current = true;
+      setIsNearBottom(true);
+      setUnseenBottomCount(0);
       requestAnimationFrame(() => {
         if (scrollRef.current && messages.length > 0) {
           virtualizer.scrollToIndex(messages.length - 1, {
             align: "end",
             behavior: "instant",
           });
+          isNearBottomRef.current = true;
           setIsNearBottom(true);
         }
       });
+      syncSnapshot();
+      return;
     }
-  }, [messages, isLoadingInitial, highlightedAnchor, virtualizer]);
+
+    // 尾部追加实时新消息：处于底部且无更新页时自动平滑滚底，向上翻看历史时保持视口不动并累计新消息数
+    if (
+      !isLoadingInitial &&
+      prevSnapshot.sessionId === currentSessionId &&
+      prevSnapshot.count > 0 &&
+      count > prevSnapshot.count &&
+      prevSnapshot.lastKey !== null &&
+      lastKey !== null &&
+      lastKey !== prevSnapshot.lastKey &&
+      !hasNewer
+    ) {
+      const prevIdx = messages.findIndex(
+        (m) => getViewerMessageKey(m) === prevSnapshot.lastKey,
+      );
+      const addedCount =
+        prevIdx >= 0 ? Math.max(1, count - 1 - prevIdx) : count - prevSnapshot.count;
+
+      if (isNearBottomRef.current) {
+        startProgrammaticBottomScroll(currentSessionId);
+      } else {
+        setUnseenBottomCount((prev) => prev + addedCount);
+      }
+    }
+
+    syncSnapshot();
+  }, [
+    messages,
+    isLoadingInitial,
+    highlightedAnchor,
+    hasNewer,
+    session?.session_id,
+    virtualizer,
+    cancelProgrammaticBottomScroll,
+    startProgrammaticBottomScroll,
+  ]);
 
   const triggerLoadOlder = useCallback(async () => {
     if (
@@ -406,7 +641,32 @@ export function MessageStreamPane({
 
     const distanceFromBottom =
       scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-    setIsNearBottom(distanceFromBottom < 180);
+    const activeProgrammatic = programmaticBottomRef.current;
+    if (
+      activeProgrammatic &&
+      activeProgrammatic.sessionId === activeSessionIdRef.current
+    ) {
+      const maxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      const scrolledUpByUser =
+        scrollEl.scrollTop < activeProgrammatic.lastScrollTop - 6 &&
+        scrollEl.scrollTop < maxTop - 2;
+      if (!scrolledUpByUser) {
+        isNearBottomRef.current = true;
+        setIsNearBottom(true);
+        if (!hasNewer) {
+          setUnseenBottomCount(0);
+        }
+        return;
+      }
+      cancelProgrammaticBottomScroll();
+    }
+
+    const nearBottom = distanceFromBottom < 180;
+    isNearBottomRef.current = nearBottom;
+    setIsNearBottom(nearBottom);
+    if (nearBottom && !hasNewer) {
+      setUnseenBottomCount(0);
+    }
 
     if (
       scrollEl.scrollTop <= 120 &&
@@ -417,17 +677,18 @@ export function MessageStreamPane({
     if (hasNewer && distanceFromBottom <= 120) {
       void triggerLoadNewer();
     }
-  }, [triggerLoadOlder, triggerLoadNewer, hasNewer]);
+  }, [
+    cancelProgrammaticBottomScroll,
+    triggerLoadOlder,
+    triggerLoadNewer,
+    hasNewer,
+  ]);
 
   const handleScrollToBottom = () => {
     if (messages.length === 0) {
       return;
     }
-    virtualizer.scrollToIndex(messages.length - 1, {
-      align: "end",
-      behavior: "smooth",
-    });
-    setIsNearBottom(true);
+    startProgrammaticBottomScroll(activeSessionIdRef.current);
   };
 
   const wxamBadge = accountContext
@@ -512,6 +773,9 @@ export function MessageStreamPane({
             disabled={isLoadingInitial}
             onClick={() => {
               shouldScrollToBottomRef.current = true;
+              isNearBottomRef.current = true;
+              setUnseenBottomCount(0);
+              onClearAnchorNewMessages?.();
               onRefreshSession();
             }}
             className="h-7 px-2 text-xs"
@@ -675,11 +939,27 @@ export function MessageStreamPane({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        onWheel={() => {
+        onWheel={(e) => {
           userScrolledAfterAnchorRef.current = true;
+          if (e.deltaY < 0) {
+            cancelProgrammaticBottomScroll();
+          }
         }}
-        onPointerDown={() => {
+        onPointerDown={(e) => {
           userScrolledAfterAnchorRef.current = true;
+          if (e.target === e.currentTarget) {
+            cancelProgrammaticBottomScroll();
+          }
+        }}
+        onKeyDown={(e) => {
+          if (
+            e.key === "ArrowUp" ||
+            e.key === "PageUp" ||
+            e.key === "Home"
+          ) {
+            userScrolledAfterAnchorRef.current = true;
+            cancelProgrammaticBottomScroll();
+          }
         }}
         className="font-chat-stream flex-1 overflow-x-hidden overflow-y-auto min-h-0"
       >
@@ -759,6 +1039,7 @@ export function MessageStreamPane({
                   <MessageBubble
                     message={msg}
                     isGroupSession={session.is_group}
+                    isLiveArrived={Boolean(liveArrivedKeys?.has(msgKey))}
                     mediaLoader={mediaLoader}
                     avatarPool={avatarPool}
                     missingAvatars={missingAvatars}
@@ -801,33 +1082,67 @@ export function MessageStreamPane({
         )}
       </div>
 
-      {/* 历史锚点模式一键回到最新消息 / 非吸底回到底部 */}
-      {hasNewer && messages.length > 0 ? (
-        <Button
-          size="sm"
-          onClick={() => {
-            shouldScrollToBottomRef.current = true;
-            onReturnToLatest?.();
-          }}
-          className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full shadow-md"
-        >
-          <ArrowDown className="h-3.5 w-3.5" />
-          <span>回到最新消息</span>
-        </Button>
-      ) : (
-        !isNearBottom &&
-        messages.length > 0 && (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={handleScrollToBottom}
-            className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full border shadow-md"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            <span>回到底部</span>
-          </Button>
-        )
-      )}
+      {/* 实时新消息提示胶囊 / 历史锚点回到最新 / 非吸底回到底部 */}
+      {(() => {
+        const totalUnseenNew = hasNewer
+          ? anchorNewMessageCount
+          : unseenBottomCount;
+        if (messages.length === 0) {
+          return null;
+        }
+        if (totalUnseenNew > 0) {
+          return (
+            <Button
+              size="sm"
+              onClick={() => {
+                if (hasNewer) {
+                  shouldScrollToBottomRef.current = true;
+                  isNearBottomRef.current = true;
+                  onClearAnchorNewMessages?.();
+                  onReturnToLatest?.();
+                } else {
+                  handleScrollToBottom();
+                }
+              }}
+              className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full font-sans tabular-nums shadow-md"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              <span>有 {totalUnseenNew} 条新消息</span>
+            </Button>
+          );
+        }
+        if (hasNewer) {
+          return (
+            <Button
+              size="sm"
+              onClick={() => {
+                shouldScrollToBottomRef.current = true;
+                isNearBottomRef.current = true;
+                onClearAnchorNewMessages?.();
+                onReturnToLatest?.();
+              }}
+              className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full font-sans shadow-md"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              <span>回到最新消息</span>
+            </Button>
+          );
+        }
+        if (!isNearBottom) {
+          return (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={handleScrollToBottom}
+              className="absolute right-5 bottom-5 z-20 gap-1.5 rounded-full border font-sans shadow-md"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              <span>回到底部</span>
+            </Button>
+          );
+        }
+        return null;
+      })()}
     </section>
   );
 }

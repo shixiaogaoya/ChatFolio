@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod ffmpeg;
 pub mod fts;
+pub mod live_sync;
 pub mod portable;
 pub mod setup;
 pub mod sync;
@@ -15,9 +16,18 @@ pub mod updater;
 pub mod viewer;
 
 /// 启动 `ChatFolio` Tauri 桌面应用并注册 IPC 命令。
+#[allow(clippy::too_many_lines)]
 pub fn run() {
+    use tauri::Manager as _;
+
     let viewer_state = viewer::ViewerState::default();
     let stream_viewer_state = viewer_state.clone();
+    let fts_state = fts::FtsState::default();
+    let live_sync_manager = live_sync::LiveSyncManager::default();
+
+    let setup_viewer = viewer_state.clone();
+    let setup_fts = fts_state.clone();
+    let setup_live_sync = live_sync_manager.clone();
 
     let builder = tauri::Builder::default()
         .plugin(updater::build_updater_plugin())
@@ -26,10 +36,15 @@ pub fn run() {
         })
         .manage(commands::ActiveScanState::default())
         .manage(viewer_state)
-        .manage(fts::FtsState::default())
+        .manage(fts_state)
+        .manage(live_sync_manager)
         .manage(export::ExportState::default())
         .manage(updater::UpdaterState::default())
         .manage(ai_analysis::AiAnalysisState::default())
+        .setup(move |app| {
+            setup_live_sync.start_with_app(app.handle().clone(), setup_viewer, setup_fts);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_shell_status,
             commands::get_default_workspace_dir,
@@ -74,6 +89,9 @@ pub fn run() {
             commands::export_annual_report_html,
             commands::get_sync_overview,
             commands::run_incremental_sync,
+            commands::get_live_sync_status,
+            commands::set_live_sync_enabled,
+            commands::trigger_live_sync_now,
             commands::get_media_cache_stats,
             commands::clean_media_cache,
             commands::list_exportable_accounts,
@@ -99,8 +117,17 @@ pub fn run() {
             commands::refresh_ai_model_catalog,
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("ChatFolio Tauri 宿主启动失败: {err}");
-        std::process::exit(1);
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    app_handle.state::<live_sync::LiveSyncManager>().shutdown();
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("ChatFolio Tauri 宿主启动失败: {err}");
+            std::process::exit(1);
+        }
     }
 }

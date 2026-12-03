@@ -34,6 +34,7 @@ import { cn } from "@/lib/utils";
 export interface SessionListPaneProps {
   sessions: ViewerSessionDto[];
   selectedSessionId: string | null;
+  unreadSessionIds?: Set<string>;
   searchQuery: string;
   isLoading: boolean;
   mediaLoader: ViewerMediaLoader;
@@ -49,6 +50,7 @@ export interface SessionListPaneProps {
 function SessionRow({
   session,
   selected,
+  hasUnread,
   mediaLoader,
   avatarPool,
   missingAvatars,
@@ -58,6 +60,7 @@ function SessionRow({
 }: {
   session: ViewerSessionDto;
   selected: boolean;
+  hasUnread?: boolean;
   mediaLoader: ViewerMediaLoader;
   avatarPool: BlobUrlPool;
   missingAvatars: Set<string>;
@@ -95,30 +98,39 @@ function SessionRow({
           : "hover:bg-accent/50 text-foreground",
       )}
     >
-      <div
-        ref={targetRef}
-        className={cn(
-          "flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border text-xs font-semibold",
-          avatarUrl && !avatarLoadFailed
-            ? "bg-muted"
-            : systemKind || session.is_group
-              ? "border-border/70 bg-transparent"
-              : cn("border-transparent", tone.bgClass, tone.textClass),
-        )}
-      >
-        {avatarUrl && !avatarLoadFailed ? (
-          <img
-            src={avatarUrl}
-            alt={displayTitle}
-            className="h-full w-full object-cover"
-            onError={() => setAvatarLoadFailed(true)}
+      <div className="relative shrink-0">
+        <div
+          ref={targetRef}
+          className={cn(
+            "flex h-10 w-10 items-center justify-center overflow-hidden rounded-lg border text-xs font-semibold",
+            avatarUrl && !avatarLoadFailed
+              ? "bg-muted"
+              : systemKind || session.is_group
+                ? "border-border/70 bg-transparent"
+                : cn("border-transparent", tone.bgClass, tone.textClass),
+          )}
+        >
+          {avatarUrl && !avatarLoadFailed ? (
+            <img
+              src={avatarUrl}
+              alt={displayTitle}
+              className="h-full w-full object-cover"
+              onError={() => setAvatarLoadFailed(true)}
+            />
+          ) : systemKind ? (
+            <SystemAvatarIcon kind={systemKind} className="h-full w-full" />
+          ) : session.is_group ? (
+            <SystemAvatarIcon kind="group_fallback" className="h-full w-full" />
+          ) : (
+            <span>{getAvatarInitials(displayTitle)}</span>
+          )}
+        </div>
+        {hasUnread && !selected && (
+          <span
+            aria-label="有新同步消息"
+            title="有新同步消息"
+            className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-primary ring-2 ring-background"
           />
-        ) : systemKind ? (
-          <SystemAvatarIcon kind={systemKind} className="h-full w-full" />
-        ) : session.is_group ? (
-          <SystemAvatarIcon kind="group_fallback" className="h-full w-full" />
-        ) : (
-          <span>{getAvatarInitials(displayTitle)}</span>
         )}
       </div>
 
@@ -218,9 +230,11 @@ function buildFolderGroupEntry(
 
 function FolderGroupRow({
   entry,
+  hasUnread,
   onOpenFolder,
 }: {
   entry: Extract<SessionListEntry, { kind: "folder_group" }>;
+  hasUnread?: boolean;
   onOpenFolder: (folder: FolderKind) => void;
 }) {
   const previewText = entry.latestPreview
@@ -233,10 +247,19 @@ function FolderGroupRow({
       onClick={() => onOpenFolder(entry.folder)}
       className="flex h-full w-full cursor-pointer items-center gap-3 border-b border-border/50 px-3 py-2.5 text-left text-foreground transition-colors hover:bg-accent/50"
     >
-      <SystemAvatarIcon
-        kind={entry.avatarKind}
-        className="h-10 w-10 shrink-0 rounded-lg border border-border/70"
-      />
+      <div className="relative shrink-0">
+        <SystemAvatarIcon
+          kind={entry.avatarKind}
+          className="h-10 w-10 rounded-lg border border-border/70"
+        />
+        {hasUnread && (
+          <span
+            aria-label="分组内有新同步消息"
+            title="分组内有新同步消息"
+            className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-primary ring-2 ring-background"
+          />
+        )}
+      </div>
 
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex items-center justify-between gap-2">
@@ -268,6 +291,7 @@ function FolderGroupRow({
 export function SessionListPane({
   sessions,
   selectedSessionId,
+  unreadSessionIds,
   searchQuery,
   isLoading,
   mediaLoader,
@@ -535,12 +559,28 @@ export function SessionListPane({
                   {entry.kind === "folder_group" ? (
                     <FolderGroupRow
                       entry={entry}
+                      hasUnread={Boolean(
+                        unreadSessionIds &&
+                          (entry.folder === "folded"
+                            ? foldedSessions
+                            : entry.folder === "service"
+                              ? serviceSessions
+                              : subscriptionSessions
+                          ).some(
+                            (item) =>
+                              item.session_id !== selectedSessionId &&
+                              unreadSessionIds.has(item.session_id),
+                          ),
+                      )}
                       onOpenFolder={(folder) => setActiveFolder(folder)}
                     />
                   ) : (
                     <SessionRow
                       session={entry.session}
                       selected={entry.session.session_id === selectedSessionId}
+                      hasUnread={Boolean(
+                        unreadSessionIds?.has(entry.session.session_id),
+                      )}
                       mediaLoader={mediaLoader}
                       avatarPool={avatarPool}
                       missingAvatars={missingAvatars}

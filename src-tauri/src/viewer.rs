@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chatfolio_core_crypto::KeySet;
+use chatfolio_core_crypto::{KeySet, WalPatchRecoveryReport, recover_pending_wal_patches};
 use chatfolio_core_db::{
     AccountBinding, AccountDb, AttachmentCategory, CardCategory, ContactInfo, EmoticonRecord,
     ForwardedItem, HardlinkAttachment, InfoCard, MessageKind, ParsedContent, RichMessageRecord,
@@ -293,6 +293,7 @@ struct ViewerStateInner {
 struct ViewerStateShared {
     mutex: Mutex<ViewerStateInner>,
     cv: Condvar,
+    patch_recovery_mutex: Mutex<()>,
 }
 
 #[derive(Clone, Default)]
@@ -383,6 +384,32 @@ impl Drop for AccountWriteGuard {
     }
 }
 
+/// 实时同步瞬时切库专用 `RAII` 守卫（持有期间阻塞目标账号只读访问与重入写锁，但显式保留 `video_streams` 令牌）。
+pub struct LiveSwapGuard {
+    shared: Arc<ViewerStateShared>,
+    account_id: String,
+}
+
+impl core::fmt::Debug for LiveSwapGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LiveSwapGuard")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LiveSwapGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.busy_accounts.remove(&self.account_id);
+        self.shared.cv.notify_all();
+    }
+}
+
 impl ViewerState {
     /// 构造指定解码并发上限的 [`ViewerState`]。
     #[must_use]
@@ -391,6 +418,7 @@ impl ViewerState {
             shared: Arc::new(ViewerStateShared {
                 mutex: Mutex::new(ViewerStateInner::default()),
                 cv: Condvar::new(),
+                patch_recovery_mutex: Mutex::new(()),
             }),
             decode_limiter: DecodeConcurrencyLimiter::new(max_decode_permits),
             custom_system_kvcomm_roots: None,
@@ -405,6 +433,7 @@ impl ViewerState {
             shared: Arc::new(ViewerStateShared {
                 mutex: Mutex::new(ViewerStateInner::default()),
                 cv: Condvar::new(),
+                patch_recovery_mutex: Mutex::new(()),
             }),
             decode_limiter: DecodeConcurrencyLimiter::new(DEFAULT_DECODE_CONCURRENCY),
             custom_system_kvcomm_roots: Some(roots),
@@ -419,6 +448,7 @@ impl ViewerState {
             shared: Arc::new(ViewerStateShared {
                 mutex: Mutex::new(ViewerStateInner::default()),
                 cv: Condvar::new(),
+                patch_recovery_mutex: Mutex::new(()),
             }),
             decode_limiter: DecodeConcurrencyLimiter::new(DEFAULT_DECODE_CONCURRENCY),
             custom_system_kvcomm_roots: None,
@@ -535,6 +565,53 @@ impl ViewerState {
         }
 
         Ok(write_guard)
+    }
+
+    /// 非侵入式尝试获取目标账号的实时切库守卫：
+    /// 1. 若目标账号正在执行手动解密、全量同步或清理缓存（`busy_accounts` 忙碌），直接返回 `Ok(None)` 让步；
+    /// 2. 否则标记 `busy_accounts`、**显式保留 `video_streams` 令牌注册表**，等待在途只读请求归零；
+    /// 3. 仅关闭并释放 `ViewerSession` 中的 `AccountDb` 连接句柄后返回 `Ok(Some(LiveSwapGuard))`。
+    pub fn try_acquire_live_swap_guard(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<LiveSwapGuard>, AppError> {
+        validate_account_id(account_id)?;
+        let mut guard = self.lock_inner();
+        if guard.busy_accounts.contains(account_id) {
+            return Ok(None);
+        }
+        guard.busy_accounts.insert(account_id.to_owned());
+        // 立刻构造 RAII 守卫，确保后续即使在等待阶段发生 unwind 也能清理 busy_accounts。
+        let swap_guard = LiveSwapGuard {
+            shared: Arc::clone(&self.shared),
+            account_id: account_id.to_owned(),
+        };
+
+        while guard.active_readers.get(account_id).copied().unwrap_or(0) > 0 {
+            guard = self
+                .shared
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+
+        let old_session = if guard
+            .session
+            .as_ref()
+            .is_some_and(|session| session.account_id == account_id)
+        {
+            guard.session.take()
+        } else {
+            None
+        };
+        drop(guard);
+
+        if let Some(session) = old_session {
+            session.db.close_connections();
+            drop(session);
+        }
+
+        Ok(Some(swap_guard))
     }
 
     /// 显式失效并关闭当前缓存的 `ViewerSession` 底层只读 `SQLite` 连接（会等待该会话对应账号的在途只读请求归零）。
@@ -690,6 +767,19 @@ impl ViewerState {
     #[must_use]
     pub fn is_account_busy(&self, account_id: &str) -> bool {
         self.lock_inner().busy_accounts.contains(account_id)
+    }
+
+    /// 串行化执行目标明文库目录的 `.cfpatch` / `.cfpatch.tmp` 崩断自愈恢复（不持有 `shared.mutex`，绝不与读写守卫死锁）。
+    pub(crate) fn recover_wal_patches(
+        &self,
+        db_dir: &Path,
+    ) -> Result<WalPatchRecoveryReport, AppError> {
+        let _recovery_guard = self
+            .shared
+            .patch_recovery_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(recover_pending_wal_patches(db_dir)?)
     }
 }
 
@@ -1794,6 +1884,7 @@ pub fn get_account_self_avatar_bytes_with_paths(
             "请先完成密钥获取与首次解密。",
         ));
     }
+    state.recover_wal_patches(&db_dir)?;
 
     let wxid = if let Ok((meta, media_keys)) =
         read_vault_metadata_and_media_keys(&workspace_dir, clean_account_id)
@@ -3745,6 +3836,7 @@ pub(crate) fn resolve_active_account_and_db_with_paths(
     let effective_ffmpeg = state.resolve_effective_ffmpeg(cfg.ffmpeg_path.as_deref());
     let system_kvcomm_roots = state.resolve_system_kvcomm_roots(allow_system_kvcomm);
     let session = open_viewer_session(
+        state,
         &workspace_dir,
         &account_id,
         effective_ffmpeg,
@@ -3810,6 +3902,7 @@ fn acquire_session_with_paths(
 
     // 2. 锁外完成磁盘扫描、DPAPI 只读元数据解封与 AccountDb 初始化
     let new_session = open_viewer_session(
+        state,
         &workspace_dir,
         &account_id,
         effective_ffmpeg,
@@ -3847,6 +3940,7 @@ fn acquire_session_with_paths(
 }
 
 fn open_viewer_session(
+    state: &ViewerState,
     workspace_dir: &Path,
     account_id: &str,
     effective_ffmpeg: EffectiveFfmpeg,
@@ -3860,6 +3954,7 @@ fn open_viewer_session(
     if !db_dir.is_dir() || !dir_contains_sqlite_db(&db_dir) {
         return Err(AppError::decrypted_db_missing());
     }
+    state.recover_wal_patches(&db_dir)?;
 
     let (vault_meta, has_vault_v2_key, has_vault_emoticon_key) =
         match read_vault_metadata_and_media_keys(workspace_dir, account_id) {
@@ -4535,7 +4630,11 @@ mod tests {
     use chatfolio_core_crypto::test_support::{
         build_plaintext_sqlite_with_reserve, write_synthetic_encrypted_db,
     };
-    use chatfolio_core_crypto::{KeyHex, OfflineV2MediaKey, SALT_SIZE};
+    use chatfolio_core_crypto::{
+        CFPATCH_MAGIC, CFPATCH_VERSION, KeyHex, OfflineV2MediaKey, SALT_SIZE,
+        SQLCIPHER4_PAGE_SIZE, cfpatch_path_for,
+    };
+    use sha2::{Digest, Sha256};
     use chatfolio_core_db::synthetic::generate_synthetic_account;
     use chatfolio_core_key::{AccountSourceKind, save_verified_vault};
     use chatfolio_core_media::WXAM_HEADER_PREFIX;
@@ -7470,5 +7569,186 @@ mod tests {
             "拒绝 xwechat_files 路径段",
         );
         assert_eq!(xw_seg_err.code, "INVALID_ARGUMENT");
+    }
+
+    fn write_synthetic_cfpatch_for_page1(target_db: &Path, original_bytes: &[u8]) -> PathBuf {
+        assert!(original_bytes.len() >= SQLCIPHER4_PAGE_SIZE);
+        assert!(original_bytes.len().is_multiple_of(SQLCIPHER4_PAGE_SIZE));
+        let page_size_u32 = u32::try_from(SQLCIPHER4_PAGE_SIZE).unwrap_or(4096);
+        let original_target_len = u64::try_from(original_bytes.len()).unwrap_or(0);
+        let original_page_count =
+            u32::try_from(original_bytes.len() / SQLCIPHER4_PAGE_SIZE).unwrap_or(1);
+
+        let mut payload = Vec::with_capacity(4 + SQLCIPHER4_PAGE_SIZE);
+        payload.extend_from_slice(&1_u32.to_le_bytes());
+        payload.extend_from_slice(&original_bytes[..SQLCIPHER4_PAGE_SIZE]);
+        let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
+
+        let mut bytes = Vec::with_capacity(64 + payload.len());
+        bytes.extend_from_slice(CFPATCH_MAGIC);
+        bytes.extend_from_slice(&CFPATCH_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&page_size_u32.to_le_bytes());
+        bytes.extend_from_slice(&original_page_count.to_le_bytes());
+        bytes.extend_from_slice(&original_target_len.to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&payload_sha256);
+        bytes.extend_from_slice(&payload);
+
+        let patch_path = cfpatch_path_for(target_db);
+        must_ok(fs::write(&patch_path, &bytes), "写入合成 .cfpatch");
+        patch_path
+    }
+
+    #[test]
+    fn open_viewer_session_recovers_pending_cfpatch_and_respects_account_busy() {
+        let (_temp, paths, synth) = setup_synthetic_viewer_env();
+        let contact_db = synth.decrypted_db_dir.join("contact.db");
+        let original_bytes = must_ok(fs::read(&contact_db), "读取原始 contact.db");
+
+        // 构造残余 .cfpatch 与 .cfpatch.tmp，并破坏目标库第 1 页模拟覆写中断
+        let patch_path = write_synthetic_cfpatch_for_page1(&contact_db, &original_bytes);
+        let orphan_tmp = synth
+            .decrypted_db_dir
+            .join(".contact.db.999.cfpatch.tmp");
+        must_ok(fs::write(&orphan_tmp, b"CFPATCH1-partial"), "写入残缺 .cfpatch.tmp");
+
+        let mut corrupted = original_bytes.clone();
+        corrupted[..SQLCIPHER4_PAGE_SIZE].fill(0xde);
+        must_ok(fs::write(&contact_db, &corrupted), "模拟半写损坏 contact.db");
+
+        let state = ViewerState::default();
+
+        // 写守卫持有期间：必须立刻返回 ACCOUNT_BUSY，且不得提前修改 .cfpatch / .cfpatch.tmp
+        let write_guard = must_ok(
+            state.acquire_write_guard(&synth.account_id),
+            "获取 AccountWriteGuard",
+        );
+        let busy_err = must_err(
+            get_viewer_contact_with_paths(&paths, &state, &synth.direct_session_id),
+            "写守卫持有期间读取联系人必须返回 ACCOUNT_BUSY",
+        );
+        assert_eq!(busy_err.code, "ACCOUNT_BUSY");
+        assert!(patch_path.exists());
+        assert!(orphan_tmp.exists());
+        drop(write_guard);
+
+        // 释放写守卫后打开会话：自动回滚 .cfpatch 并清理残余 .cfpatch.tmp 后成功读取联系人
+        let contact = must_ok(
+            get_viewer_contact_with_paths(&paths, &state, &synth.direct_session_id),
+            "打开会话前自愈恢复应成功返回联系人",
+        );
+        assert!(contact.is_some());
+        assert!(!patch_path.exists());
+        assert!(!orphan_tmp.exists());
+        assert_eq!(
+            must_ok(fs::read(&contact_db), "校验自愈后 contact.db 与故障前字节一致"),
+            original_bytes
+        );
+    }
+
+    #[test]
+    fn live_swap_guard_preserves_video_stream_tokens_drains_readers_and_yields_when_busy() {
+        let (temp, paths, synth) = setup_synthetic_viewer_env();
+        save_vault_for_synthetic_account(&temp.path().join("workspace"), &synth, None);
+        let video_dir = synth.source_account_dir.join("msg").join("video").join("2025-11");
+        must_ok(fs::create_dir_all(&video_dir), "创建测试视频目录");
+        let mut video_bytes =
+            vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+        for idx in 12_u8..=96 {
+            video_bytes.push(idx);
+        }
+        must_ok(
+            fs::write(
+                video_dir.join(format!("{}.mp4", synth.missing_video_md5)),
+                &video_bytes,
+            ),
+            "写入测试视频文件",
+        );
+
+        let state = ViewerState::default();
+
+        // 1. 占用 WriteGuard 期间，try_acquire_live_swap_guard 必须立即返回 Ok(None) 让步
+        {
+            let _wg = must_ok(state.acquire_write_guard(&synth.account_id), "获取排他写守卫");
+            let yielded = must_ok(
+                state.try_acquire_live_swap_guard(&synth.account_id),
+                "忙碌让步不得报错",
+            );
+            assert!(yielded.is_none(), "ACCOUNT_BUSY 期间必须返回 Ok(None) 让步");
+        }
+
+        // 2. 预热 ViewerSession 并签发视频流令牌
+        let resolved_video = must_ok(
+            resolve_viewer_video_with_paths(
+                &paths,
+                &state,
+                &ResolveViewerVideoInput {
+                    md5: Some(synth.missing_video_md5.clone()),
+                    timestamp: Some(1_764_317_400),
+                },
+                false,
+            ),
+            "签发视频流令牌",
+        );
+        assert_eq!(resolved_video.status, "stream_ready");
+        let Some(stream_url) = resolved_video.stream_url else {
+            panic!("预期返回 stream_url");
+        };
+        let token = stream_url.rsplit('/').next().unwrap_or_default().to_owned();
+        assert_eq!(token.len(), 32);
+        assert!(state.has_cached_session());
+
+        let range_req = must_ok(
+            tauri::http::Request::builder()
+                .method("GET")
+                .uri(format!("http://chatfolio-media.localhost/video/{token}"))
+                .header("Range", "bytes=0-15")
+                .body(Vec::new()),
+            "构造 Range 请求",
+        );
+        let initial_resp = handle_video_protocol_request(&state, &range_req);
+        assert_eq!(initial_resp.status(), tauri::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(initial_resp.body().as_slice(), &video_bytes[0..=15]);
+
+        // 3. 在途只读请求存在时，try_acquire_live_swap_guard 须等待读归零，随后仅关闭会话并保留视频流令牌
+        let read_guard = must_ok(state.acquire_read_guard(&synth.account_id), "模拟在途读请求");
+        let state_bg = state.clone();
+        let acc_bg = synth.account_id.clone();
+        let acquired_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_bg = Arc::clone(&acquired_flag);
+
+        let swap_thread = thread::spawn(move || {
+            let guard_opt = must_ok(
+                state_bg.try_acquire_live_swap_guard(&acc_bg),
+                "排空读后获取 LiveSwapGuard",
+            );
+            acquired_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            guard_opt
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            !acquired_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "在途读者未归零前不得提前完成切库"
+        );
+        drop(read_guard);
+
+        let Some(swap_guard) = must_ok(swap_thread.join(), "等待切库线程") else {
+            panic!("无写锁竞争时必须成功获取 LiveSwapGuard");
+        };
+        assert!(acquired_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.has_cached_session(), "旧 ViewerSession 连接句柄必须已关闭移除");
+        assert!(state.is_account_busy(&synth.account_id));
+
+        // 切库瞬间视频流令牌保留但因账号正处于切库窗口返回 503，而不是 404 销毁令牌
+        let during_swap = handle_video_protocol_request(&state, &range_req);
+        assert_eq!(during_swap.status(), tauri::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        // 4. 释放 LiveSwapGuard 后，原视频流令牌依然有效并正常继续分片拉流
+        drop(swap_guard);
+        assert!(!state.is_account_busy(&synth.account_id));
+        let after_swap = handle_video_protocol_request(&state, &range_req);
+        assert_eq!(after_swap.status(), tauri::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(after_swap.body().as_slice(), &video_bytes[0..=15]);
     }
 }

@@ -130,6 +130,11 @@ impl KeyHex {
         &self.raw
     }
 
+    #[must_use]
+    pub(crate) const fn fingerprint_prefix(&self) -> [u8; 4] {
+        self.fingerprint_prefix
+    }
+
     /// 返回不可逆的 8 位十六进制脱敏指纹（`fp:xxxxxxxx`）。
     #[must_use]
     pub fn redacted_tag(&self) -> String {

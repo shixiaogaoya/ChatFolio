@@ -6,12 +6,16 @@ import {
   getSyntheticFtsStatus,
   syncSyntheticFtsIndex,
 } from "@/lib/syntheticSearchDemo";
+import { appendSyntheticLiveMessage } from "@/lib/syntheticViewerDemo";
 import type {
   AppError,
   CleanMediaCacheInput,
   DecryptEntryDto,
   FtsSyncSummaryDto,
   IncrementalSyncReportDto,
+  LiveSyncStateKind,
+  LiveSyncStatusDto,
+  LiveSyncUpdatedEventDto,
   MediaCacheCleanReportDto,
   MediaCacheStatsDto,
   RunIncrementalSyncInput,
@@ -381,4 +385,254 @@ export function cleanSyntheticMediaCache(
     remaining_files: toKeep.length,
     remaining_bytes: remainingBytes,
   };
+}
+
+// ---------------------------------------------------------------------------
+// add-live-sync 纯浏览器合成实时同步演示状态机与事件总线
+// ---------------------------------------------------------------------------
+
+let syntheticLiveSyncEnabled = true;
+let syntheticLiveSyncBusy = false;
+let syntheticLiveLastChangeDetectedUnix: number | null = 1_764_320_000;
+let syntheticLiveLastFastPatchedCount = 2;
+let syntheticLiveLastFullDecryptedCount = 0;
+let syntheticLiveFtsPending = false;
+let syntheticFtsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+const liveStatusListeners = new Set<(status: LiveSyncStatusDto) => void>();
+const liveUpdatedListeners = new Set<(event: LiveSyncUpdatedEventDto) => void>();
+
+export function getSyntheticLiveSyncEnabled(): boolean {
+  return syntheticLiveSyncEnabled;
+}
+
+export function getSyntheticLiveSyncStatus(
+  accountId?: string | null,
+): LiveSyncStatusDto {
+  const resolvedAccountId = resolveDemoAccountId(accountId);
+  if (resolvedAccountId !== SYNTH_ACCOUNT_ID) {
+    return {
+      enabled: syntheticLiveSyncEnabled,
+      account_id: resolvedAccountId,
+      state: "unsupported_source",
+      status_message:
+        "演示账号尚未完成初始化与保险库绑定，暂不支持实时监听。",
+      last_synced_unix: null,
+      last_change_detected_unix: null,
+      last_fast_patched_count: 0,
+      last_full_decrypted_count: 0,
+      missing_key_dbs: [],
+      fts_pending: false,
+      last_error_code: null,
+      last_error_message: null,
+    };
+  }
+
+  let state: LiveSyncStateKind;
+  let statusMessage: string;
+  if (syntheticLiveSyncBusy || syntheticIsSyncing) {
+    state = "syncing";
+    statusMessage = "正在增量解密并合并运行期 -wal 帧...";
+  } else if (!syntheticLiveSyncEnabled) {
+    state = "paused";
+    statusMessage = "实时同步已暂停，恢复监听后将自动续接本地增量检测。";
+  } else {
+    state = "watching";
+    statusMessage = syntheticLiveFtsPending
+      ? "实时监听中（后台静默窗口后将自动追平全文索引）"
+      : "正在只读监听合成微信目录变化";
+  }
+
+  return {
+    enabled: syntheticLiveSyncEnabled,
+    account_id: SYNTH_ACCOUNT_ID,
+    state,
+    status_message: statusMessage,
+    last_synced_unix: syntheticLastSyncedUnix,
+    last_change_detected_unix: syntheticLiveLastChangeDetectedUnix,
+    last_fast_patched_count: syntheticLiveLastFastPatchedCount,
+    last_full_decrypted_count: syntheticLiveLastFullDecryptedCount,
+    missing_key_dbs: [],
+    fts_pending: syntheticLiveFtsPending,
+    last_error_code: null,
+    last_error_message: null,
+  };
+}
+
+function emitLiveStatus(accountId?: string | null): LiveSyncStatusDto {
+  const snapshot = getSyntheticLiveSyncStatus(accountId);
+  for (const listener of liveStatusListeners) {
+    listener(snapshot);
+  }
+  return snapshot;
+}
+
+function emitLiveUpdated(event: LiveSyncUpdatedEventDto): void {
+  for (const listener of liveUpdatedListeners) {
+    listener(event);
+  }
+}
+
+function scheduleSyntheticFtsFlush(accountId: string): void {
+  if (syntheticFtsFlushTimer !== null) {
+    clearTimeout(syntheticFtsFlushTimer);
+  }
+  syntheticFtsFlushTimer = setTimeout(() => {
+    syntheticFtsFlushTimer = null;
+    if (!syntheticLiveSyncEnabled) {
+      return;
+    }
+    syntheticLiveFtsPending = false;
+    emitLiveStatus(accountId);
+  }, 2200);
+}
+
+export function onSyntheticLiveStatus(
+  handler: (status: LiveSyncStatusDto) => void,
+): () => void {
+  liveStatusListeners.add(handler);
+  return () => {
+    liveStatusListeners.delete(handler);
+  };
+}
+
+export function onSyntheticLiveUpdated(
+  handler: (event: LiveSyncUpdatedEventDto) => void,
+): () => void {
+  liveUpdatedListeners.add(handler);
+  return () => {
+    liveUpdatedListeners.delete(handler);
+  };
+}
+
+export async function setSyntheticLiveSyncEnabled(
+  enabled: boolean,
+  accountId?: string | null,
+): Promise<LiveSyncStatusDto> {
+  syntheticLiveSyncEnabled = enabled;
+  if (!enabled) {
+    if (syntheticFtsFlushTimer !== null) {
+      clearTimeout(syntheticFtsFlushTimer);
+      syntheticFtsFlushTimer = null;
+    }
+    syntheticLiveFtsPending = false;
+  }
+  return emitLiveStatus(accountId);
+}
+
+export async function triggerSyntheticLiveSyncNow(
+  accountId?: string | null,
+): Promise<LiveSyncStatusDto> {
+  const resolvedAccountId = resolveDemoAccountId(accountId);
+  if (resolvedAccountId !== SYNTH_ACCOUNT_ID) {
+    return emitLiveStatus(resolvedAccountId);
+  }
+  if (syntheticIsSyncing || syntheticLiveSyncBusy) {
+    throw {
+      code: "ACCOUNT_BUSY",
+      message: "当前账号正在执行同步任务，请稍后重试。",
+      hint: "实时同步已让步并合并排队，请等待当前操作结束。",
+    } satisfies AppError;
+  }
+
+  syntheticLiveSyncBusy = true;
+  emitLiveStatus(resolvedAccountId);
+
+  try {
+    await sleep(160);
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const changedPaths =
+      syntheticChangedDbs.length > 0
+        ? syntheticChangedDbs.map((item) => item.relative_path)
+        : ["session.db", "message/message_1.db"];
+    const fastPatchedCount = Math.max(1, changedPaths.length);
+
+    syntheticLastSyncedUnix = nowUnix;
+    syntheticLiveLastChangeDetectedUnix = nowUnix;
+    syntheticLiveLastFastPatchedCount = fastPatchedCount;
+    syntheticLiveLastFullDecryptedCount = 0;
+    syntheticChangedDbs = [];
+    syntheticLiveFtsPending = true;
+    syntheticLiveSyncBusy = false;
+
+    const updatedEvent: LiveSyncUpdatedEventDto = {
+      account_id: SYNTH_ACCOUNT_ID,
+      synced_at_unix: nowUnix,
+      changed_dbs: changedPaths,
+      fast_patched_count: fastPatchedCount,
+      full_decrypted_count: 0,
+      wal_frames_applied: 2,
+      contact_changed: false,
+      session_changed: true,
+      message_changed: true,
+      missing_key_dbs: [],
+      fts_scheduled: true,
+    };
+
+    emitLiveUpdated(updatedEvent);
+    const status = emitLiveStatus(resolvedAccountId);
+    scheduleSyntheticFtsFlush(resolvedAccountId);
+    return status;
+  } finally {
+    syntheticLiveSyncBusy = false;
+  }
+}
+
+export async function simulateSyntheticLiveMessage(
+  sessionId?: string | null,
+): Promise<LiveSyncUpdatedEventDto> {
+  if (!syntheticLiveSyncEnabled) {
+    throw {
+      code: "LIVE_SYNC_PAUSED",
+      message: "实时同步当前已暂停，请先恢复监听后再模拟收到新消息。",
+      hint: "点击右上角或同步管理总控卡中的「恢复」开关即可继续演示。",
+    } satisfies AppError;
+  }
+  if (syntheticIsSyncing || syntheticLiveSyncBusy) {
+    throw {
+      code: "ACCOUNT_BUSY",
+      message: "正在处理上一次合成同步事件，请稍后再试。",
+      hint: "单飞合并保护已激活。",
+    } satisfies AppError;
+  }
+
+  syntheticLiveSyncBusy = true;
+  emitLiveStatus(SYNTH_ACCOUNT_ID);
+
+  try {
+    await sleep(100);
+    const appended = appendSyntheticLiveMessage(sessionId);
+    const nowUnix = Math.max(
+      Math.floor(Date.now() / 1000),
+      appended.message.timestamp,
+    );
+
+    syntheticLastSyncedUnix = nowUnix;
+    syntheticLiveLastChangeDetectedUnix = nowUnix;
+    syntheticLiveLastFastPatchedCount = 2;
+    syntheticLiveLastFullDecryptedCount = 0;
+    syntheticLiveFtsPending = true;
+    syntheticLiveSyncBusy = false;
+
+    const event: LiveSyncUpdatedEventDto = {
+      account_id: SYNTH_ACCOUNT_ID,
+      synced_at_unix: nowUnix,
+      changed_dbs: ["session.db", `message/${appended.message.shard}`],
+      fast_patched_count: 2,
+      full_decrypted_count: 0,
+      wal_frames_applied: 3,
+      contact_changed: false,
+      session_changed: true,
+      message_changed: true,
+      missing_key_dbs: [],
+      fts_scheduled: true,
+    };
+
+    emitLiveUpdated(event);
+    emitLiveStatus(SYNTH_ACCOUNT_ID);
+    scheduleSyntheticFtsFlush(SYNTH_ACCOUNT_ID);
+    return event;
+  } finally {
+    syntheticLiveSyncBusy = false;
+  }
 }

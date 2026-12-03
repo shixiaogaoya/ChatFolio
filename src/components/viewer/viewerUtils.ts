@@ -252,6 +252,7 @@ export interface ViewerMediaLoader {
     sessionId: string;
     kind: "image" | "emoji";
     variant: "thumb" | "original";
+    forceRefresh?: boolean;
     isStale?: () => boolean;
   }) => Promise<{
     url: string | null;

@@ -1668,3 +1668,124 @@ export function saveSyntheticViewerAttachmentAs(
     byte_len: 20_480,
   };
 }
+
+let syntheticLiveMessageSeq = 0;
+
+const SYNTH_LIVE_MESSAGE_TEMPLATES: readonly string[] = [
+  "实时同步消息：已通过只读 WAL 增量帧无感追加，不打断语音播放与大图预览。",
+  "状态检查通过：媒体缓存池与当前视口滚动锚点均保持稳定[强]。",
+  "提示：向上翻看历史消息时，新消息会收束在底部「有 N 条新消息」胶囊中。",
+];
+
+/**
+ * 仅在纯浏览器预览模式（`!isDesktopHost()`）下使用，向指定 `wxid_synthetic_*` 会话追加一条合成实时消息。
+ */
+export function appendSyntheticLiveMessage(targetSessionId?: string | null): {
+  sessionId: string;
+  message: ViewerMessageDto;
+} {
+  const requested = targetSessionId?.trim();
+  const targetSession =
+    (requested
+      ? SYNTH_SESSIONS.find((item) => item.session_id === requested)
+      : undefined) ?? SYNTH_SESSIONS[0];
+
+  const sessionId = targetSession.session_id;
+  if (!SYNTH_MESSAGES_BY_SESSION[sessionId]) {
+    SYNTH_MESSAGES_BY_SESSION[sessionId] = buildFallbackSessionMessages(sessionId);
+  }
+
+  const list = SYNTH_MESSAGES_BY_SESSION[sessionId];
+  let maxTimestamp = targetSession.last_timestamp;
+  let maxLocalId = 200;
+  let maxServerId = 70_000;
+  for (const item of list) {
+    if (item.timestamp > maxTimestamp) {
+      maxTimestamp = item.timestamp;
+    }
+    if (item.local_id >= maxLocalId) {
+      maxLocalId = item.local_id;
+    }
+    if (item.server_id >= maxServerId) {
+      maxServerId = item.server_id;
+    }
+  }
+
+  syntheticLiveMessageSeq += 1;
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const nextTimestamp = Math.max(nowUnix, maxTimestamp + 1);
+  const nextLocalId = maxLocalId + 1;
+  const nextServerId = maxServerId + 1;
+
+  const isGroup = targetSession.is_group;
+  const senderId = isGroup ? "wxid_synthetic_peer_02" : sessionId;
+  const senderName = isGroup
+    ? "周默"
+    : sessionId === "wxid_synthetic_peer_01"
+      ? "林安"
+      : targetSession.title;
+
+  const useImageSample = syntheticLiveMessageSeq % 4 === 0;
+  let newMessage: ViewerMessageDto;
+  let preview: string;
+
+  if (useImageSample) {
+    preview = isGroup ? `${senderName}: [图片]` : "[图片]";
+    newMessage = {
+      local_id: nextLocalId,
+      server_id: nextServerId,
+      session_id: sessionId,
+      sender_id: senderId,
+      sender_name: senderName,
+      is_self: false,
+      timestamp: nextTimestamp,
+      text: "[图片]",
+      shard: "message_1.db",
+      raw_type: 3,
+      full_local_type: 3,
+      compress_flag: 0,
+      was_zstd_compressed: false,
+      content: {
+        type: "image",
+        md5: SYNTH_MD5.IMAGE_NORMAL,
+        length: 428_910,
+        thumb_length: 24_600,
+      },
+    };
+  } else {
+    const template =
+      SYNTH_LIVE_MESSAGE_TEMPLATES[
+        (syntheticLiveMessageSeq - 1) % SYNTH_LIVE_MESSAGE_TEMPLATES.length
+      ];
+    const bodyText = `#${syntheticLiveMessageSeq} ${template}`;
+    preview = isGroup ? `${senderName}: ${bodyText}` : bodyText;
+    newMessage = {
+      local_id: nextLocalId,
+      server_id: nextServerId,
+      session_id: sessionId,
+      sender_id: senderId,
+      sender_name: senderName,
+      is_self: false,
+      timestamp: nextTimestamp,
+      text: bodyText,
+      shard: "message_1.db",
+      raw_type: 1,
+      full_local_type: 1,
+      compress_flag: 0,
+      was_zstd_compressed: false,
+      content: {
+        type: "text",
+        text: bodyText,
+      },
+    };
+  }
+
+  list.push(newMessage);
+  targetSession.last_timestamp = nextTimestamp;
+  targetSession.last_message_preview = preview;
+
+  return {
+    sessionId,
+    message: newMessage,
+  };
+}

@@ -1,6 +1,8 @@
 //! `SQLCipher` 4 加密库解密、`-wal` 帧合并、`KeySet` 解析与 `rayon` 增量并行管线集成测试。
 
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 
 use chatfolio_core_crypto::test_support::{
@@ -10,11 +12,13 @@ use chatfolio_core_crypto::test_support::{
     write_synthetic_raw_key_encrypted_db,
 };
 use chatfolio_core_crypto::{
-    CryptoError, DecryptAccountOptions, DecryptManifest, KeyHex, KeyMode, KeySet, KeyVerifyStatus,
-    OfflineV2MediaKey, ResolvedKeyMode, SQLCIPHER4_PAGE_SIZE, SQLITE_HEADER_MAGIC,
-    SyncDbChangeReason, decrypt_account, decrypt_database, inspect_account_sync_diff,
-    verify_decrypted_sqlite_smoke, verify_first_page, verify_first_page_file,
-    verify_first_page_file_with_mode, verify_first_page_with_mode, wal_path_for,
+    CryptoError, DecryptAccountOptions, DecryptManifest, DerivedDbKeyCache, KeyHex, KeyMode,
+    KeySet, KeyVerifyStatus, OfflineV2MediaKey, ResolvedKeyMode, SQLCIPHER4_PAGE_SIZE,
+    SQLITE_HEADER_MAGIC, SyncDbChangeReason, SyncPrepareOptions, cfpatch_path_for,
+    commit_prepared_account_sync, decrypt_account, decrypt_database, inspect_account_sync_diff,
+    prepare_account_sync, recover_pending_wal_patches, verify_decrypted_sqlite_smoke,
+    verify_first_page, verify_first_page_file, verify_first_page_file_with_mode,
+    verify_first_page_with_mode, wal_path_for,
 };
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -1147,4 +1151,530 @@ fn build_msg_wal_frames(
             }
         })
         .collect())
+}
+
+fn build_tx_frames_from_sql(
+    scratch: &Path,
+    file_name: &str,
+    statements: &[&str],
+) -> Result<Vec<SyntheticWalFrame>, CryptoError> {
+    let plain = build_plaintext_sqlite_with_reserve(scratch, file_name, statements)?;
+    let total_pages = u32::try_from(plain.len() / SQLCIPHER4_PAGE_SIZE).unwrap_or(1);
+    Ok((1..=total_pages)
+        .map(|p| {
+            let start = usize::try_from(p - 1).unwrap_or(0) * SQLCIPHER4_PAGE_SIZE;
+            SyntheticWalFrame {
+                pgno: p,
+                db_size: if p == total_pages { total_pages } else { 0 },
+                plain_page: plain[start..start + SQLCIPHER4_PAGE_SIZE].to_vec(),
+            }
+        })
+        .collect())
+}
+
+#[test]
+fn legacy_manifest_deserializes_with_none_baselines_and_backfills_on_sync() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp
+        .path()
+        .join("xwechat_files")
+        .join("wxid_synthetic_legacy")
+        .join("db_storage");
+    let workspace = tmp.path().join("workspace");
+    let key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let key_set = KeySet::with_master_key(key.clone());
+
+    write_synthetic_raw_key_encrypted_db(
+        &scratch,
+        &db_storage.join("contact/contact.db"),
+        &key,
+        [0x11_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'contact_legacy');",
+        ],
+    )?;
+    let wal_frames = build_tx_frames_from_sql(
+        &scratch,
+        "contact_wal_init.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'contact_legacy_wal');",
+        ],
+    )?;
+    let wal_bytes =
+        build_encrypted_wal_with_raw_enc_key(&key, &[0x11_u8; 16], (101, 202), 1, false, &wal_frames)?;
+    fs::write(wal_path_for(&db_storage.join("contact/contact.db")), wal_bytes)?;
+
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_legacy");
+    let first = decrypt_account(&opts, &key_set)?;
+    assert_eq!(first.decrypted, 1);
+    assert_eq!(first.wal_fast_patched, 0);
+
+    // 模拟历史旧版 manifest.json（移除全部新增 WAL 与目标库基线字段）
+    let mut manifest_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(opts.manifest_path())?)?;
+    if let Some(entry_obj) = manifest_val
+        .get_mut("entries")
+        .and_then(|e| e.get_mut("contact/contact.db"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for field in [
+            "wal_salt1",
+            "wal_salt2",
+            "wal_committed_frames",
+            "wal_last_csum",
+            "target_byte_len",
+            "target_change_counter",
+        ] {
+            entry_obj.remove(field);
+        }
+    }
+    let legacy_text = serde_json::to_string_pretty(&manifest_val)?;
+    fs::write(opts.manifest_path(), legacy_text)?;
+
+    let loaded_legacy = DecryptManifest::load_or_default(&opts.manifest_path())?;
+    let legacy_entry = loaded_legacy
+        .entries
+        .get("contact/contact.db")
+        .ok_or("缺少旧版清单条目")?;
+    assert_eq!(legacy_entry.wal_salt1, None);
+    assert_eq!(legacy_entry.wal_committed_frames, None);
+    assert_eq!(legacy_entry.target_byte_len, None);
+    assert_eq!(legacy_entry.target_change_counter, None);
+
+    // 即使源库未变，缺失基线时也必须安全触发一次整库解密以补齐基线，绝不报错
+    let backfill = decrypt_account(&opts, &key_set)?;
+    assert_eq!(backfill.decrypted, 1);
+    assert_eq!(backfill.skipped, 0);
+    assert_eq!(backfill.wal_fast_patched, 0);
+
+    let updated_manifest = DecryptManifest::load_or_default(&opts.manifest_path())?;
+    let updated_entry = updated_manifest
+        .entries
+        .get("contact/contact.db")
+        .ok_or("缺少补齐后的清单条目")?;
+    assert_eq!(updated_entry.wal_salt1, Some(101));
+    assert_eq!(updated_entry.wal_salt2, Some(202));
+    assert!(updated_entry.wal_committed_frames.is_some());
+    assert!(updated_entry.wal_last_csum.is_some());
+    assert!(updated_entry.target_byte_len.is_some());
+    assert!(updated_entry.target_change_counter.is_some());
+
+    // 补齐基线后再次同步全部增量跳过
+    let clean = decrypt_account(&opts, &key_set)?;
+    assert_eq!(clean.decrypted, 0);
+    assert_eq!(clean.skipped, 1);
+    Ok(())
+}
+
+struct RawWalAppendCtx<'a> {
+    scratch: &'a Path,
+    key: &'a KeyHex,
+    db_salt: [u8; 16],
+    wal_salts: (u32, u32),
+    wal_path: std::path::PathBuf,
+    frames: Vec<SyntheticWalFrame>,
+    wal_bytes: Vec<u8>,
+}
+
+impl<'a> RawWalAppendCtx<'a> {
+    fn init(
+        scratch: &'a Path,
+        key: &'a KeyHex,
+        db_salt: [u8; 16],
+        wal_salts: (u32, u32),
+        wal_path: std::path::PathBuf,
+        init_name: &str,
+        init_label: &str,
+    ) -> Result<Self, CryptoError> {
+        let sql = format!("INSERT INTO items VALUES (1, '{init_label}');");
+        let frames = build_tx_frames_from_sql(
+            scratch,
+            init_name,
+            &["CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);", &sql],
+        )?;
+        let wal_bytes =
+            build_encrypted_wal_with_raw_enc_key(key, &db_salt, wal_salts, 1, false, &frames)?;
+        fs::write(&wal_path, &wal_bytes)
+            .map_err(|err| CryptoError::io("写入初始测试 WAL 失败", &err))?;
+        Ok(Self {
+            scratch,
+            key,
+            db_salt,
+            wal_salts,
+            wal_path,
+            frames,
+            wal_bytes,
+        })
+    }
+
+    fn append(&mut self, tmp_name: &str, label: &str) -> Result<(), CryptoError> {
+        let sql = format!("INSERT INTO items VALUES (1, '{label}');");
+        let tx = build_tx_frames_from_sql(
+            self.scratch,
+            tmp_name,
+            &["CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);", &sql],
+        )?;
+        self.frames.extend(tx);
+        let next_wal = build_encrypted_wal_with_raw_enc_key(
+            self.key,
+            &self.db_salt,
+            self.wal_salts,
+            1,
+            false,
+            &self.frames,
+        )?;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|err| CryptoError::io("追加测试 WAL 失败", &err))?;
+        f.write_all(&next_wal[self.wal_bytes.len()..])
+            .map_err(|err| CryptoError::io("写入追加 WAL 字节失败", &err))?;
+        self.wal_bytes = next_wal;
+        Ok(())
+    }
+}
+
+fn write_raw_item_db(
+    scratch: &Path,
+    dest: &Path,
+    key: &KeyHex,
+    salt: [u8; 16],
+    label: &str,
+) -> Result<(), CryptoError> {
+    let sql = format!("INSERT INTO items VALUES (1, '{label}');");
+    write_synthetic_raw_key_encrypted_db(
+        scratch,
+        dest,
+        key,
+        salt,
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);", &sql],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn wal_fastsync_hits_on_consecutive_appends_and_falls_back_on_reset_or_counter_mismatch() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp.path().join("xwechat_files").join("wxid_synthetic_fast").join("db_storage");
+    let workspace = tmp.path().join("workspace");
+    let key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let key_set = KeySet::with_master_key(key.clone());
+
+    let contact_src = db_storage.join("contact/contact.db");
+    let msg_src = db_storage.join("message/message_0.db");
+    write_raw_item_db(&scratch, &contact_src, &key, [0x11_u8; 16], "contact_static")?;
+    write_raw_item_db(&scratch, &msg_src, &key, [0x22_u8; 16], "msg_base")?;
+
+    let mut wal_ctx = RawWalAppendCtx::init(
+        &scratch,
+        &key,
+        [0x22_u8; 16],
+        (0x1020_3040_u32, 0x5060_7080_u32),
+        wal_path_for(&msg_src),
+        "msg_tx1.sqlite",
+        "msg_tx1",
+    )?;
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_fast");
+    let first = decrypt_account(&opts, &key_set)?;
+    assert_eq!((first.total_found, first.decrypted, first.wal_fast_patched), (2, 2, 0));
+
+    for (name, label) in [("msg_tx2.sqlite", "msg_tx2_fast"), ("msg_tx3.sqlite", "msg_tx3_fast")] {
+        wal_ctx.append(name, label)?;
+        let fast = decrypt_account(&opts, &key_set)?;
+        assert_eq!((fast.decrypted, fast.skipped, fast.wal_fast_patched), (1, 1, 1));
+        assert_eq!(query_first_label(&opts.target_db_dir().join("message/message_0.db"))?, label);
+        assert!(!cfpatch_path_for(&opts.target_db_dir().join("message/message_0.db")).exists());
+    }
+
+    // 节点 4 模拟：目标库 change_counter 与清单不一致 -> 自动回退整库解密
+    let target_msg = opts.target_db_dir().join("message/message_0.db");
+    let mut target_bytes = fs::read(&target_msg)?;
+    target_bytes[27] ^= 0x01;
+    fs::write(&target_msg, target_bytes)?;
+    let fallback_cc = decrypt_account(&opts, &key_set)?;
+    assert_eq!((fallback_cc.decrypted, fallback_cc.wal_fast_patched), (1, 0));
+
+    // WAL 换盐重置 -> 自动回退整库解密
+    let tx4_frames = build_tx_frames_from_sql(
+        &scratch,
+        "msg_tx4.sqlite",
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'msg_tx4_resalt');",
+        ],
+    )?;
+    let wal_resalt = build_encrypted_wal_with_raw_enc_key(
+        &key,
+        &[0x22_u8; 16],
+        (0x9999_0001, 0x8888_0002),
+        2,
+        false,
+        &tx4_frames,
+    )?;
+    fs::write(&wal_ctx.wal_path, wal_resalt)?;
+    let fallback_salt = decrypt_account(&opts, &key_set)?;
+    assert_eq!((fallback_salt.decrypted, fallback_salt.wal_fast_patched), (1, 0));
+    assert_eq!(query_first_label(&target_msg)?, "msg_tx4_resalt");
+    Ok(())
+}
+
+#[test]
+fn two_phase_prepare_commit_allow_missing_keys_cache_and_drop_cleanup() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp
+        .path()
+        .join("xwechat_files")
+        .join("wxid_synthetic_2phase")
+        .join("db_storage");
+    let workspace = tmp.path().join("workspace");
+    let master_key = KeyHex::from_passphrase_hex(MASTER_HEX)?;
+    let missing_key = KeyHex::from_passphrase_hex(ALT_HEX)?;
+
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("contact/contact.db"),
+        &master_key,
+        [0x11_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'contact_v1');",
+        ],
+    )?;
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("message/message_0.db"),
+        &master_key,
+        [0x22_u8; 16],
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);",
+            "INSERT INTO items VALUES (1, 'msg0_v1');",
+        ],
+    )?;
+    write_synthetic_encrypted_db(
+        &scratch,
+        &db_storage.join("message/message_1.db"),
+        &missing_key,
+        [0x33_u8; 16],
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);"],
+    )?;
+
+    let mut partial_keyset = KeySet::new();
+    partial_keyset.insert_db_key("contact/contact.db", master_key.clone());
+    partial_keyset.insert_db_key("message/message_0.db", master_key);
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_2phase");
+
+    // 1. 严格模式缺密钥报错且无 .tmp 残留
+    let strict_err = prepare_account_sync(
+        &opts,
+        &partial_keyset,
+        &SyncPrepareOptions::default(),
+        None,
+    )
+    .err()
+    .ok_or("严格模式缺密钥必须报错")?;
+    assert_eq!(
+        strict_err,
+        CryptoError::MissingKey {
+            rel_path: "message/message_1.db".to_owned()
+        }
+    );
+    assert!(!has_any_tmp_files(&opts.target_db_dir())?);
+
+    // 2. allow_missing_keys=true + DerivedDbKeyCache 准备后直接 Drop -> 自动清理 .tmp
+    let mut cache = DerivedDbKeyCache::new();
+    let allow_opts = SyncPrepareOptions {
+        filter_rel_paths: None,
+        allow_missing_keys: true,
+    };
+    {
+        let prepared_drop =
+            prepare_account_sync(&opts, &partial_keyset, &allow_opts, Some(&mut cache))?;
+        assert_eq!(
+            prepared_drop.missing_key_dbs(),
+            &["message/message_1.db".to_owned()]
+        );
+        assert!(prepared_drop.has_pending_changes());
+        assert_eq!(prepared_drop.full_swap_count(), 2);
+        assert!(has_any_tmp_files(&opts.target_db_dir())?);
+    }
+    assert!(!has_any_tmp_files(&opts.target_db_dir())?);
+    assert!(!opts.manifest_path().exists());
+    assert_eq!(cache.len(), 2);
+    assert_eq!(format!("{cache:?}"), "DerivedDbKeyCache { entries: 2 }");
+
+    // 3. 复用缓存提交 -> 已知分片成功落盘，未知分片记入 missing_key_dbs
+    let prepared_commit =
+        prepare_account_sync(&opts, &partial_keyset, &allow_opts, Some(&mut cache))?;
+    assert_eq!(
+        prepared_commit.missing_key_dbs,
+        vec!["message/message_1.db".to_owned()]
+    );
+    let summary1 = commit_prepared_account_sync(prepared_commit)?;
+    assert_eq!(summary1.decrypted, 2);
+    assert_eq!(summary1.wal_fast_patched, 0);
+    assert_eq!(
+        query_first_label(&opts.target_db_dir().join("message/message_0.db"))?,
+        "msg0_v1"
+    );
+    Ok(())
+}
+
+#[test]
+fn two_phase_filter_rel_paths_and_stale_prepared_rejection() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp.path().join("xwechat_files").join("wxid_synthetic_filter").join("db_storage");
+    let workspace = tmp.path().join("workspace");
+    let master_key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+
+    write_raw_item_db(&scratch, &db_storage.join("contact/contact.db"), &master_key, [0x11_u8; 16], "contact_v1")?;
+    let msg_src = db_storage.join("message/message_0.db");
+    write_raw_item_db(&scratch, &msg_src, &master_key, [0x22_u8; 16], "msg0_v1")?;
+    let mut wal_ctx = RawWalAppendCtx::init(
+        &scratch,
+        &master_key,
+        [0x22_u8; 16],
+        (0x1111_2222, 0x3333_4444),
+        wal_path_for(&msg_src),
+        "msg0_init.sqlite",
+        "msg0_v1_wal",
+    )?;
+
+    let key_set = KeySet::with_master_key(master_key.clone());
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_filter");
+    decrypt_account(&opts, &key_set)?;
+
+    // 修改 contact.db（未在 filter 中）并对 message_0.db 追加 WAL（在 filter 中）
+    let scratch_v2 = scratch.join("v2");
+    fs::create_dir_all(&scratch_v2)?;
+    write_raw_item_db(&scratch_v2, &db_storage.join("contact/contact.db"), &master_key, [0x19_u8; 16], "contact_v2_unselected")?;
+    wal_ctx.append("msg0_tx2.sqlite", "msg0_v2_filtered_fast")?;
+
+    let mut filter = BTreeSet::new();
+    filter.insert("Message\\Message_0.db".to_owned());
+    let filtered_opts = SyncPrepareOptions {
+        filter_rel_paths: Some(filter),
+        allow_missing_keys: true,
+    };
+
+    let stale_prepared = prepare_account_sync(&opts, &key_set, &filtered_opts, None)?;
+    let fresh_prepared = prepare_account_sync(&opts, &key_set, &filtered_opts, None)?;
+    assert_eq!(fresh_prepared.wal_fast_patch_count(), 1);
+    let filtered_summary = commit_prepared_account_sync(fresh_prepared)?;
+    assert_eq!((filtered_summary.total_found, filtered_summary.decrypted, filtered_summary.wal_fast_patched), (1, 1, 1));
+    assert_eq!(query_first_label(&opts.target_db_dir().join("message/message_0.db"))?, "msg0_v2_filtered_fast");
+    assert_eq!(query_first_label(&opts.target_db_dir().join("contact/contact.db"))?, "contact_v1");
+    assert!(DecryptManifest::load_or_default(&opts.manifest_path())?.entries.contains_key("contact/contact.db"));
+
+    let stale_err = commit_prepared_account_sync(stale_prepared)
+        .err()
+        .ok_or("过期准备产物必须被拒绝")?;
+    assert!(matches!(stale_err, CryptoError::SourceModifiedDuringDecrypt { .. }));
+    assert!(!has_any_tmp_files(&opts.target_db_dir())?);
+    Ok(())
+}
+
+#[test]
+fn wal_append_concurrency_allows_same_salt_grow_and_rejects_shrink_or_salt_change() -> TestResult {
+    let tmp = TempDir::new()?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch)?;
+    let db_storage = tmp.path().join("xwechat_files").join("wxid_synthetic_conc").join("db_storage");
+    let workspace = tmp.path().join("workspace");
+    let key = KeyHex::from_raw_enc_hex(MASTER_HEX)?;
+    let key_set = KeySet::with_master_key(key.clone());
+
+    let msg_src = db_storage.join("message/message_0.db");
+    write_raw_item_db(&scratch, &msg_src, &key, [0x51_u8; 16], "v0")?;
+    let mut wal_ctx = RawWalAppendCtx::init(
+        &scratch,
+        &key,
+        [0x51_u8; 16],
+        (0xaaaa_0001_u32, 0xbbbb_0002_u32),
+        wal_path_for(&msg_src),
+        "c_tx1.sqlite",
+        "c_v1",
+    )?;
+
+    let opts = DecryptAccountOptions::for_workspace(&db_storage, &workspace, "wxid_synthetic_conc");
+    assert_eq!(decrypt_account(&opts, &key_set)?.decrypted, 1);
+
+    // 写入 tx2 后锁外 prepare，然后在 commit 前并发追加 tx3（同 salt 且只增不缩）
+    wal_ctx.append("c_tx2.sqlite", "c_v2_prepared")?;
+    let wal_at_tx2 = wal_ctx.wal_bytes.clone();
+    let prepared_tx2 = prepare_account_sync(&opts, &key_set, &SyncPrepareOptions::default(), None)?;
+    assert_eq!(prepared_tx2.wal_fast_patch_count(), 1);
+    wal_ctx.append("c_tx3.sqlite", "c_v3_concurrent_append")?;
+
+    assert_eq!(commit_prepared_account_sync(prepared_tx2)?.wal_fast_patched, 1);
+    let target_msg = opts.target_db_dir().join("message/message_0.db");
+    assert_eq!(query_first_label(&target_msg)?, "c_v2_prepared");
+
+    // 下次同步拾取并发追加的 tx3
+    assert_eq!(decrypt_account(&opts, &key_set)?.wal_fast_patched, 1);
+    assert_eq!(query_first_label(&target_msg)?, "c_v3_concurrent_append");
+
+    // WAL 缩小与换盐均必须返回 SourceModifiedDuringDecrypt
+    wal_ctx.append("c_tx4.sqlite", "c_v4")?;
+    let prepared_shrink = prepare_account_sync(&opts, &key_set, &SyncPrepareOptions::default(), None)?;
+    fs::write(&wal_ctx.wal_path, &wal_at_tx2)?;
+    assert_eq!(
+        commit_prepared_account_sync(prepared_shrink).err(),
+        Some(CryptoError::SourceModifiedDuringDecrypt {
+            rel_path: "message/message_0.db".to_owned()
+        })
+    );
+
+    fs::write(&wal_ctx.wal_path, &wal_ctx.wal_bytes)?;
+    let prepared_resalt = prepare_account_sync(&opts, &key_set, &SyncPrepareOptions::default(), None)?;
+    let mut longer_resalt = build_encrypted_wal_with_raw_enc_key(
+        &key,
+        &[0x51_u8; 16],
+        (0x7777_0001, 0x8888_0002),
+        2,
+        false,
+        &wal_ctx.frames,
+    )?;
+    longer_resalt.extend_from_slice(&[0_u8; 64]);
+    fs::write(&wal_ctx.wal_path, longer_resalt)?;
+    assert_eq!(
+        commit_prepared_account_sync(prepared_resalt).err(),
+        Some(CryptoError::SourceModifiedDuringDecrypt {
+            rel_path: "message/message_0.db".to_owned()
+        })
+    );
+    assert_eq!(query_first_label(&target_msg)?, "c_v3_concurrent_append");
+    assert_eq!(recover_pending_wal_patches(&opts.target_db_dir())?.rolled_back_patches, 0);
+    Ok(())
+}
+
+fn has_any_tmp_files(dir: &Path) -> Result<bool, std::io::Error> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if has_any_tmp_files(&path)? {
+                return Ok(true);
+            }
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

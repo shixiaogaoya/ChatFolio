@@ -4,8 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use chatfolio_core_crypto::{
-    DecryptAccountOptions, KeyHex, KeySet, OfflineV2MediaKey, SyncDbChangeReason, decrypt_account,
-    inspect_account_sync_diff,
+    DecryptAccountOptions, DecryptSummary, KeyHex, KeySet, OfflineV2MediaKey, SyncDbChangeReason,
+    decrypt_account, inspect_account_sync_diff,
 };
 use chatfolio_core_key::{
     load_and_verify_vault, read_secret_all_from_stdin, read_secret_line_from_stdin,
@@ -189,8 +189,8 @@ fn execute(args: &DecryptArgs) -> Result<(), String> {
         .count();
 
     println!(
-        "[decrypt] 汇总: total={}, decrypted={}, skipped={}, failed=0, wal_dbs_merged={wal_dbs_merged}, wal_frames_applied={wal_frames_total}",
-        summary.total_found, summary.decrypted, summary.skipped
+        "{}",
+        format_decrypt_summary_line(&summary, wal_dbs_merged, wal_frames_total)
     );
 
     for entry in &summary.entries {
@@ -386,4 +386,35 @@ pub fn print_help() {
     println!("  --use-vault                  从 accounts/<account_id>/vault.dpapi 加载并复验后解密");
     println!("  --force                      忽略增量清单，全量重新解密");
     println!("  --dry-run                    纯只读扫描源库与 manifest.json 输出增量差异摘要（无需密钥）");
+}
+
+fn format_decrypt_summary_line(
+    summary: &DecryptSummary,
+    wal_dbs_merged: usize,
+    wal_frames_total: usize,
+) -> String {
+    format!(
+        "[decrypt] 汇总: total={}, decrypted={}, skipped={}, failed=0, wal_fast_patched={}, wal_dbs_merged={wal_dbs_merged}, wal_frames_applied={wal_frames_total}",
+        summary.total_found, summary.decrypted, summary.skipped, summary.wal_fast_patched
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decrypt_summary_line_includes_wal_fast_patched_and_preserves_prefix() {
+        let summary = DecryptSummary {
+            total_found: 5,
+            decrypted: 2,
+            skipped: 3,
+            wal_fast_patched: 1,
+            entries: Vec::new(),
+        };
+        let line = format_decrypt_summary_line(&summary, 1, 4);
+        assert!(line.contains("total=5, decrypted=2, skipped=3, failed=0"));
+        assert!(line.contains("wal_fast_patched=1"));
+        assert!(line.contains("wal_dbs_merged=1, wal_frames_applied=4"));
+    }
 }
