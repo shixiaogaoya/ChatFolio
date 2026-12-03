@@ -2,7 +2,9 @@
 """生成 Tauri 发布构建期临时叠加配置 JSON（不修改基础 src-tauri/tauri.conf.json）。
 
 仅依赖 Python 3 标准库：
-- 固定注入 `bundle.externalBin = ["binaries/ffmpeg"]` 与 `bundle.targets = ["nsis"]`。
+- 支持 `--flavor full|lite`（默认 `full`）：
+  - `full`：注入 `bundle.externalBin = ["binaries/ffmpeg"]` 与 `bundle.targets = ["nsis"]`；
+  - `lite`：仅注入 `bundle.targets = ["nsis"]`（不含 `externalBin`）。
 - 当传入合法非空 `--updater-pubkey` 与 `--endpoints` 时，叠加 `bundle.createUpdaterArtifacts = true`
   及 `plugins.updater.{pubkey, endpoints}`。
 - 拒绝占位符公钥、私钥块头、非 HTTPS 端点与带凭据端点 URL。
@@ -68,12 +70,20 @@ def validate_updater_endpoints(raw_endpoints: Sequence[str]) -> list[str]:
     return endpoints
 
 
+ALLOWED_FLAVORS = ("full", "lite")
+
+
 def build_release_overlay(
     *,
+    flavor: str = "full",
     updater_pubkey: str | None = None,
     endpoints: Sequence[str] = (),
     require_updater: bool = False,
 ) -> dict[str, Any]:
+    flavor_clean = flavor.strip().lower()
+    if flavor_clean not in ALLOWED_FLAVORS:
+        raise ReleaseConfigError(f"不支持的构建变体 `{flavor}`，仅允许 full 或 lite")
+
     pubkey_clean = (updater_pubkey or "").strip()
     raw_endpoints = [ep.strip() for ep in endpoints if ep and ep.strip()]
 
@@ -86,11 +96,14 @@ def build_release_overlay(
     if has_pubkey != has_endpoints:
         raise ReleaseConfigError("`--updater-pubkey` 与 `--endpoints` 必须同时提供或同时省略")
 
+    bundle_overlay: dict[str, Any] = {
+        "targets": ["nsis"],
+    }
+    if flavor_clean == "full":
+        bundle_overlay["externalBin"] = ["binaries/ffmpeg"]
+
     overlay: dict[str, Any] = {
-        "bundle": {
-            "externalBin": ["binaries/ffmpeg"],
-            "targets": ["nsis"],
-        }
+        "bundle": bundle_overlay,
     }
 
     if has_pubkey and has_endpoints:
@@ -148,6 +161,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="可选：HTTPS 更新元数据端点（可重复传参或逗号分隔）",
     )
     parser.add_argument(
+        "--flavor",
+        choices=ALLOWED_FLAVORS,
+        default="full",
+        help="发布构建变体：full（默认含 FFmpeg sidecar）或 lite（纯净版不含 FFmpeg）",
+    )
+    parser.add_argument(
         "--require-updater",
         action="store_true",
         help="强制要求注入合法的 updater 公钥与 HTTPS 端点",
@@ -162,15 +181,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if output_resolved.name.lower() == "tauri.conf.json":
             raise ReleaseConfigError("严禁将叠加配置直接覆盖写入基础 `tauri.conf.json`")
         overlay = build_release_overlay(
+            flavor=args.flavor,
             updater_pubkey=args.updater_pubkey,
             endpoints=args.endpoints,
             require_updater=args.require_updater,
         )
         write_overlay_atomic(output_resolved, overlay)
         updater_enabled = "plugins" in overlay
+        external_bin = "binaries/ffmpeg" if args.flavor == "full" else "none"
         print(
             f"Release overlay generated: {output_resolved} "
-            f"(externalBin=binaries/ffmpeg, targets=nsis, updater={updater_enabled})"
+            f"(flavor={args.flavor}, externalBin={external_bin}, targets=nsis, updater={updater_enabled})"
         )
         return 0
     except ReleaseConfigError as exc:

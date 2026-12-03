@@ -88,11 +88,96 @@ pub fn build_updater_plugin<R: Runtime>() -> impl tauri::plugin::Plugin<R> {
 // 2. 前后端 1:1 对齐 DTO（与 src/lib/tauri.ts 严格一致）
 // ---------------------------------------------------------------------------
 
+/// 构建变体类型（由编译期环境变量 `CHATFOLIO_BUILD_FLAVOR` 决定：`full` 默认含内置 `FFmpeg`，`lite` 纯净版）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildFlavor {
+    #[default]
+    Full,
+    Lite,
+}
+
+/// 解析构建变体字符串（忽略首尾空白与大小写，仅 `"lite"` 解析为 [`BuildFlavor::Lite`]，其余回落 [`BuildFlavor::Full`]）。
+#[must_use]
+pub fn parse_build_flavor(raw: Option<&str>) -> BuildFlavor {
+    match raw.map(str::trim) {
+        Some(val) if val.eq_ignore_ascii_case("lite") => BuildFlavor::Lite,
+        _ => BuildFlavor::Full,
+    }
+}
+
+/// 返回当前编译期绑定的构建变体（默认 [`BuildFlavor::Full`]）。
+#[must_use]
+pub fn current_build_flavor() -> BuildFlavor {
+    parse_build_flavor(option_env!("CHATFOLIO_BUILD_FLAVOR"))
+}
+
+fn normalize_updater_os(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("macos") || trimmed.eq_ignore_ascii_case("darwin") {
+        return Some("darwin");
+    }
+    if trimmed.eq_ignore_ascii_case("windows") {
+        return Some("windows");
+    }
+    if trimmed.eq_ignore_ascii_case("linux") {
+        return Some("linux");
+    }
+    Some(trimmed)
+}
+
+fn normalize_updater_arch(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("x86") {
+        return Some("i686");
+    }
+    if trimmed.eq_ignore_ascii_case("arm") {
+        return Some("armv7");
+    }
+    Some(trimmed)
+}
+
+/// 根据构建变体与平台标识计算 `tauri-plugin-updater` 的目标键覆写：
+/// - `Full`：返回 `None`（沿用默认目标键 `windows-x86_64` 以向后兼容既有安装）；
+/// - `Lite`：返回 `Some("windows-x86_64-lite")` 等独立轨道键，避免纯净版被自更新覆回完整版。
+#[must_use]
+pub fn updater_target_for_flavor(flavor: BuildFlavor, os: &str, arch: &str) -> Option<String> {
+    match flavor {
+        BuildFlavor::Full => None,
+        BuildFlavor::Lite => {
+            let os_norm = normalize_updater_os(os)?;
+            let arch_norm = normalize_updater_arch(arch)?;
+            Some(format!(
+                "{}-{}-lite",
+                os_norm.to_ascii_lowercase(),
+                arch_norm.to_ascii_lowercase()
+            ))
+        }
+    }
+}
+
+/// 返回当前构建变体对应的更新器目标键覆写（仅 `Lite` 显式覆写为 `*-lite`）。
+#[must_use]
+pub fn current_updater_target_override() -> Option<String> {
+    updater_target_for_flavor(
+        current_build_flavor(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
 /// 当前自更新器只读状态汇总 DTO。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct UpdaterStatusDto {
     pub current_version: String,
+    pub build_flavor: BuildFlavor,
     pub configured: bool,
     pub pubkey_source: String,
     pub endpoints_count: usize,
@@ -728,10 +813,31 @@ pub fn build_updater_status_dto(
     portable_mode: bool,
     state: &UpdaterState,
 ) -> UpdaterStatusDto {
+    build_updater_status_dto_with_flavor(
+        current_version,
+        current_build_flavor(),
+        resolved,
+        cfg,
+        portable_mode,
+        state,
+    )
+}
+
+/// 使用显式 `build_flavor` 与上下文构造 [`UpdaterStatusDto`]（不发起任何网络请求，便于离线单测）。
+#[must_use]
+pub fn build_updater_status_dto_with_flavor(
+    current_version: String,
+    build_flavor: BuildFlavor,
+    resolved: &ResolvedUpdaterConfig,
+    cfg: &GlobalConfig,
+    portable_mode: bool,
+    state: &UpdaterState,
+) -> UpdaterStatusDto {
     let (proxy_configured, proxy_display) = summarize_proxy_for_status(cfg.proxy_url.as_deref());
     let pending_version = state.pending_version();
     UpdaterStatusDto {
         current_version,
+        build_flavor,
         configured: resolved.configured,
         pubkey_source: resolved.pubkey_source.clone(),
         endpoints_count: resolved.endpoints.len(),
@@ -875,6 +981,7 @@ fn build_configured_updater<R: Runtime>(
     pubkey: String,
     endpoints: Vec<Url>,
     proxy: Option<&Url>,
+    target_override: Option<&str>,
 ) -> Result<tauri_plugin_updater::Updater, AppError> {
     let mut builder = app
         .updater_builder()
@@ -882,6 +989,10 @@ fn build_configured_updater<R: Runtime>(
         .timeout(Duration::from_secs(UPDATER_CHECK_TIMEOUT_SECS))
         .endpoints(endpoints)
         .map_err(|err| classify_updater_error(&err, false, proxy))?;
+
+    if let Some(target) = target_override {
+        builder = builder.target(target);
+    }
 
     if let Some(proxy_url) = proxy {
         builder = builder.proxy(proxy_url.clone());
@@ -938,11 +1049,13 @@ pub async fn check_for_updates<R: Runtime>(
         },
     );
 
+    let target_override = current_updater_target_override();
     let updater = build_configured_updater(
         app,
         pubkey,
         resolved.endpoints.clone(),
         validated_proxy.as_ref(),
+        target_override.as_deref(),
     )?;
 
     match updater.check().await {
@@ -1663,5 +1776,57 @@ mod tests {
         assert_eq!(compute_percent(0, Some(1000)), Some(0));
         assert_eq!(compute_percent(500, Some(1000)), Some(50));
         assert_eq!(compute_percent(1500, Some(1000)), Some(100));
+    }
+
+    #[test]
+    fn build_flavor_parses_serializes_and_maps_updater_target_cleanly() {
+        assert_eq!(parse_build_flavor(None), BuildFlavor::Full);
+        assert_eq!(parse_build_flavor(Some("")), BuildFlavor::Full);
+        assert_eq!(parse_build_flavor(Some("full")), BuildFlavor::Full);
+        assert_eq!(parse_build_flavor(Some("unknown")), BuildFlavor::Full);
+        assert_eq!(parse_build_flavor(Some("lite")), BuildFlavor::Lite);
+        assert_eq!(parse_build_flavor(Some(" LITE \n")), BuildFlavor::Lite);
+
+        assert_eq!(
+            must_ok(serde_json::to_string(&BuildFlavor::Full), "serialize full"),
+            "\"full\""
+        );
+        assert_eq!(
+            must_ok(serde_json::to_string(&BuildFlavor::Lite), "serialize lite"),
+            "\"lite\""
+        );
+
+        assert_eq!(
+            updater_target_for_flavor(BuildFlavor::Full, "windows", "x86_64"),
+            None
+        );
+        assert_eq!(
+            updater_target_for_flavor(BuildFlavor::Lite, "windows", "x86_64").as_deref(),
+            Some("windows-x86_64-lite")
+        );
+        assert_eq!(
+            updater_target_for_flavor(BuildFlavor::Lite, "macos", "x86").as_deref(),
+            Some("darwin-i686-lite")
+        );
+        assert_eq!(updater_target_for_flavor(BuildFlavor::Lite, "", "x86_64"), None);
+
+        let valid_key = make_synthetic_minisign_pubkey(0x55);
+        let configured = resolve_updater_config_from_parts(
+            None,
+            Some(&valid_key),
+            Some("https://releases.example.com/latest.json"),
+        );
+        let state = UpdaterState::default();
+        let dto = build_updater_status_dto_with_flavor(
+            "0.4.0".to_owned(),
+            BuildFlavor::Lite,
+            &configured,
+            &GlobalConfig::default(),
+            false,
+            &state,
+        );
+        assert_eq!(dto.build_flavor, BuildFlavor::Lite);
+        let dto_json = must_ok(serde_json::to_value(&dto), "serialize UpdaterStatusDto");
+        assert_eq!(dto_json["build_flavor"], "lite");
     }
 }

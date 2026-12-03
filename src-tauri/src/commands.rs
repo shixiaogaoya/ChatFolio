@@ -53,8 +53,8 @@ use crate::sync::{
     MediaCacheStatsDto, RunIncrementalSyncInput, SyncOverviewDto,
 };
 use crate::updater::{
-    self, CheckUpdateInput, InstallUpdateInput, UpdateCheckResultDto, UpdateInstallResultDto,
-    UpdaterState, UpdaterStatusDto,
+    self, BuildFlavor, CheckUpdateInput, InstallUpdateInput, UpdateCheckResultDto,
+    UpdateInstallResultDto, UpdaterState, UpdaterStatusDto,
 };
 use crate::viewer::{
     self, AttachmentActionResult, AttachmentMetaDto, GetSessionMessagesInput,
@@ -137,6 +137,7 @@ pub struct CoreCapabilityStatus {
 pub struct AppShellStatus {
     pub app_version: String,
     pub platform: String,
+    pub build_flavor: BuildFlavor,
     pub default_workspace_dir: String,
     pub active_config_path: String,
     pub core_capabilities: Vec<CoreCapabilityStatus>,
@@ -190,10 +191,20 @@ fn collect_core_capabilities() -> Vec<CoreCapabilityStatus> {
     ]
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_app_shell_status_with_paths(
     app_version: String,
     paths: &config::ConfigPaths,
     exe_dir: Option<&Path>,
+) -> Result<AppShellStatus, String> {
+    build_app_shell_status_with_sources(app_version, paths, exe_dir, None)
+}
+
+fn build_app_shell_status_with_sources(
+    app_version: String,
+    paths: &config::ConfigPaths,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
 ) -> Result<AppShellStatus, String> {
     let default_workspace_dir = paths.default_workspace_dir.to_string_lossy().into_owned();
     let active_config_path = config::resolve_active_config_path_with_paths(paths)?;
@@ -204,13 +215,17 @@ fn build_app_shell_status_with_paths(
     } else {
         None
     };
-    let effective_ffmpeg =
-        ffmpeg::resolve_effective_ffmpeg_with_exe_dir(configured_ffmpeg.as_deref(), exe_dir);
+    let effective_ffmpeg = ffmpeg::resolve_effective_ffmpeg_with_sources(
+        configured_ffmpeg.as_deref(),
+        exe_dir,
+        path_env,
+    );
     let runtime_mode = portable::detect_runtime_mode_in_dir(exe_dir);
 
     Ok(AppShellStatus {
         app_version,
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        build_flavor: updater::current_build_flavor(),
         default_workspace_dir,
         active_config_path: active_config_path.to_string_lossy().into_owned(),
         core_capabilities: collect_core_capabilities(),
@@ -226,10 +241,12 @@ fn build_app_shell_status_with_paths(
 pub fn get_app_shell_status(app_handle: tauri::AppHandle) -> Result<AppShellStatus, String> {
     let paths = config::resolve_config_paths()?;
     let exe_dir = ffmpeg::current_exe_dir();
-    build_app_shell_status_with_paths(
+    let path_env = std::env::var_os("PATH");
+    build_app_shell_status_with_sources(
         app_handle.package_info().version.to_string(),
         &paths,
         exe_dir.as_deref(),
+        path_env.as_deref(),
     )
 }
 
@@ -1317,7 +1334,49 @@ mod tests {
         assert_eq!(json_val["ffmpeg_source"], "custom");
         assert_eq!(json_val["ffmpeg_available"], true);
         assert_eq!(json_val["runtime_mode"], "installed");
+        assert_eq!(json_val["build_flavor"], "full");
         assert_eq!(status_custom.runtime_mode, RuntimeMode::Installed);
+    }
+
+    #[test]
+    fn app_shell_status_detects_system_path_ffmpeg() {
+        let temp = must_ok(TempDir::new(), "创建临时目录");
+        let app_data_dir = temp.path().join("ChatFolio");
+        let default_workspace_dir = app_data_dir.join("workspace");
+        let paths = config::ConfigPaths {
+            app_data_dir,
+            default_workspace_dir,
+        };
+        let empty_exe_dir = temp.path().join("empty_exe");
+        must_ok(fs::create_dir_all(&empty_exe_dir), "创建空宿主目录");
+
+        let sys_dir = temp.path().join("system_path_bin");
+        must_ok(fs::create_dir_all(&sys_dir), "创建系统 PATH 测试目录");
+        #[cfg(windows)]
+        let sys_bin_name = "ffmpeg.exe";
+        #[cfg(not(windows))]
+        let sys_bin_name = "ffmpeg";
+        must_ok(
+            fs::write(sys_dir.join(sys_bin_name), b"system-path-stub"),
+            "写入系统 PATH 桩文件",
+        );
+        let path_env = must_ok(std::env::join_paths([sys_dir]), "构造 PATH 环境变量");
+        let status_sys = must_ok(
+            build_app_shell_status_with_sources(
+                "0.1.0".to_owned(),
+                &paths,
+                Some(&empty_exe_dir),
+                Some(path_env.as_os_str()),
+            ),
+            "构造 system_path 壳层状态",
+        );
+        assert_eq!(status_sys.ffmpeg_source, FfmpegSource::SystemPath);
+        assert!(status_sys.ffmpeg_available);
+        let sys_json = must_ok(
+            serde_json::to_value(&status_sys),
+            "序列化 system_path AppShellStatus",
+        );
+        assert_eq!(sys_json["ffmpeg_source"], "system_path");
     }
 
     #[test]

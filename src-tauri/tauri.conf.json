@@ -40,6 +40,7 @@
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
         "compression": "lzma",
+        "template": "./windows/installer.nsi",
         "installerHooks": "./windows/hooks.nsh",
         "customLanguageFiles": {
           "SimpChinese": "./windows/languages/SimpChinese.nsh",

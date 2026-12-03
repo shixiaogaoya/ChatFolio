@@ -23,7 +23,11 @@ export function getViewerWxamBadgeMeta(
   label: string;
 } | null {
   const source = resolveViewerFfmpegSource(accountContext);
-  if (source === "sidecar" || source === "custom") {
+  if (
+    source === "sidecar" ||
+    source === "custom" ||
+    source === "system_path"
+  ) {
     return null;
   }
   return {

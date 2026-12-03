@@ -44,6 +44,19 @@ REQUIRED_PORTABLE_MEMBERS = frozenset({
     "README-PORTABLE.txt",
 })
 
+REQUIRED_LITE_PORTABLE_MEMBERS = frozenset({
+    "ChatFolio.exe",
+    ".chatfolio-portable",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README-PORTABLE.txt",
+})
+
+FORBIDDEN_LITE_PORTABLE_MEMBERS = frozenset({
+    "ffmpeg.exe",
+    "THIRD_PARTY_FFMPEG_LGPL.txt",
+})
+
 FORBIDDEN_DIST_EXTENSIONS = (
     ".db",
     ".db-wal",
@@ -248,6 +261,29 @@ def _verify_nsis_assets(
         return
 
     tauri_dir = repo_root / "src-tauri"
+    template_rel = nsis.get("template")
+    if template_rel is not None:
+        template_path = _resolve_tauri_asset_path(
+            tauri_dir, template_rel, "bundle.windows.nsis.template", violations
+        )
+        if template_path is not None:
+            template_label = template_path.relative_to(repo_root.resolve()).as_posix()
+            template_text = _read_nsis_text_without_bom(template_path, template_label, violations)
+            if template_text is not None:
+                required_template_tokens = (
+                    ("Target {{installer_target}}", "缺少 Target 模板指令"),
+                    ('!include "{{installer_hooks}}"', "缺少 installer_hooks 引入"),
+                    ("Page custom PageReinstall PageLeaveReinstall", "缺少 PageReinstall 自定义页面"),
+                    ("${ElseIf} $VersionCompareResult = 1", "缺少升级版本比较分支"),
+                    ('${If} $WixUninstallKey == ""', "缺少 NSIS 非 WiX 升级直覆判断"),
+                    ("Abort", "缺少升级跳过卸载页 Abort 指令"),
+                    ("${If} $UpdateMode = 1", "缺少更新模式保护"),
+                    ("!insertmacro NSIS_HOOK_POSTUNINSTALL", "缺少 NSIS_HOOK_POSTUNINSTALL 调用"),
+                )
+                for token, desc in required_template_tokens:
+                    if token not in template_text:
+                        violations.append(f"{template_label}: [nsis-template] {desc}")
+
     hooks_rel = nsis.get("installerHooks")
     if hooks_rel is not None:
         hooks_path = _resolve_tauri_asset_path(
@@ -450,6 +486,7 @@ def verify_repo(
 
 def _verify_portable_zip(zip_path: Path, violations: list[str]) -> None:
     rel_label = zip_path.name
+    is_lite = rel_label.lower().endswith("-lite-portable.zip")
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             infos = zf.infolist()
@@ -500,11 +537,18 @@ def _verify_portable_zip(zip_path: Path, violations: list[str]) -> None:
                             violations,
                         )
 
-            missing = sorted(REQUIRED_PORTABLE_MEMBERS - seen_files)
+            required_members = REQUIRED_LITE_PORTABLE_MEMBERS if is_lite else REQUIRED_PORTABLE_MEMBERS
+            missing = sorted(required_members - seen_files)
             if missing:
                 violations.append(
                     f"{rel_label}: [missing-portable-member] Portable ZIP 顶层缺少必需文件：{', '.join(missing)}"
                 )
+            if is_lite:
+                forbidden_lite = sorted(FORBIDDEN_LITE_PORTABLE_MEMBERS & seen_files)
+                if forbidden_lite:
+                    violations.append(
+                        f"{rel_label}: [unexpected-lite-ffmpeg] 纯净便携包严禁包含 FFmpeg 组件或声明：{', '.join(forbidden_lite)}"
+                    )
     except (zipfile.BadZipFile, OSError) as exc:
         violations.append(f"{rel_label}: [bad-zip] 无法读取或解压 Portable ZIP：{exc}")
 
@@ -554,6 +598,43 @@ def _verify_sha256sums(dist_dir: Path, violations: list[str]) -> None:
             )
 
 
+def _verify_latest_platform_entry(
+    platforms: Any,
+    *,
+    platform_key: str,
+    dist_filenames: set[str],
+    violations: list[str],
+) -> tuple[str | None, str | None]:
+    entry = platforms.get(platform_key) if isinstance(platforms, dict) else None
+    if not isinstance(entry, dict):
+        violations.append(f"latest.json: [schema] 缺少 `platforms.{platform_key}` 对象")
+        return None, None
+
+    sig = entry.get("signature")
+    if not isinstance(sig, str) or not sig.strip():
+        violations.append(f"latest.json: [schema] `platforms.{platform_key}.signature` 不能为空")
+    else:
+        _scan_text_violations(sig, f"latest.json#{platform_key}.signature", violations)
+
+    url = entry.get("url")
+    if not isinstance(url, str) or not url.strip():
+        violations.append(f"latest.json: [schema] `platforms.{platform_key}.url` 不能为空")
+        return None, None
+
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        violations.append(f"latest.json: [url] `{platform_key}` 下载地址必须为有效 https:// 链接：`{url}`")
+    if parsed.username is not None or parsed.password is not None:
+        violations.append(f"latest.json: [url] `{platform_key}` 下载地址严禁包含账号密码凭据")
+
+    target_name = urllib.parse.unquote(Path(parsed.path).name)
+    if not target_name or target_name not in dist_filenames:
+        violations.append(
+            f"latest.json: [missing-target] `{platform_key}` URL 指向的安装包 `{target_name}` 在发布目录中不存在"
+        )
+    return target_name, url.strip()
+
+
 def _verify_latest_json(
     dist_dir: Path,
     *,
@@ -596,36 +677,35 @@ def _verify_latest_json(
         _scan_text_violations(notes, "latest.json#notes", violations)
 
     platforms = data.get("platforms")
-    win = platforms.get("windows-x86_64") if isinstance(platforms, dict) else None
-    if not isinstance(win, dict):
-        violations.append("latest.json: [schema] 缺少 `platforms.windows-x86_64` 对象")
-        return
-
-    sig = win.get("signature")
-    if not isinstance(sig, str) or not sig.strip():
-        violations.append("latest.json: [schema] `platforms.windows-x86_64.signature` 不能为空")
-    else:
-        _scan_text_violations(sig, "latest.json#signature", violations)
-
-    url = win.get("url")
-    if not isinstance(url, str) or not url.strip():
-        violations.append("latest.json: [schema] `platforms.windows-x86_64.url` 不能为空")
-        return
-
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        violations.append(f"latest.json: [url] 下载地址必须为有效 https:// 链接：`{url}`")
-    if parsed.username is not None or parsed.password is not None:
-        violations.append("latest.json: [url] 下载地址严禁包含账号密码凭据")
-
-    target_name = urllib.parse.unquote(Path(parsed.path).name)
     dist_filenames = {
         p.name for p in dist_dir.iterdir() if p.is_file()
     }
-    if not target_name or target_name not in dist_filenames:
+    full_target, full_url = _verify_latest_platform_entry(
+        platforms,
+        platform_key="windows-x86_64",
+        dist_filenames=dist_filenames,
+        violations=violations,
+    )
+    lite_target, lite_url = _verify_latest_platform_entry(
+        platforms,
+        platform_key="windows-x86_64-lite",
+        dist_filenames=dist_filenames,
+        violations=violations,
+    )
+    if full_target and full_target.lower().endswith("-lite-setup.exe"):
         violations.append(
-            f"latest.json: [missing-target] URL 指向的安装包 `{target_name}` 在发布目录中不存在"
+            f"latest.json: [cross-track] `windows-x86_64` 不得指向纯净版安装包 `{full_target}`"
         )
+    if lite_target and not lite_target.lower().endswith("-lite-setup.exe"):
+        violations.append(
+            f"latest.json: [cross-track] `windows-x86_64-lite` 必须指向 `-lite-setup.exe` 安装包：`{lite_target}`"
+        )
+    if full_target and lite_target and full_target == lite_target:
+        violations.append(
+            f"latest.json: [cross-track] 完整版与纯净版更新轨道不得指向同一安装包 `{full_target}`"
+        )
+    if full_url and lite_url and full_url == lite_url:
+        violations.append("latest.json: [cross-track] 完整版与纯净版更新轨道 URL 不得相同")
 
 
 def _verify_bundle_metadata(
@@ -711,6 +791,15 @@ def _verify_bundle_metadata(
         ]
         if not sig_files:
             violations.append(f"{label}: [unsigned-artifact] 元数据声明已签名，但发布目录缺少 `*.exe.sig`")
+        if expected_version:
+            for sig_name in (
+                f"ChatFolio_{expected_version}_x64-setup.exe.sig",
+                f"ChatFolio_{expected_version}_x64-lite-setup.exe.sig",
+            ):
+                if not (dist_dir / sig_name).is_file():
+                    violations.append(
+                        f"{label}: [unsigned-artifact] 元数据声明已签名，但发布目录缺少 `{sig_name}`"
+                    )
 
     if require_signed and signed is not True:
         violations.append(
@@ -772,14 +861,24 @@ def verify_dist_dir(
     _verify_sha256sums(dist_dir, violations)
     if resolved_version:
         expected_nsis = f"ChatFolio_{resolved_version}_x64-setup.exe"
+        expected_lite_nsis = f"ChatFolio_{resolved_version}_x64-lite-setup.exe"
         expected_zip = f"ChatFolio-{resolved_version}-windows-x64-portable.zip"
+        expected_lite_zip = f"ChatFolio-{resolved_version}-windows-x64-lite-portable.zip"
         if not (dist_dir / expected_nsis).is_file():
             violations.append(
-                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的 NSIS 安装包 `{expected_nsis}`"
+                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的完整版 NSIS 安装包 `{expected_nsis}`"
+            )
+        if not (dist_dir / expected_lite_nsis).is_file():
+            violations.append(
+                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的纯净版 NSIS 安装包 `{expected_lite_nsis}`"
             )
         if not (dist_dir / expected_zip).is_file():
             violations.append(
-                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的便携包 `{expected_zip}`"
+                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的完整版便携包 `{expected_zip}`"
+            )
+        if not (dist_dir / expected_lite_zip).is_file():
+            violations.append(
+                f"dist-dir: [version-artifact-mismatch] 缺少与仓库包版本 `{resolved_version}` 匹配的纯净版便携包 `{expected_lite_zip}`"
             )
     if allow_prerelease_tag and resolved_version:
         expected_version = resolved_version

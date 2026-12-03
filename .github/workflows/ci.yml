@@ -343,8 +343,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = "${{ steps.meta.outputs.version }}"
-          $overlayPath = Join-Path $env:RUNNER_TEMP "release-overlay.json"
-          $argsList = @("-B", "scripts/ci/prepare_release_config.py", "--output", $overlayPath)
+          $fullOverlayPath = Join-Path $env:RUNNER_TEMP "release-overlay-full.json"
+          $liteOverlayPath = Join-Path $env:RUNNER_TEMP "release-overlay-lite.json"
+          $commonArgs = @()
 
           $isMainPush = ($env:IS_MAIN_PUSH -eq "true")
           $hasPubkey = -not [string]::IsNullOrWhiteSpace($env:CHATFOLIO_UPDATER_PUBKEY)
@@ -356,17 +357,23 @@ jobs:
           $signed = "false"
           if ($isMainPush -and $hasPubkey -and $hasSigningKey) {
             $endpoint = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
-            $argsList += @("--updater-pubkey", $env:CHATFOLIO_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
+            $commonArgs += @("--updater-pubkey", $env:CHATFOLIO_UPDATER_PUBKEY, "--endpoints", $endpoint, "--require-updater")
             $signed = "true"
           } else {
             Write-Host "未注入签名密钥或非 main 分支推送，构建无签名产物（metadata 将标记 unsigned）。"
           }
-          & python @argsList
+
+          & python -B scripts/ci/prepare_release_config.py --flavor full --output $fullOverlayPath @commonArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "overlay_path=$overlayPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          & python -B scripts/ci/prepare_release_config.py --flavor lite --output $liteOverlayPath @commonArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "full_overlay_path=$fullOverlayPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "lite_overlay_path=$liteOverlayPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "signed=$signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Build Tauri NSIS bundle
+      - name: Build Full and Lite Tauri NSIS bundles
+        id: build_nsis
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
@@ -374,10 +381,121 @@ jobs:
           CHATFOLIO_UPDATER_PUBKEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CHATFOLIO_UPDATER_PUBKEY || '' }}
         run: |
           $ErrorActionPreference = "Stop"
-          npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.overlay_path }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $signed = ("${{ steps.overlay.outputs.signed }}" -eq "true")
+          $stageDir = Join-Path $env:RUNNER_TEMP "flavor-stage"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $releaseDirs = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+            $releaseDirs += (Join-Path $env:CARGO_TARGET_DIR "release")
+          }
+          $releaseDirs += @(
+            (Join-Path $PWD "target\release"),
+            (Join-Path $PWD "src-tauri\target\release")
+          )
+
+          function Clear-NsisBundleDirs {
+            foreach ($dir in $releaseDirs) {
+              $nsisDir = Join-Path $dir "bundle\nsis"
+              if (Test-Path $nsisDir) { Remove-Item -Recurse -Force $nsisDir }
+            }
+          }
+
+          function Clear-ReleaseSidecarBinaries {
+            foreach ($dir in $releaseDirs) {
+              $sidecar = Join-Path $dir "ffmpeg.exe"
+              if (Test-Path $sidecar) { Remove-Item -Force $sidecar }
+            }
+          }
+
+          function Find-AppExe {
+            foreach ($dir in $releaseDirs) {
+              foreach ($name in @("chatfolio-app.exe", "ChatFolio.exe")) {
+                $candidate = Join-Path $dir $name
+                if (Test-Path $candidate) { return $candidate }
+              }
+            }
+            throw "未找到编译产物主程序可执行文件 (chatfolio-app.exe / ChatFolio.exe)"
+          }
+
+          function Find-NsisExe {
+            foreach ($dir in $releaseDirs) {
+              $nsisDir = Join-Path $dir "bundle\nsis"
+              if (Test-Path $nsisDir) {
+                $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+                if ($found) { return $found }
+              }
+            }
+            throw "未找到 Tauri NSIS 安装包产物 (*-setup.exe)"
+          }
+
+          # 1. 构建 Full（含内置 FFmpeg sidecar，CHATFOLIO_BUILD_FLAVOR=full）
+          Clear-NsisBundleDirs
+          $env:CHATFOLIO_BUILD_FLAVOR = "full"
+          npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.full_overlay_path }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Assemble release artifacts and Portable ZIP
+          $fullAppSrc = Find-AppExe
+          $fullNsisSrc = Find-NsisExe
+          $fullAppStage = Join-Path $stageDir "ChatFolio-full.exe"
+          $fullNsisStage = Join-Path $stageDir "ChatFolio_${version}_x64-setup.exe"
+          Copy-Item -LiteralPath $fullAppSrc -Destination $fullAppStage -Force
+          Copy-Item -LiteralPath $fullNsisSrc.FullName -Destination $fullNsisStage -Force
+          $fullSigStage = ""
+          if (Test-Path "$($fullNsisSrc.FullName).sig") {
+            $fullSigStage = "$fullNsisStage.sig"
+            Copy-Item -LiteralPath "$($fullNsisSrc.FullName).sig" -Destination $fullSigStage -Force
+          } elseif ($signed) {
+            throw "已启用签名更新器，但未找到 Full NSIS 安装包签名文件 (*.exe.sig)"
+          }
+
+          # 2. 构建 Lite（纯净版不含 FFmpeg sidecar，CHATFOLIO_BUILD_FLAVOR=lite）
+          Clear-NsisBundleDirs
+          Clear-ReleaseSidecarBinaries
+          $env:CHATFOLIO_BUILD_FLAVOR = "lite"
+          npx tauri build --bundles nsis --config "${{ steps.overlay.outputs.lite_overlay_path }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:CHATFOLIO_BUILD_FLAVOR -ErrorAction SilentlyContinue
+
+          $liteAppSrc = Find-AppExe
+          $liteNsisSrc = Find-NsisExe
+          $liteAppStage = Join-Path $stageDir "ChatFolio-lite.exe"
+          $liteNsisStage = Join-Path $stageDir "ChatFolio_${version}_x64-lite-setup.exe"
+          Copy-Item -LiteralPath $liteAppSrc -Destination $liteAppStage -Force
+          Copy-Item -LiteralPath $liteNsisSrc.FullName -Destination $liteNsisStage -Force
+          $liteSigStage = ""
+          if (Test-Path "$($liteNsisSrc.FullName).sig") {
+            $liteSigStage = "$liteNsisStage.sig"
+            Copy-Item -LiteralPath "$($liteNsisSrc.FullName).sig" -Destination $liteSigStage -Force
+          } elseif ($signed) {
+            throw "已启用签名更新器，但未找到 Lite NSIS 安装包签名文件 (*.exe.sig)"
+          }
+
+          $fullAppHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $fullAppStage).Hash
+          $liteAppHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $liteAppStage).Hash
+          Write-Host "App exe SHA256 check: full=$fullAppHash, lite=$liteAppHash"
+          if ($fullAppHash -eq $liteAppHash) {
+            throw "Full 与 Lite 主程序二进制哈希完全一致，疑似未按 CHATFOLIO_BUILD_FLAVOR 重新编译"
+          }
+
+          $fullBytes = (Get-Item -LiteralPath $fullNsisStage).Length
+          $liteBytes = (Get-Item -LiteralPath $liteNsisStage).Length
+          Write-Host "NSIS size check: full=$fullBytes bytes, lite=$liteBytes bytes"
+          if ($liteBytes -ge $fullBytes) {
+            throw "Lite NSIS 体积 ($liteBytes) 未小于 Full NSIS ($fullBytes)，疑似误打入 FFmpeg sidecar"
+          }
+
+          "stage_dir=$stageDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full_app_exe=$fullAppStage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "lite_app_exe=$liteAppStage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full_nsis_exe=$fullNsisStage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "lite_nsis_exe=$liteNsisStage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full_sig_file=$fullSigStage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "lite_sig_file=$liteSigStage" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Assemble release artifacts and Portable ZIPs
         id: bundle
         shell: pwsh
         run: |
@@ -390,60 +508,43 @@ jobs:
           if (Test-Path $artifactRoot) { Remove-Item -Recurse -Force $artifactRoot }
           New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
-          $releaseDirs = @()
-          if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-            $releaseDirs += (Join-Path $env:CARGO_TARGET_DIR "release")
-          }
-          $releaseDirs += @(
-            (Join-Path $PWD "target\release"),
-            (Join-Path $PWD "src-tauri\target\release")
-          )
+          $fullAppExe = "${{ steps.build_nsis.outputs.full_app_exe }}"
+          $liteAppExe = "${{ steps.build_nsis.outputs.lite_app_exe }}"
+          $fullNsisStage = "${{ steps.build_nsis.outputs.full_nsis_exe }}"
+          $liteNsisStage = "${{ steps.build_nsis.outputs.lite_nsis_exe }}"
+          $fullSigStage = "${{ steps.build_nsis.outputs.full_sig_file }}"
+          $liteSigStage = "${{ steps.build_nsis.outputs.lite_sig_file }}"
 
-          $appExe = $null
-          foreach ($dir in $releaseDirs) {
-            foreach ($name in @("chatfolio-app.exe", "ChatFolio.exe")) {
-              $candidate = Join-Path $dir $name
-              if (Test-Path $candidate) {
-                $appExe = $candidate
-                break
-              }
-            }
-            if ($appExe) { break }
-          }
-          if (-not $appExe) {
-            throw "未找到编译产物主程序可执行文件 (chatfolio-app.exe / ChatFolio.exe)"
-          }
+          $destFullNsis = Join-Path $distDir (Split-Path -Leaf $fullNsisStage)
+          $destLiteNsis = Join-Path $distDir (Split-Path -Leaf $liteNsisStage)
+          Copy-Item -LiteralPath $fullNsisStage -Destination $destFullNsis -Force
+          Copy-Item -LiteralPath $liteNsisStage -Destination $destLiteNsis -Force
 
-          $nsisExe = $null
-          foreach ($dir in $releaseDirs) {
-            $nsisDir = Join-Path $dir "bundle\nsis"
-            if (Test-Path $nsisDir) {
-              $found = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-              if ($found) {
-                $nsisExe = $found
-                break
-              }
-            }
+          $destFullSig = ""
+          if (-not [string]::IsNullOrWhiteSpace($fullSigStage) -and (Test-Path $fullSigStage)) {
+            $destFullSig = "$destFullNsis.sig"
+            Copy-Item -LiteralPath $fullSigStage -Destination $destFullSig -Force
           }
-          if (-not $nsisExe) {
-            throw "未找到 Tauri NSIS 安装包产物 (*-setup.exe)"
+          $destLiteSig = ""
+          if (-not [string]::IsNullOrWhiteSpace($liteSigStage) -and (Test-Path $liteSigStage)) {
+            $destLiteSig = "$destLiteNsis.sig"
+            Copy-Item -LiteralPath $liteSigStage -Destination $destLiteSig -Force
           }
 
-          $destNsis = Join-Path $distDir $nsisExe.Name
-          Copy-Item -LiteralPath $nsisExe.FullName -Destination $destNsis -Force
-
-          $sigSource = "$($nsisExe.FullName).sig"
-          $destSig = ""
-          if (Test-Path $sigSource) {
-            $destSig = "$destNsis.sig"
-            Copy-Item -LiteralPath $sigSource -Destination $destSig -Force
-          }
-
-          $portableZip = Join-Path $distDir "ChatFolio-$version-windows-x64-portable.zip"
+          $fullPortableZip = Join-Path $distDir "ChatFolio-$version-windows-x64-portable.zip"
           & python -B scripts/ci/build_portable_zip.py `
-            --app-exe $appExe `
+            --flavor full `
+            --app-exe $fullAppExe `
             --ffmpeg-exe "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" `
-            --output $portableZip `
+            --output $fullPortableZip `
+            --version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $litePortableZip = Join-Path $distDir "ChatFolio-$version-windows-x64-lite-portable.zip"
+          & python -B scripts/ci/build_portable_zip.py `
+            --flavor lite `
+            --app-exe $liteAppExe `
+            --output $litePortableZip `
             --version $version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -458,8 +559,8 @@ jobs:
             "--workflow-run-id", "${{ github.run_id }}"
           )
           if ($signed) {
-            if (-not $destSig) {
-              throw "已启用签名更新器，但未找到 NSIS 安装包签名文件 (*.exe.sig)"
+            if (-not $destFullSig -or -not $destLiteSig) {
+              throw "已启用签名更新器，但缺少 Full 或 Lite NSIS 签名文件 (*.exe.sig)"
             }
             $updaterFullNotes = Join-Path $env:RUNNER_TEMP "updater-release-notes.md"
             $updaterSummaryNotes = Join-Path $env:RUNNER_TEMP "updater-summary-notes.txt"
@@ -474,12 +575,15 @@ jobs:
             $baseUrl = "https://github.com/${{ github.repository }}/releases/download/v$version"
             $metaArgs += @(
               "--signed",
-              "--nsis-exe", $destNsis,
-              "--sig-file", $destSig,
+              "--nsis-exe", $destFullNsis,
+              "--sig-file", $destFullSig,
+              "--lite-nsis-exe", $destLiteNsis,
+              "--lite-sig-file", $destLiteSig,
               "--version", $version,
               "--download-base-url", $baseUrl,
               "--notes-file", $updaterSummaryNotes,
-              "--require-updater"
+              "--require-updater",
+              "--require-lite-updater"
             )
           }
           & python @metaArgs

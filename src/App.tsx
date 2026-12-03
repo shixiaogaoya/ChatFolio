@@ -624,6 +624,9 @@ export default function App() {
     if (source === "sidecar") {
       return { variant: "success" as const, label: "内置可用" };
     }
+    if (source === "system_path") {
+      return { variant: "success" as const, label: "系统 PATH 可用" };
+    }
     return {
       variant: "secondary" as const,
       label: "未检测到",
@@ -1231,7 +1234,7 @@ export default function App() {
                             htmlFor="ffmpeg-path-input"
                             className="text-sm font-medium"
                           >
-                            FFmpeg 路径（可选，留空使用内置）
+                            FFmpeg 路径（可选，留空自动探测内置或系统 PATH）
                           </label>
                           <Badge variant={ffmpegSourceBadge.variant}>
                             {ffmpegSourceBadge.label}
@@ -1244,7 +1247,7 @@ export default function App() {
                             ffmpegValidationError &&
                               "border-destructive focus-visible:ring-destructive",
                           )}
-                          placeholder="留空使用软件内置版本，例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
+                          placeholder="留空自动探测内置组件或系统 PATH，例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
                           value={ffmpegInput}
                           disabled={isLoading || !draftConfig}
                           onChange={(e) => {

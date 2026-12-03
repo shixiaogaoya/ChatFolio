@@ -8,10 +8,13 @@
 
 | 产物 | 说明 | 数据目录策略 | 自动更新支持 |
 | :--- | :--- | :--- | :--- |
-| `ChatFolio_<ver>_x64-setup.exe` | Windows NSIS 安装版（`currentUser`、简体中文/英文、`lzma`） | `%LOCALAPPDATA%\ChatFolio\workspace`（可自定义） | 支持（需 minisign 签名匹配） |
-| `ChatFolio_<ver>_x64-setup.exe.sig` | NSIS 安装包的 minisign 签名文件（启用更新签名时生成） | — | 供 `latest.json` 与 `tauri-plugin-updater` 验签 |
-| `ChatFolio-<ver>-windows-x64-portable.zip` | 免安装便携版（含 `ChatFolio.exe`、`ffmpeg.exe`、`.chatfolio-portable`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt`、`README-PORTABLE.txt`） | 程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%` | 仅只读检查，拒绝自动覆写（防破坏便携目录） |
-| `latest.json` | Tauri v2 updater 元数据（启用更新签名时生成） | — | 指向 HTTPS 安装包与签名 |
+| `ChatFolio_<ver>_x64-setup.exe` | Windows 完整版 NSIS 安装包（内置 LGPL FFmpeg，`currentUser`、升级跳过卸载询问页直接覆盖） | `%LOCALAPPDATA%\ChatFolio\workspace`（可自定义） | 支持（`windows-x86_64` 轨道，需 minisign 签名匹配） |
+| `ChatFolio_<ver>_x64-setup.exe.sig` | 完整版 NSIS 安装包的 minisign 签名文件 | — | 供 `latest.json` 与 `tauri-plugin-updater` 验签 |
+| `ChatFolio_<ver>_x64-lite-setup.exe` | Windows 纯净版 NSIS 安装包（不含内置 FFmpeg；可自动探测系统 `PATH` 或手填路径） | `%LOCALAPPDATA%\ChatFolio\workspace`（可自定义） | 支持（`windows-x86_64-lite` 独立轨道，不覆回完整版） |
+| `ChatFolio_<ver>_x64-lite-setup.exe.sig` | 纯净版 NSIS 安装包的 minisign 签名文件 | — | 供 `latest.json` 与 `tauri-plugin-updater` 验签 |
+| `ChatFolio-<ver>-windows-x64-portable.zip` | 完整版免安装便携包（7 项：`ChatFolio.exe`、`ffmpeg.exe`、`.chatfolio-portable`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`THIRD_PARTY_FFMPEG_LGPL.txt`、`README-PORTABLE.txt`） | 程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%` | 仅只读检查，拒绝自动覆写（防破坏便携目录） |
+| `ChatFolio-<ver>-windows-x64-lite-portable.zip` | 纯净版免安装便携包（5 项：不含 `ffmpeg.exe` 与 `THIRD_PARTY_FFMPEG_LGPL.txt`） | 程序同目录 `data/` 与 `workspace/`，不写入 `%LOCALAPPDATA%` | 仅只读检查，拒绝自动覆写（防破坏便携目录） |
+| `latest.json` | Tauri v2 updater 元数据（同时包含 `windows-x86_64` 与 `windows-x86_64-lite` 双轨道入口） | — | 指向 HTTPS 安装包与签名 |
 | `SHA256SUMS.txt` | 全部最终发布文件的 SHA-256 校验清单 | — | 供用户离线核验完整性 |
 
 ## 2. 生成 minisign 签名密钥（仅维护者离线保管）
@@ -101,7 +104,8 @@ git push origin v0.1.0
 
 正式 Release 发布后建议顺手抽检以下项目：
 
-- [ ] 资产包含 NSIS `.exe`、`.exe.sig`、Portable `.zip`、`latest.json`、`SHA256SUMS.txt` 与对应 `Source code`；
+- [ ] 资产包含完整版与纯净版 NSIS `.exe`、双 `.exe.sig`、双 Portable `.zip`、`latest.json`、`SHA256SUMS.txt` 与对应 `Source code`；
+- [ ] 手动双击新版 NSIS 安装包升级既有安装直接原地覆盖（不弹出“安装前卸载”向导）；
 - [ ] 发布说明主体、`Full Changelog` 与 `Source code` 源码压缩包完整显示且无任何隐私文本；
 - [ ] 本地下载 `SHA256SUMS.txt` 抽检关键文件哈希一致；
-- [ ] `latest.json` 中 `version`、`notes`、`platforms.windows-x86_64.url`（HTTPS）与签名字段正确。
+- [ ] `latest.json` 中 `version`、`notes`、`platforms.windows-x86_64` 与 `platforms.windows-x86_64-lite` URL（HTTPS）及签名字段正确且互不串轨。

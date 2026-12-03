@@ -302,6 +302,11 @@ enum FfmpegExeDirPolicy {
     HostExeDir,
     #[cfg(test)]
     Override(Option<PathBuf>),
+    #[cfg(test)]
+    OverrideWithPath {
+        exe_dir: Option<PathBuf>,
+        path_env: Option<std::ffi::OsString>,
+    },
 }
 
 /// 桌面宿主托管的只读聊天浏览状态（短持锁 + 按账号读写防锁 + 有界媒体解码并发）。
@@ -456,17 +461,49 @@ impl ViewerState {
         }
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_ffmpeg_sources(
+        exe_dir: Option<PathBuf>,
+        path_env: Option<std::ffi::OsString>,
+    ) -> Self {
+        Self {
+            shared: Arc::new(ViewerStateShared {
+                mutex: Mutex::new(ViewerStateInner::default()),
+                cv: Condvar::new(),
+                patch_recovery_mutex: Mutex::new(()),
+            }),
+            decode_limiter: DecodeConcurrencyLimiter::new(DEFAULT_DECODE_CONCURRENCY),
+            custom_system_kvcomm_roots: None,
+            ffmpeg_exe_dir_policy: FfmpegExeDirPolicy::OverrideWithPath { exe_dir, path_env },
+        }
+    }
+
     pub(crate) fn resolve_effective_ffmpeg(
         &self,
         configured_path: Option<&str>,
     ) -> EffectiveFfmpeg {
         match &self.ffmpeg_exe_dir_policy {
+            #[cfg(not(test))]
             FfmpegExeDirPolicy::HostExeDir => ffmpeg::resolve_effective_ffmpeg(configured_path),
+            #[cfg(test)]
+            FfmpegExeDirPolicy::HostExeDir => ffmpeg::resolve_effective_ffmpeg_with_exe_dir(
+                configured_path,
+                ffmpeg::current_exe_dir().as_deref(),
+            ),
             #[cfg(test)]
             FfmpegExeDirPolicy::Override(exe_dir_override) => {
                 ffmpeg::resolve_effective_ffmpeg_with_exe_dir(
                     configured_path,
                     exe_dir_override.as_deref(),
+                )
+            }
+            #[cfg(test)]
+            FfmpegExeDirPolicy::OverrideWithPath { exe_dir, path_env } => {
+                ffmpeg::resolve_effective_ffmpeg_with_sources(
+                    configured_path,
+                    exe_dir.as_deref(),
+                    path_env.as_deref(),
                 )
             }
         }
@@ -6745,7 +6782,7 @@ mod tests {
         // 1. 无 custom 且无 sidecar -> None / false
         let empty_exe_dir = temp.path().join("exe_empty");
         must_ok(fs::create_dir_all(&empty_exe_dir), "创建空宿主目录");
-        let state_none = ViewerState::with_ffmpeg_exe_dir(Some(empty_exe_dir));
+        let state_none = ViewerState::with_ffmpeg_exe_dir(Some(empty_exe_dir.clone()));
         let ctx_none = must_ok(
             get_viewer_account_context_with_paths(&paths, &state_none),
             "无 ffmpeg 浏览上下文",
@@ -6831,6 +6868,26 @@ mod tests {
         );
         assert_eq!(ctx_bad.ffmpeg_source, FfmpegSource::None);
         assert!(!ctx_bad.has_ffmpeg_configured);
+
+        // 6. 无 custom 且无 sidecar 时，系统 PATH 存在合法 ffmpeg -> SystemPath / true
+        let sys_dir = temp.path().join("sys_path_bin");
+        must_ok(fs::create_dir_all(&sys_dir), "创建系统 PATH 测试目录");
+        #[cfg(windows)]
+        let sys_bin_name = "ffmpeg.exe";
+        #[cfg(not(windows))]
+        let sys_bin_name = "ffmpeg";
+        must_ok(
+            fs::write(sys_dir.join(sys_bin_name), b"sys-path-stub"),
+            "写入系统 PATH 桩文件",
+        );
+        let path_env = must_ok(std::env::join_paths([sys_dir]), "构造 PATH 环境变量");
+        let state_sys = ViewerState::with_ffmpeg_sources(Some(empty_exe_dir), Some(path_env));
+        let ctx_sys = must_ok(
+            get_viewer_account_context_with_paths(&paths, &state_sys),
+            "system_path 浏览上下文",
+        );
+        assert_eq!(ctx_sys.ffmpeg_source, FfmpegSource::SystemPath);
+        assert!(ctx_sys.has_ffmpeg_configured);
     }
 
     #[test]

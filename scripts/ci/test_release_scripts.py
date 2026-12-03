@@ -98,18 +98,35 @@ def _build_valid_dist(root: Path, *, version: str = "0.1.0", include_updater: bo
         ffmpeg_notice=ffmpeg_notice,
         output_zip=portable_zip,
         version=version,
+        flavor="full",
+    )
+
+    lite_portable_zip = dist_dir / f"ChatFolio-{version}-windows-x64-lite-portable.zip"
+    portable_builder.build_portable_zip(
+        app_exe=app_exe,
+        license_file=root / "LICENSE",
+        third_party_notices=root / "THIRD_PARTY_NOTICES.md",
+        output_zip=lite_portable_zip,
+        version=version,
+        flavor="lite",
     )
 
     nsis_exe = dist_dir / f"ChatFolio_{version}_x64-setup.exe"
-    nsis_exe.write_bytes(b"MZ-synthetic-nsis-installer")
+    nsis_exe.write_bytes(b"MZ-synthetic-nsis-installer-full-payload")
+    lite_nsis_exe = dist_dir / f"ChatFolio_{version}_x64-lite-setup.exe"
+    lite_nsis_exe.write_bytes(b"MZ-synthetic-nsis-lite")
 
     if include_updater:
         sig_file = dist_dir / f"ChatFolio_{version}_x64-setup.exe.sig"
         sig_file.write_text("dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=\n", encoding="utf-8")
+        lite_sig_file = dist_dir / f"ChatFolio_{version}_x64-lite-setup.exe.sig"
+        lite_sig_file.write_text("dW50cnVzdGVkIGNvbW1lbnQ6IGxpdGUtc2lnbmF0dXJlCg==\n", encoding="utf-8")
         meta_gen.generate_latest_json(
             dist_dir=dist_dir,
             nsis_exe=nsis_exe,
             sig_file=sig_file,
+            lite_nsis_exe=lite_nsis_exe,
+            lite_sig_file=lite_sig_file,
             version=version,
             download_base_url=f"https://github.com/example/ChatFolio/releases/download/v{version}",
             notes=f"Release v{version} notes",
@@ -152,6 +169,28 @@ class PrepareReleaseConfigTests(unittest.TestCase):
                 ["https://github.com/example/ChatFolio/releases/latest/download/latest.json"],
                 data2["plugins"]["updater"]["endpoints"],
             )
+
+            out3 = root / "overlay-lite-signed.json"
+            code3, _stdout3, stderr3 = _run_main(
+                cfg_prep,
+                [
+                    "--flavor",
+                    "lite",
+                    "--output",
+                    str(out3),
+                    "--updater-pubkey",
+                    SYNTHETIC_MINISIGN_PUBKEY,
+                    "--endpoints",
+                    "https://github.com/example/ChatFolio/releases/latest/download/latest.json",
+                    "--require-updater",
+                ],
+            )
+            self.assertEqual(0, code3, msg=stderr3)
+            data3 = json.loads(out3.read_text(encoding="utf-8"))
+            self.assertNotIn("externalBin", data3["bundle"])
+            self.assertEqual(["nsis"], data3["bundle"]["targets"])
+            self.assertTrue(data3["bundle"]["createUpdaterArtifacts"])
+            self.assertEqual(SYNTHETIC_MINISIGN_PUBKEY, data3["plugins"]["updater"]["pubkey"])
 
     def test_rejects_placeholder_pubkey_http_endpoint_and_base_config_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,6 +242,23 @@ class PortableZipAndMetadataTests(unittest.TestCase):
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = set(zf.namelist())
             self.assertEqual(verifier.REQUIRED_PORTABLE_MEMBERS, names)
+
+            lite_zpath = dist / "ChatFolio-0.1.0-windows-x64-lite-portable.zip"
+            self.assertTrue(lite_zpath.is_file())
+            with zipfile.ZipFile(lite_zpath, "r") as zf:
+                lite_names = set(zf.namelist())
+                lite_readme = zf.read("README-PORTABLE.txt").decode("utf-8")
+            self.assertEqual(verifier.REQUIRED_LITE_PORTABLE_MEMBERS, lite_names)
+            self.assertIn("纯净版", lite_readme)
+
+            latest_obj = json.loads((dist / "latest.json").read_text(encoding="utf-8"))
+            self.assertIn("windows-x86_64", latest_obj["platforms"])
+            self.assertIn("windows-x86_64-lite", latest_obj["platforms"])
+            self.assertTrue(
+                latest_obj["platforms"]["windows-x86_64-lite"]["url"].endswith(
+                    "ChatFolio_0.1.0_x64-lite-setup.exe"
+                )
+            )
 
     def test_metadata_rejects_http_url_and_private_key_in_sig(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -428,6 +484,35 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             self.assertNotEqual(0, code_undeclared)
             self.assertIn("English", err_undeclared)
 
+            # 4) 自定义 NSIS 模板存在 BOM、缺失升级直覆标记或不存在时被拦截
+            conf["bundle"]["windows"]["nsis"]["languages"] = ["SimpChinese", "English"]
+            conf["bundle"]["windows"]["nsis"]["template"] = "./windows/installer.nsi"
+            (src_tauri / "tauri.conf.json").write_text(json.dumps(conf), encoding="utf-8")
+            code_tmpl_missing, _o7, err_tmpl_missing = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_tmpl_missing)
+            self.assertIn("nsis-asset", err_tmpl_missing)
+
+            real_tmpl = (REPO_ROOT / "src-tauri" / "windows" / "installer.nsi").read_bytes()
+            tmpl_path = src_tauri / "windows" / "installer.nsi"
+            tmpl_path.write_bytes(b"\xef\xbb\xbf" + real_tmpl)
+            code_tmpl_bom, _o8, err_tmpl_bom = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_tmpl_bom)
+            self.assertIn("nsis-bom", err_tmpl_bom)
+
+            tmpl_path.write_text(
+                real_tmpl.decode("utf-8").replace('${If} $WixUninstallKey == ""', "; removed"),
+                encoding="utf-8",
+            )
+            code_tmpl_guard, _o9, err_tmpl_guard = _run_main(
+                verifier, ["--repo-root", str(root), "--repo-only"]
+            )
+            self.assertNotEqual(0, code_tmpl_guard)
+            self.assertIn("nsis-template", err_tmpl_guard)
+
     def test_rejects_privacy_files_real_wxid_zip_slip_and_hash_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -496,6 +581,24 @@ class VerifyReleaseBundleTests(unittest.TestCase):
             )
             self.assertNotEqual(0, code4)
             self.assertIn("missing-target", err4)
+
+            # 5) Lite Portable ZIP 不允许夹带 ffmpeg.exe，且 latest.json 不允许缺失或串轨 windows-x86_64-lite
+            dist5 = _build_valid_dist(root, version="0.1.0", include_updater=True)
+            lite_zpath = dist5 / "ChatFolio-0.1.0-windows-x64-lite-portable.zip"
+            with zipfile.ZipFile(lite_zpath, "a") as zf:
+                zf.writestr("ffmpeg.exe", b"unexpected-ffmpeg")
+            latest5 = dist5 / "latest.json"
+            latest5_obj = json.loads(latest5.read_text(encoding="utf-8"))
+            latest5_obj["platforms"]["windows-x86_64-lite"] = latest5_obj["platforms"]["windows-x86_64"]
+            latest5.write_text(json.dumps(latest5_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            meta_gen.generate_sha256sums(dist5)
+            code5, _o5, err5 = _run_main(
+                verifier,
+                ["--repo-root", str(root), "--dist-dir", str(dist5), "--require-updater"],
+            )
+            self.assertNotEqual(0, code5)
+            self.assertIn("unexpected-lite-ffmpeg", err5)
+            self.assertIn("cross-track", err5)
 
     def test_prerelease_tag_matching_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -682,11 +785,16 @@ class VerifyReleaseBundleTests(unittest.TestCase):
                     str(dist_signed / "ChatFolio_0.1.0_x64-setup.exe"),
                     "--sig-file",
                     str(dist_signed / "ChatFolio_0.1.0_x64-setup.exe.sig"),
+                    "--lite-nsis-exe",
+                    str(dist_signed / "ChatFolio_0.1.0_x64-lite-setup.exe"),
+                    "--lite-sig-file",
+                    str(dist_signed / "ChatFolio_0.1.0_x64-lite-setup.exe.sig"),
                     "--version",
                     "0.1.0",
                     "--download-base-url",
                     "https://github.com/example/ChatFolio/releases/download/v0.1.0",
                     "--require-updater",
+                    "--require-lite-updater",
                     "--bundle-metadata",
                     str(meta_signed),
                     "--commit-sha",
@@ -870,6 +978,11 @@ class WorkflowStructureTests(unittest.TestCase):
             "cargo nextest run --workspace",
             "fetch_ffmpeg.py --verify-lgpl",
             "npx tauri build --bundles nsis",
+            "CHATFOLIO_BUILD_FLAVOR",
+            "--flavor lite",
+            "--lite-nsis-exe",
+            "-lite-setup.exe",
+            "-lite-portable.zip",
             "generate_release_notes.py",
             "--notes-file",
             "docs/release-notes/",

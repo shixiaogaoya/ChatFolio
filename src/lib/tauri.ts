@@ -80,7 +80,9 @@ export type SessionKind =
   | "subscription_account"
   | "system";
 
-export type FfmpegSource = "custom" | "sidecar" | "none";
+export type FfmpegSource = "custom" | "sidecar" | "system_path" | "none";
+
+export type BuildFlavor = "full" | "lite";
 
 export type RuntimeMode = "installed" | "portable";
 
@@ -93,6 +95,7 @@ export interface CoreCapability {
 export interface AppShellStatus {
   app_version: string;
   platform: string;
+  build_flavor?: BuildFlavor;
   default_workspace_dir: string;
   active_config_path: string;
   core_capabilities: CoreCapability[];
@@ -935,6 +938,7 @@ const DEMO_CONFIG_PATH = "C:\\ChatFolio\\workspace\\config.json";
 const DEMO_SHELL_STATUS: AppShellStatus = {
   app_version: "0.1.0",
   platform: "browser-demo",
+  build_flavor: "full",
   default_workspace_dir: DEMO_WORKSPACE_DIR,
   active_config_path: DEMO_CONFIG_PATH,
   ffmpeg_source: "none",
@@ -1266,7 +1270,12 @@ export function validateProxyUrlInput(rawProxy: string): string | null {
 }
 
 export function isFfmpegSource(value: unknown): value is FfmpegSource {
-  return value === "custom" || value === "sidecar" || value === "none";
+  return (
+    value === "custom" ||
+    value === "sidecar" ||
+    value === "system_path" ||
+    value === "none"
+  );
 }
 
 export function resolveShellFfmpegSource(
@@ -2557,6 +2566,7 @@ export type UpdaterPubkeySource = "tauri_config" | "compile_env" | "none";
 
 export interface UpdaterStatusDto {
   current_version: string;
+  build_flavor?: BuildFlavor;
   configured: boolean;
   pubkey_source: UpdaterPubkeySource;
   endpoints_count: number;
@@ -2626,6 +2636,7 @@ export async function getUpdaterStatus(): Promise<UpdaterStatusDto> {
   if (!isTauriRuntime()) {
     return {
       current_version: DEMO_SHELL_STATUS.app_version,
+      build_flavor: "full",
       configured: false,
       pubkey_source: "none",
       endpoints_count: 0,

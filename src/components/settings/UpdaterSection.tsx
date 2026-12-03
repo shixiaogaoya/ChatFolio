@@ -184,6 +184,7 @@ export function UpdaterSection({
     }
   };
 
+  const isLiteBuild = status?.build_flavor === "lite";
   const isBusy =
     statusLoading || Boolean(status?.busy) || isChecking || isInstalling;
   const isPortable =
@@ -214,6 +215,11 @@ export function UpdaterSection({
           <span className="font-mono text-xs text-muted-foreground">
             v{status?.current_version ?? "0.1.0"}
           </span>
+          {isLiteBuild && (
+            <Badge variant="secondary" className="text-[11px]">
+              纯净版
+            </Badge>
+          )}
           {isPortable && (
             <Badge variant="warning" className="text-[11px]">
               便携版
@@ -291,7 +297,9 @@ export function UpdaterSection({
           {!canAutoInstall && (
             <div className="text-[11px] text-amber-700 dark:text-amber-300">
               {isPortable
-                ? "当前为便携版，不会触发就地覆盖安装：请手动下载新版 Portable ZIP 并覆盖程序文件（注意不要覆盖 workspace/ 与 data/ 数据目录）。"
+                ? isLiteBuild
+                  ? "当前为纯净便携版，不会触发就地覆盖安装：请手动下载新版纯净版 Portable ZIP 并覆盖程序文件（注意不要覆盖 workspace/ 与 data/ 数据目录）。"
+                  : "当前为便携版，不会触发就地覆盖安装：请手动下载新版 Portable ZIP 并覆盖程序文件（注意不要覆盖 workspace/ 与 data/ 数据目录）。"
                 : "当前环境暂不支持自动安装，请前往发布页手动下载对应版本。"}
             </div>
           )}

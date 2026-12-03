@@ -87,6 +87,32 @@ def _validate_https_base_url(base_url: str) -> str:
     return cleaned
 
 
+def _validate_nsis_pair(
+    *,
+    dist_dir: Path,
+    nsis_exe: Path,
+    sig_file: Path,
+    label: str,
+) -> tuple[str, str]:
+    if nsis_exe.is_symlink() or not nsis_exe.is_file() or nsis_exe.stat().st_size == 0:
+        raise ReleaseMetadataError(f"{label} NSIS 安装包不存在、为空或为符号链接：{nsis_exe}")
+    if sig_file.is_symlink() or not sig_file.is_file():
+        raise ReleaseMetadataError(f"{label} 签名文件 `.sig` 不存在或为符号链接：{sig_file}")
+
+    try:
+        nsis_exe.resolve().relative_to(dist_dir.resolve())
+    except ValueError as exc:
+        raise ReleaseMetadataError(
+            f"{label} NSIS 安装包必须位于 `--dist-dir` 目录内：{nsis_exe}"
+        ) from exc
+
+    signature = sig_file.read_text(encoding="utf-8").strip()
+    if not signature:
+        raise ReleaseMetadataError(f"{label} 签名文件为空：{sig_file}")
+    _scan_text_clean(signature, sig_file.name)
+    return nsis_exe.name, signature
+
+
 def generate_latest_json(
     *,
     dist_dir: Path,
@@ -96,49 +122,62 @@ def generate_latest_json(
     download_base_url: str,
     notes: str,
     pub_date: str | None = None,
+    lite_nsis_exe: Path | None = None,
+    lite_sig_file: Path | None = None,
 ) -> Path:
-    if nsis_exe.is_symlink() or not nsis_exe.is_file() or nsis_exe.stat().st_size == 0:
-        raise ReleaseMetadataError(f"NSIS 安装包不存在、为空或为符号链接：{nsis_exe}")
-    if sig_file.is_symlink() or not sig_file.is_file():
-        raise ReleaseMetadataError(f"签名文件 `.sig` 不存在或为符号链接：{sig_file}")
+    if (lite_nsis_exe is None) != (lite_sig_file is None):
+        raise ReleaseMetadataError("`--lite-nsis-exe` 与 `--lite-sig-file` 必须同时提供或同时省略")
 
-    try:
-        nsis_exe.resolve().relative_to(dist_dir.resolve())
-    except ValueError as exc:
-        raise ReleaseMetadataError(
-            f"NSIS 安装包必须位于 `--dist-dir` 目录内：{nsis_exe}"
-        ) from exc
+    full_name, full_signature = _validate_nsis_pair(
+        dist_dir=dist_dir,
+        nsis_exe=nsis_exe,
+        sig_file=sig_file,
+        label="完整版",
+    )
 
     clean_version = version.strip().lstrip("v")
     if not clean_version:
         raise ReleaseMetadataError("`--version` 不能为空")
 
-    signature = sig_file.read_text(encoding="utf-8").strip()
-    if not signature:
-        raise ReleaseMetadataError(f"签名文件为空：{sig_file}")
-    _scan_text_clean(signature, sig_file.name)
-
     clean_notes = notes.strip() or f"ChatFolio {clean_version} Windows 发布版本。"
     _scan_text_clean(clean_notes, "release notes")
 
     base_url = _validate_https_base_url(download_base_url)
-    download_url = f"{base_url}/{urllib.parse.quote(nsis_exe.name)}"
+    download_url = f"{base_url}/{urllib.parse.quote(full_name)}"
 
     if pub_date and pub_date.strip():
         clean_pub_date = pub_date.strip()
     else:
         clean_pub_date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    platforms: dict[str, Any] = {
+        "windows-x86_64": {
+            "signature": full_signature,
+            "url": download_url,
+        }
+    }
+
+    if lite_nsis_exe is not None and lite_sig_file is not None:
+        lite_name, lite_signature = _validate_nsis_pair(
+            dist_dir=dist_dir,
+            nsis_exe=lite_nsis_exe,
+            sig_file=lite_sig_file,
+            label="纯净版",
+        )
+        if lite_name == full_name:
+            raise ReleaseMetadataError(
+                f"完整版与纯净版 NSIS 安装包不得指向同一文件名：`{lite_name}`"
+            )
+        platforms["windows-x86_64-lite"] = {
+            "signature": lite_signature,
+            "url": f"{base_url}/{urllib.parse.quote(lite_name)}",
+        }
+
     payload: dict[str, Any] = {
         "version": clean_version,
         "notes": clean_notes,
         "pub_date": clean_pub_date,
-        "platforms": {
-            "windows-x86_64": {
-                "signature": signature,
-                "url": download_url,
-            }
-        },
+        "platforms": platforms,
     }
 
     target = dist_dir / LATEST_JSON_NAME
@@ -252,8 +291,15 @@ def generate_bundle_metadata(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="生成发布产物 SHA256SUMS.txt 与 latest.json")
     parser.add_argument("--dist-dir", type=Path, required=True, help="发布产物目录")
-    parser.add_argument("--nsis-exe", type=Path, default=None, help="可选：NSIS 安装包路径")
-    parser.add_argument("--sig-file", type=Path, default=None, help="可选：NSIS 对应的 .sig 签名文件")
+    parser.add_argument("--nsis-exe", type=Path, default=None, help="可选：完整版 NSIS 安装包路径")
+    parser.add_argument("--sig-file", type=Path, default=None, help="可选：完整版 NSIS 对应的 .sig 签名文件")
+    parser.add_argument("--lite-nsis-exe", type=Path, default=None, help="可选：纯净版 NSIS 安装包路径")
+    parser.add_argument("--lite-sig-file", type=Path, default=None, help="可选：纯净版 NSIS 对应的 .sig 签名文件")
+    parser.add_argument(
+        "--require-lite-updater",
+        action="store_true",
+        help="强制要求同时生成 windows-x86_64-lite 纯净版更新轨道条目",
+    )
     parser.add_argument("--version", default="", help="可选：版本号（生成 latest.json 时必填）")
     parser.add_argument(
         "--download-base-url",
@@ -316,8 +362,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         wants_latest = any(
             [
                 args.require_updater,
+                args.require_lite_updater,
                 args.nsis_exe is not None,
                 args.sig_file is not None,
+                args.lite_nsis_exe is not None,
+                args.lite_sig_file is not None,
                 bool(args.download_base_url.strip()),
             ]
         )
@@ -326,6 +375,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.nsis_exe is None or args.sig_file is None or not args.version.strip() or not args.download_base_url.strip():
                 raise ReleaseMetadataError(
                     "生成 latest.json 必须同时提供 `--nsis-exe`、`--sig-file`、`--version` 与 `--download-base-url`"
+                )
+            if (args.lite_nsis_exe is None) != (args.lite_sig_file is None):
+                raise ReleaseMetadataError(
+                    "`--lite-nsis-exe` 与 `--lite-sig-file` 必须同时提供或同时省略"
+                )
+            if args.require_lite_updater and (args.lite_nsis_exe is None or args.lite_sig_file is None):
+                raise ReleaseMetadataError(
+                    "已启用 `--require-lite-updater`，必须同时提供 `--lite-nsis-exe` 与 `--lite-sig-file`"
                 )
             notes_text = args.notes
             if args.notes_file is not None:
@@ -340,6 +397,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 download_base_url=args.download_base_url,
                 notes=notes_text,
                 pub_date=args.pub_date or None,
+                lite_nsis_exe=args.lite_nsis_exe,
+                lite_sig_file=args.lite_sig_file,
             )
             generated_latest = True
 

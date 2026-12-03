@@ -66,6 +66,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | [`add-wal-fastsync`](./changes/archive/2026-12-03-add-wal-fastsync/proposal.md) | V2.1 实时自动同步 | `sqlcipher-decrypt` | `core-crypto` WAL-only 增量帧快路径直补、`.cfpatch` 崩断回滚与启动自愈、`DerivedDbKeyCache` 与两阶段锁外准备提交接口 | 已归档（含未实测留痕） |
 | [`add-live-sync`](./changes/archive/2026-12-03-add-live-sync/proposal.md) | V2.1 实时自动同步 | `live-sync` | 本机账号启动默认开启的被动只读监听防抖引擎、保活视频流的瞬时切换守卫、延迟 FTS 合并与聊天界面无感增量刷新 | 已归档（含未实测留痕） |
+| [`add-lite-bundle`](./changes/archive/2026-12-04-add-lite-bundle/proposal.md) | M4 构建更新增强 | `updater`、`media-decode` | 自定义 NSIS 升级直覆、完整版/纯净版（Lite）双变体构建与双轨自更新隔离、系统 `PATH` 自动探测 `ffmpeg` | 已归档（含未实测留痕） |
 
 ## 工作目录统一布局
 
