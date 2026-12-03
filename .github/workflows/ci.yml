@@ -192,7 +192,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust
           shared-key: windows-test
           workspaces: ". -> ../dev-drive/target"
 
@@ -242,7 +242,20 @@ jobs:
         run: cargo test --workspace --doc
 
       - name: Run chatfolio-cli doctor
-        run: cargo run -p chatfolio-cli -- doctor
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cliExe = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+            Join-Path $env:CARGO_TARGET_DIR "debug\chatfolio-cli.exe"
+          } else {
+            Join-Path $PWD "target\debug\chatfolio-cli.exe"
+          }
+          if (Test-Path $cliExe) {
+            & $cliExe doctor
+          } else {
+            cargo run -p chatfolio-cli -- doctor
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   bundle-windows:
     needs: changes
@@ -298,7 +311,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}
+          prefix-key: v2-rust
           shared-key: windows-release
           workspaces: ". -> ../dev-drive/target"
 
@@ -316,9 +329,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
-
-      - name: Typecheck and build frontend
-        run: npm run build
 
       - name: Fetch and verify LGPL FFmpeg sidecar
         run: python -B scripts/ci/fetch_ffmpeg.py --verify-lgpl

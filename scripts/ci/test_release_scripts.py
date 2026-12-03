@@ -863,7 +863,7 @@ class WorkflowStructureTests(unittest.TestCase):
             "CARGO_PROFILE_DEV_DEBUG: \"line-tables-only\"",
             "Set-MpPreference -DisableRealtimeMonitoring $true",
             "Swatinem/rust-cache@v2",
-            "prefix-key: v1-rust-${{ hashFiles('Cargo.toml') }}",
+            "prefix-key: v2-rust",
             "shared-key: windows-test",
             "shared-key: windows-release",
             "run_bundle:",
@@ -885,6 +885,7 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertNotIn("rust-windows", bundle_section)
         self.assertNotIn("pull_request", bundle_section)
         self.assertIn('RUSTFLAGS: "-C linker=lld-link"', bundle_section)
+        self.assertNotIn("hashFiles('Cargo.toml')", ci_text)
 
         # release.yml: Ubuntu runner、actions:read、仅等 CI + 下载 + 复验 + 自动生成说明与发布
         for required in (
