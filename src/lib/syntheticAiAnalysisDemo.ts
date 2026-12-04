@@ -13,12 +13,14 @@ import {
 } from "@/lib/syntheticExportDemo";
 import type {
   AiAnalysisConfigDto,
+  AiAnalysisHtmlExportDto,
   AiAnalysisPreviewDto,
   AiAnalysisResultDto,
   AiAnalysisTaskKind,
   AiConnectionTestDto,
   AiModelCatalogDto,
   AppError,
+  ExportAiAnalysisHtmlInput,
   PrepareAiAnalysisPreviewInput,
   PrivacyRedactionStats,
   RunAiAnalysisInput,
@@ -396,6 +398,7 @@ export async function prepareSyntheticAiAnalysisPreview(
     estimated_chars: systemPrompt.length + redactedPayload.length,
     source_message_count: corpus.total_source_messages,
     filtered_noise_count: corpus.filtered_noise_count,
+    filtered_sessions_count: corpus.filtered_sessions_count ?? 0,
     merged_burst_count: corpus.merged_burst_count,
     redaction_stats: corpus.redaction_stats,
     windows_preview: corpus.windows_preview.slice(0, 3),
@@ -453,18 +456,58 @@ export async function runSyntheticAiAnalysis(
     const sessions = listSyntheticExportAccountSessions("wxid_synthetic_demo_01");
     const sampleTitle = sessions[0]?.title ?? "合成联系人会话";
     const taskAnswer: Record<AiAnalysisTaskKind, string> = {
-      comprehensive_analysis:
-        `【合成演示结果 - 全面分析】\n基于已脱敏的 ${sampleTitle} 对话窗口：\n\n1. 关系摘要\n- 双方偏高频工作与项目协作搭档，沟通直白且节奏紧凑。\n\n2. 话题聚类\n- 方案文档确认与次日评审时间对齐；联系方式均已脱敏为 [微信号]、[邮箱] 与 [手机号]。\n\n3. 待办提取\n- 明日上午 10:00 确认并评审最新离线方案文档。\n- 核对脱敏预览输出并完成本地档案保存。\n\n4. 情绪趋势\n- 整体对话平稳务实、协作配合度高，结尾呈现明确共识与积极推进状态。`,
-      relationship_summary:
-        `【合成演示结果 - 关系摘要】\n基于已脱敏的 ${sampleTitle} 对话窗口分析：\n1. 双方关系定位：偏向高频工作与项目协作搭档，信息同步节奏紧凑。\n2. 互动风格：提问直白、响应及时，重要事项通过短连发消息补充细节。\n3. 隐私边界确认：发送样本中的所有手机号、邮箱与微信号均已替换为标准脱敏占位符。`,
-      topic_clustering:
-        "【合成演示结果 - 话题聚类】\n1. 方案文档确认（占比高）：对齐次日会议时间与离线技术方案归档。\n2. 联系渠道核验：仅出现脱敏占位符 [微信号]、[邮箱] 与 [手机号]。",
-      todo_extraction:
-        "【合成演示结果 - 待办提取】\n- 明日上午 10:00 确认并评审最新离线方案文档。\n- 核对脱敏预览输出并完成本地档案保存。",
-      sentiment_trend:
-        "【合成演示结果 - 情绪趋势】\n整体对话情绪平稳务实、协作配合度高；前期以问题确认与细节补充为主，结尾呈现明确共识与积极推进状态。",
-      custom_qa:
-        `【合成演示结果 - 自定义问答】\n针对提问「${cachedDemoPreview.customQuestion}」：\n基于脱敏样本窗口显示，核心协作焦点为方案文档同步与会议安排，过程中无未脱敏原始联系方式外泄。`,
+      comprehensive_analysis: [
+        `## 全面分析 · ${sampleTitle}`,
+        "",
+        "> 仅基于本地隐私脱敏后的合成对话窗口生成，未外泄原始手机号、邮箱或 `wxid`。",
+        "",
+        "### 1. 关系摘要",
+        "- 双方为**高频项目协作搭档**，沟通直白、信息同步及时，关键节点会短连发补充背景。",
+        "",
+        "### 2. 话题聚类",
+        "| 主题 | 关注焦点 | 隐私核验 |",
+        "| --- | --- | --- |",
+        "| 方案同步 | 文档确认与次日评审排期 | 保留 https://example.invalid/notes 链接 |",
+        "| 联系渠道 | 备用联系方式备忘 | `[微信号]`、`[邮箱]`、`[手机号]` 已替换 |",
+        "",
+        "### 3. 待办提取",
+        "1. **明日上午 10:00**：确认并评审最新离线方案文档。",
+        "2. 核对脱敏预览输出并完成本地档案保存。",
+        "",
+        "### 4. 情绪趋势",
+        "- 整体语气平稳务实、协作配合度高，结尾呈现明确共识与积极推进状态。",
+      ].join("\n"),
+      relationship_summary: [
+        `## 关系摘要 · ${sampleTitle}`,
+        "",
+        "1. **关系定位**：偏向高频工作与项目协作搭档，信息同步节奏紧凑。",
+        "2. **互动风格**：提问直白、响应及时，重要事项通过短连发消息补充细节。",
+        "3. **隐私边界**：发送样本中的手机号、邮箱与微信号均已替换为标准占位符。",
+      ].join("\n"),
+      topic_clustering: [
+        "## 话题聚类",
+        "",
+        "- **方案文档确认（占比高）**：对齐次日会议时间与离线技术方案归档。",
+        "- **联系渠道核验**：仅出现脱敏占位符 `[微信号]`、`[邮箱]` 与 `[手机号]`。",
+      ].join("\n"),
+      todo_extraction: [
+        "## 待办提取",
+        "",
+        "- **明日上午 10:00**：确认并评审最新离线方案文档。",
+        "- 核对脱敏预览输出并完成本地档案保存。",
+      ].join("\n"),
+      sentiment_trend: [
+        "## 情绪趋势",
+        "",
+        "整体对话情绪平稳务实、协作配合度高；前期以问题确认与细节补充为主，结尾呈现明确共识与积极推进状态。",
+      ].join("\n"),
+      custom_qa: [
+        "## 自定义问答结果",
+        "",
+        `> 提问：${cachedDemoPreview.customQuestion}`,
+        "",
+        "基于脱敏样本窗口显示，核心协作焦点为方案文档同步与会议安排，过程中无未脱敏原始联系方式外泄。",
+      ].join("\n"),
     };
 
     const promptTokens = cachedDemoPreview.estimatedTokens;
@@ -495,4 +538,48 @@ export function cancelSyntheticAiAnalysis(): boolean {
   }
   demoCancelRequested = true;
   return true;
+}
+
+function escapeDemoHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export async function exportSyntheticAiAnalysisHtml(
+  input: ExportAiAnalysisHtmlInput,
+  triggerBrowserDownload = false,
+): Promise<AiAnalysisHtmlExportDto> {
+  const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+  const fileName = `ai-analysis-${stamp}.html`;
+  const escapedContent = escapeDemoHtml(input.content_markdown);
+  const html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8" /><title>${escapeDemoHtml(
+    input.task_label,
+  )}</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;line-height:1.7;background:#f7f5f0;color:#1c1917}pre{white-space:pre-wrap;background:#fff;padding:1.25rem;border-radius:12px;border:1px solid #e5e0d5}</style></head><body><h1>ChatFolio · ${escapeDemoHtml(
+    input.task_label,
+  )}</h1><p>模型：${escapeDemoHtml(input.model)} · 端点：${escapeDemoHtml(
+    input.endpoint_host,
+  )}</p><pre>${escapedContent}</pre></body></html>`;
+
+  if (triggerBrowserDownload && typeof document !== "undefined") {
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return {
+    output_dir: "C:\\ChatFolioExports\\ai-reports",
+    html_path: `C:\\ChatFolioExports\\ai-reports\\${fileName}`,
+    file_name: fileName,
+    byte_len: new TextEncoder().encode(html).byteLength,
+  };
 }

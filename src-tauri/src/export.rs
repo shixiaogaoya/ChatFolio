@@ -148,6 +148,10 @@ pub struct ExportSessionItemDto {
     pub title: String,
     pub is_group: bool,
     pub last_timestamp: i64,
+    #[serde(default)]
+    pub is_folded: bool,
+    #[serde(default)]
+    pub session_kind: chatfolio_core_db::SessionKind,
 }
 
 /// 导出媒体开关入参（与 `MediaExportOptions` 字段 1:1 对齐）。
@@ -348,6 +352,8 @@ pub struct AiCorpusExportReportDto {
     pub turn_count: usize,
     pub source_message_count: usize,
     pub filtered_noise_count: usize,
+    #[serde(default)]
+    pub filtered_sessions_count: usize,
     pub merged_burst_count: usize,
     pub estimated_tokens: u64,
     pub files_written: usize,
@@ -1402,6 +1408,8 @@ pub fn list_export_account_sessions_with_paths(
             title: s.title,
             is_group: s.is_group,
             last_timestamp: s.last_timestamp,
+            is_folded: s.is_folded,
+            session_kind: s.session_kind,
         })
         .collect())
 }
@@ -2053,6 +2061,7 @@ fn map_ai_corpus_export_report(
         turn_count: report.turn_count,
         source_message_count: report.source_message_count,
         filtered_noise_count: report.filtered_noise_count,
+        filtered_sessions_count: report.filtered_sessions_count,
         merged_burst_count: report.merged_burst_count,
         estimated_tokens: report.estimated_tokens,
         files_written: report.files_written,

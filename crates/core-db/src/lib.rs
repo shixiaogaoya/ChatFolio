@@ -38,6 +38,7 @@ pub use fts::{
     extract_searchable_text, fts_db_path, is_cjk_char, message_kind_key, tokenize_for_fts,
     validate_account_id,
 };
+pub use md5::msg_table_name_for_session;
 pub use model::{
     AccountProfile, AccountSelfIdentity, AttachmentCategory, CONTACT_FLAG_FOLDED, CardCategory,
     ChatSession, ContactInfo, CursorBatch, EmoticonRecord, ForwardedItem, HardlinkAttachment,

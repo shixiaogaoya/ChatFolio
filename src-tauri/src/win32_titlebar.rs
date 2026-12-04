@@ -84,10 +84,25 @@ pub fn resolve_initial_dark(window: &tauri::WebviewWindow, theme: ThemePreferenc
     }
 }
 
-/// 同步窗口主题、底色与 Windows 10/11 原生 DWM 标题栏配色。
+/// 同步窗口主题、底色与 Windows 10/11 原生 DWM 标题栏配色（调度到 GUI 主线程按序执行）。
 pub fn apply_window_titlebar_theme(
     window: &tauri::WebviewWindow,
     _theme: ThemePreference,
+    preset: ThemePreset,
+    resolved_dark: bool,
+) {
+    let win = window.clone();
+    let fallback_win = window.clone();
+    let res = window.run_on_main_thread(move || {
+        apply_window_titlebar_theme_now(&win, preset, resolved_dark);
+    });
+    if res.is_err() {
+        apply_window_titlebar_theme_now(&fallback_win, preset, resolved_dark);
+    }
+}
+
+fn apply_window_titlebar_theme_now(
+    window: &tauri::WebviewWindow,
     preset: ThemePreset,
     resolved_dark: bool,
 ) {
@@ -116,6 +131,9 @@ fn apply_windows_dwm_attributes(
         DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY: u32 = 19;
     const ATTR_SIZE_U32: u32 = 4;
@@ -135,7 +153,7 @@ fn apply_windows_dwm_attributes(
 
     // SAFETY: `raw_hwnd` 来自当前存活的 Tauri 主窗口句柄且已非空校验；
     // 传入的 4 个属性指针均为栈上局部 4 字节标量，与 `ATTR_SIZE_U32 = 4` 严格匹配，
-    // 调用仅在当前栈帧内同步读取并更新窗口 DWM 样式。
+    // 随后通过 `SetWindowPos(..., SWP_FRAMECHANGED)` 通知非客户区重绘，全程仅在当前 GUI 线程同步执行。
     unsafe {
         let hr = DwmSetWindowAttribute(
             raw_hwnd,
@@ -168,6 +186,15 @@ fn apply_windows_dwm_attributes(
             u32::try_from(DWMWA_BORDER_COLOR).unwrap_or(34),
             (&raw const border_ref).cast::<c_void>(),
             ATTR_SIZE_U32,
+        );
+        let _ = SetWindowPos(
+            raw_hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
         );
     }
 }

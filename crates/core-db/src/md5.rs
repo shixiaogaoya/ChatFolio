@@ -88,7 +88,7 @@ pub(crate) fn md5_hex(input: &[u8]) -> String {
 
 /// 根据会话 `username` 计算微信 4.x `Msg_<md5>` 表名。
 #[must_use]
-pub(crate) fn msg_table_name_for_session(session_id: &str) -> String {
+pub fn msg_table_name_for_session(session_id: &str) -> String {
     format!("Msg_{}", md5_hex(session_id.as_bytes()))
 }
 

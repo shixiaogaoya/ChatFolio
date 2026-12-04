@@ -66,24 +66,48 @@ const SYNTH_SESSIONS_BY_ACCOUNT: Readonly<
       title: "Alice（合成联系人）",
       is_group: false,
       last_timestamp: 1_764_319_600,
+      is_folded: false,
+      session_kind: "normal",
     },
     {
       session_id: "1988000001@chatroom",
       title: "ChatFolio 合成研发群",
       is_group: true,
       last_timestamp: 1_764_318_400,
+      is_folded: false,
+      session_kind: "group",
     },
     {
       session_id: "filehelper",
       title: "文件传输助手",
       is_group: false,
       last_timestamp: 1_764_290_000,
+      is_folded: false,
+      session_kind: "system",
+    },
+    {
+      session_id: "1988000099@chatroom",
+      title: "校园外卖福利群（折叠推广）",
+      is_group: true,
+      last_timestamp: 1_764_250_000,
+      is_folded: true,
+      session_kind: "folded_group",
+    },
+    {
+      session_id: "gh_synthetic_promo",
+      title: "精选资讯服务号（合成）",
+      is_group: false,
+      last_timestamp: 1_764_220_000,
+      is_folded: false,
+      session_kind: "service_account",
     },
     {
       session_id: "wxid_synthetic_bob",
       title: "Bob（测试样本）",
       is_group: false,
       last_timestamp: 1_764_180_000,
+      is_folded: false,
+      session_kind: "normal",
     },
   ],
   wxid_synthetic_offline_03: [
@@ -1234,6 +1258,7 @@ function buildSyntheticAiCorpusData(input: {
   totalTurns: number;
   totalSourceMessages: number;
   filteredNoiseCount: number;
+  filteredSessionsCount: number;
   mergedBurstCount: number;
   estimatedTokens: number;
   estimatedChars: number;
@@ -1259,6 +1284,18 @@ function buildSyntheticAiCorpusData(input: {
   let estimatedTokens = 0;
   let estimatedChars = 0;
   let sessionCount = 0;
+  let filteredSessionsCount = 0;
+  const autoFilterSessions =
+    (input.options.filter_non_chat_sessions ?? true) && !input.selectedSessionFilter;
+
+  const isNonChatSynthetic = (sess: ExportSessionItemDto): boolean =>
+    Boolean(sess.is_folded) ||
+    sess.session_kind === "folded_group" ||
+    sess.session_kind === "service_account" ||
+    sess.session_kind === "subscription_account" ||
+    sess.session_kind === "system" ||
+    sess.session_id === "filehelper" ||
+    sess.session_id.startsWith("gh_");
 
   for (const acc of input.selectedAccounts) {
     const rawSessions = SYNTH_SESSIONS_BY_ACCOUNT[acc.account_id] ?? [];
@@ -1267,6 +1304,10 @@ function buildSyntheticAiCorpusData(input: {
       : rawSessions;
 
     for (const session of targetSessions) {
+      if (autoFilterSessions && isNonChatSynthetic(session)) {
+        filteredSessionsCount += 1;
+        continue;
+      }
       sessionCount += 1;
       const baseTs = session.last_timestamp;
       if (
@@ -1356,6 +1397,7 @@ function buildSyntheticAiCorpusData(input: {
     totalTurns,
     totalSourceMessages,
     filteredNoiseCount,
+    filteredSessionsCount,
     mergedBurstCount,
     estimatedTokens,
     estimatedChars,
@@ -1409,6 +1451,7 @@ export async function previewSyntheticAiCorpus(
     total_turns: data.totalTurns,
     total_source_messages: data.totalSourceMessages,
     filtered_noise_count: data.filteredNoiseCount,
+    filtered_sessions_count: data.filteredSessionsCount,
     merged_burst_count: data.mergedBurstCount,
     estimated_tokens: data.estimatedTokens,
     estimated_chars: data.estimatedChars,
@@ -1494,6 +1537,7 @@ export async function runSyntheticAiCorpusExport(
       turn_count: data.totalTurns,
       source_message_count: data.totalSourceMessages,
       filtered_noise_count: data.filteredNoiseCount,
+      filtered_sessions_count: data.filteredSessionsCount,
       merged_burst_count: data.mergedBurstCount,
       estimated_tokens: data.estimatedTokens,
       files_written: cancelled ? exportedChunks : exportedChunks + 2,

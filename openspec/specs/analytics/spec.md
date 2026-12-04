@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: 纯离线聊天统计引擎与时间会话筛选
-`crates/core-db` MUST 提供纯离线只读统计引擎 `compute_chat_stats(db, query, cancel)`，在不修改微信源目录或工作区数据库且不发起任何网络请求的前提下计算并返回 `ChatStatsReport`；统计引擎 MUST 支持按 `session_ids` 指定单个或多个会话、按 `start_timestamp` / `end_timestamp` 过滤时间范围（拒绝起始大于结束的非法范围）、按 `include_folded_groups` 控制折叠群聊纳入、以及通过 `Option<&AtomicBool>` 协作式取消；统计总览与排行 MUST 准确产出消息总量、发出/收到/系统消息数、收发比千分比（`sent_ratio_x10`）、活跃会话数与联系人/群成员互动排行、以及全 16 类 `MessageKind` 分布。
+`crates/core-db` MUST 提供纯离线只读统计引擎 `compute_chat_stats(db, query, cancel)`，在不修改微信源目录或工作区数据库且不发起任何网络请求的前提下计算并返回 `ChatStatsReport`；统计引擎 MUST 支持按 `session_ids` 指定单个或多个会话、按 `start_timestamp` / `end_timestamp` 过滤时间范围（拒绝起始大于结束的非法范围）、按 `include_folded_groups` 控制折叠群聊纳入、以及通过 `Option<&AtomicBool>` 协作式取消；统计总览与排行 MUST 准确产出消息总量、发出/收到/系统消息数、收发比千分比（`sent_ratio_x10`）、活跃会话数、联系人/群成员互动排行（群成员条目包含在截断前按该群全部非系统发言计算的千分比 `group_share_x10`）、以及全 16 类 `MessageKind` 分布。
 
 #### Scenario: 执行带时间区间和会话筛选的离线统计与协作取消
 - **WHEN** 针对包含单聊、群聊、折叠群聊与多种消息类型的账号调用 `compute_chat_stats` 并分别传入全量查询、单会话时间窗口筛选与取消标志

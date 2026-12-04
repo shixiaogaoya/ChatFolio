@@ -1220,16 +1220,95 @@ pub async fn refresh_ai_model_catalog(
     ai_analysis::refresh_ai_model_catalog(&ai_state, force.unwrap_or(false)).await
 }
 
+/// 将 AI 对话分析结果自动导出为单文件离线 HTML 报告。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn export_ai_analysis_html(
+    app: tauri::AppHandle,
+    viewer_state: tauri::State<'_, ViewerState>,
+    input: ai_analysis::ExportAiAnalysisHtmlInput,
+) -> Result<ai_analysis::AiAnalysisHtmlExportDto, AppError> {
+    let viewer = viewer_state.inner().clone();
+    let default_dir = app
+        .path()
+        .download_dir()
+        .map(|d| d.join("ChatFolio-Export"))
+        .map_err(|err| {
+            AppError::new(
+                "EXPORT_DIR_UNAVAILABLE",
+                format!("无法获取系统下载目录：{err}"),
+                "请点击「另存为」手动选择导出路径。",
+            )
+        })?;
+    run_blocking_setup(move || ai_analysis::export_ai_analysis_html(&viewer, &default_dir, &input))
+        .await
+}
+
+/// 弹出保存文件框并将 AI 对话分析 HTML 报告写入用户选定路径。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn save_ai_analysis_html_as(
+    window: tauri::WebviewWindow,
+    viewer_state: tauri::State<'_, ViewerState>,
+    suggested_name: Option<String>,
+    input: ai_analysis::ExportAiAnalysisHtmlInput,
+) -> Result<Option<ai_analysis::AiAnalysisHtmlExportDto>, AppError> {
+    let clean_name = suggested_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ai-analysis-report.html")
+        .to_owned();
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("另存 AI 分析 HTML 报告")
+        .set_file_name(&clean_name)
+        .add_filter("HTML 网页", &["html", "htm"])
+        .save_file()
+        .await;
+    let Some(handle) = picked else {
+        return Ok(None);
+    };
+    let dest = handle.path().to_string_lossy().into_owned();
+    let viewer = viewer_state.inner().clone();
+    let res = run_blocking_setup(move || {
+        ai_analysis::save_ai_analysis_html_to_path(&viewer, &dest, &input)
+    })
+    .await?;
+    Ok(Some(res))
+}
+
+/// 使用系统默认浏览器或文件管理器打开/定位已导出的 HTML 分析报告。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn open_ai_analysis_report(
+    html_path: String,
+    reveal_only: Option<bool>,
+) -> Result<(), AppError> {
+    ai_analysis::open_ai_analysis_report(&html_path, reveal_only.unwrap_or(false))
+}
+
+/// 同步 Windows 原生窗口标题栏配色请求入参。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SyncWindowThemeInput {
+    pub theme: config::ThemePreference,
+    pub theme_preset: config::ThemePreset,
+    pub resolved_dark: bool,
+}
+
 /// 根据当前前端解析的明暗态与主题预设同步 Windows 原生窗口标题栏配色。
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn sync_window_theme(
     window: tauri::WebviewWindow,
-    theme: config::ThemePreference,
-    theme_preset: config::ThemePreset,
-    resolved_dark: bool,
+    input: SyncWindowThemeInput,
 ) -> Result<(), AppError> {
-    crate::win32_titlebar::apply_window_titlebar_theme(&window, theme, theme_preset, resolved_dark);
+    crate::win32_titlebar::apply_window_titlebar_theme(
+        &window,
+        input.theme,
+        input.theme_preset,
+        input.resolved_dark,
+    );
     Ok(())
 }
 
@@ -1424,5 +1503,18 @@ mod tests {
             "序列化便携 AppShellStatus",
         );
         assert_eq!(portable_json["runtime_mode"], "portable");
+    }
+
+    #[test]
+    fn sync_window_theme_input_deserializes_snake_case_payload() {
+        let parsed: SyncWindowThemeInput = must_ok(
+            serde_json::from_str(
+                r#"{"theme":"dark","theme_preset":"slate","resolved_dark":true}"#,
+            ),
+            "反序列化 SyncWindowThemeInput",
+        );
+        assert_eq!(parsed.theme, config::ThemePreference::Dark);
+        assert_eq!(parsed.theme_preset, config::ThemePreset::Slate);
+        assert!(parsed.resolved_dark);
     }
 }

@@ -344,6 +344,10 @@ export function ChatStatsWorkspace({
     1,
     ...(report?.top_group_members.map((m) => m.message_count) ?? [1]),
   );
+  const groupMemberFallbackTotal = (report?.top_group_members ?? []).reduce(
+    (sum, m) => sum + m.message_count,
+    0,
+  );
   const maxMonthlyTotal = Math.max(
     1,
     ...(report?.monthly_trend.map((m) => m.total) ?? [1]),
@@ -1090,7 +1094,7 @@ export function ChatStatsWorkspace({
                             {item.is_group && <Badge variant="outline">群聊</Badge>}
                           </div>
                           <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
-                            {item.total_messages.toLocaleString()} 条 · {item.active_days} 天
+                            {item.total_messages.toLocaleString()} 条 · {totalShare}% · {item.active_days} 天
                           </span>
                         </div>
                         <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted/75">
@@ -1121,6 +1125,16 @@ export function ChatStatsWorkspace({
                       4,
                       Math.round((member.message_count / maxMemberTotal) * 100),
                     );
+                    const sharePct =
+                      typeof member.group_share_x10 === "number"
+                        ? (member.group_share_x10 / 10).toFixed(1)
+                        : groupMemberFallbackTotal > 0
+                          ? ((member.message_count / groupMemberFallbackTotal) * 100).toFixed(1)
+                          : "0.0";
+                    const totalSharePct =
+                      ov.total_messages > 0
+                        ? ((member.message_count / ov.total_messages) * 100).toFixed(1)
+                        : "0.0";
                     const avgChars =
                       member.message_count > 0
                         ? Math.round(member.text_chars / member.message_count)
@@ -1136,7 +1150,11 @@ export function ChatStatsWorkspace({
                                 #{idx + 1} {member.sender_name}
                               </div>
                               <div className="font-mono text-foreground tabular-nums">
-                                {member.message_count.toLocaleString()} 条 · {member.text_chars.toLocaleString()} 字
+                                {member.message_count.toLocaleString()} 条（占该群 {sharePct}%
+                                {selectedSessionId === "all" && ov.total_messages > 0
+                                  ? ` / 占总计 ${totalSharePct}%`
+                                  : ""}
+                                ）· {member.text_chars.toLocaleString()} 字
                               </div>
                               <div className="text-[11px] text-muted-foreground tabular-nums">
                                 群：{member.session_title} · 均长 {avgChars} 字/条
@@ -1157,8 +1175,14 @@ export function ChatStatsWorkspace({
                             </span>
                             {member.is_self && <Badge variant="success">我</Badge>}
                           </div>
-                          <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
-                            {member.message_count.toLocaleString()} 条 · {member.text_chars.toLocaleString()} 字
+                          <span className="flex shrink-0 items-center gap-1 font-mono text-muted-foreground tabular-nums">
+                            <span>{member.message_count.toLocaleString()} 条</span>
+                            <span>·</span>
+                            <span className="font-semibold text-teal-700 dark:text-teal-300">
+                              {sharePct}%
+                            </span>
+                            <span>·</span>
+                            <span>{member.text_chars.toLocaleString()} 字</span>
                           </span>
                         </div>
                         <div className="mt-1 truncate text-[11px] text-muted-foreground">

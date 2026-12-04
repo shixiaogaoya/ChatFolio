@@ -14,14 +14,21 @@
 - **THEN** 未启用状态立即返回 `AI_ANALYSIS_DISABLED` 且零网络发出；非回环 HTTP 与带凭据 URL 被 `INVALID_ARGUMENT` 拒绝；API Key 仅落盘于 DPAPI 密文且 `ai-analysis.json` 与 `AiAnalysisConfigDto` 不包含明文密钥
 
 ### Requirement: 发送前强制脱敏预览确认与多任务对话分析引擎
-`src-tauri` MUST 提供基于 `ViewerState` 只读守卫的零网络预览命令 `prepare_ai_analysis_preview`，复用 `core-export` 脱敏管道按 `max_context_tokens` 预算裁剪对话窗口并生成携带 `preview_hash` 的待发载荷预览；`run_ai_analysis` MUST 校验用户提交的 `confirmed_preview_hash` 与服务端最近一次预览精确匹配（不匹配返回 `AI_PREVIEW_REQUIRED`），在单飞互斥锁（`AI_ANALYSIS_BUSY`）与协作式取消（`cancel_ai_analysis`）保护下向配置端点发送脱敏对话内容完成默认全面分析（覆盖关系、话题、待办与情绪全维度），以及按需自定义组合关系摘要、话题聚类、待办提取、情绪趋势或自定义问答任务，并对 HTTP 异常响应严格脱敏。
+`src-tauri` MUST 提供基于 `ViewerState` 只读守卫的零网络预览命令 `prepare_ai_analysis_preview`，复用 `core-export` 脱敏管道（默认开启 `filter_non_chat_sessions`，在未手选会话时自动过滤折叠群、服务号/订阅号与零本人发言广告群，并按 `max_context_tokens` 预算裁剪对话窗口）生成 `preview_hash`；`run_ai_analysis` MUST 校验 `confirmed_preview_hash` 精确匹配（不匹配返回 `AI_PREVIEW_REQUIRED`），在单飞互斥锁与协作式取消保护下执行默认全面分析与自定义多维度或自定义问答任务，并对 HTTP 异常响应严格脱敏。
 
 #### Scenario: 强制拦截未确认发送并用本地 Mock OpenAI 验证仅发出脱敏文本
 - **WHEN** 未经 `prepare_ai_analysis_preview` 或传入过期 `confirmed_preview_hash` 调用 `run_ai_analysis`，随后完成预览确认并在本地回环 Mock OpenAI 服务端（含 `/v1/models` 与 `/v1/chat/completions`）执行分析及写锁/取消测试
 - **THEN** 未确认请求被 `AI_PREVIEW_REQUIRED` 拒绝，写锁活跃时预览返回 `ACCOUNT_BUSY`；通过确认后 Mock 服务端仅接收到已完成手机号/邮箱/`wxid` 脱敏的对话文本且前端安全收到结构化分析结果
 
+### Requirement: AI 分析结果安全 Markdown 渲染与离线 HTML 报告导出
+`src-tauri` MUST 提供 `export_ai_analysis_html`、`save_ai_analysis_html_as` 与 `open_ai_analysis_report`，将分析结果安全渲染为经 HTML 实体转义与仅放行 `http(s)://` 链接的零脚本静态 HTML 报告并原子写入受保护目录之外；前端分析结果区 MUST 支持安全 Markdown 排版渲染（严禁使用 `dangerouslySetInnerHTML`）与原文切换，并支持分析完成后自动或手动导出离线 HTML 报告。
+
+#### Scenario: 安全导出无脚本 HTML 报告并拦截受保护目录
+- **WHEN** 导出包含 Markdown 标题/列表/表格、`<script>` 与 `javascript:` 链接的分析结果至合法导出目录及工作区受保护目录
+- **THEN** 合法目录产出含语义 HTML 标签与已转义安全文本的自包含报告且不含可执行脚本，受保护目录写入被 `EXPORT_CONFLICT` 拦截
+
 ### Requirement: 前端 AI 对话分析工作台与纯离线合成演示
-前端 MUST 新增 `AiAnalysisWorkspace.tsx` 并接入 `App.tsx` 主导航，默认展示禁用保护开关与本机/云端出网边界提示，支持 Ollama、LM Studio 与 OpenAI 兼容 BYOK 端点配置、连通测试、默认「全面分析」与「自定义」子菜单（含 4 项维度自由勾选与自定义问答）、默认「保留昵称与链接」隐私脱敏预设与「自定义」脱敏规则及自定义关键词配置，以及不可跳过的两阶段“脱敏预览勾选确认 -> 确认发送与中止”；在 `!isDesktopHost()` 浏览器预览模式下 MUST 通过 `syntheticAiAnalysisDemo.ts` 仅基于 `wxid_synthetic_*` 样本零网络模拟完整流程，且结果展示严禁使用 `dangerouslySetInnerHTML`。
+前端 MUST 新增 `AiAnalysisWorkspace.tsx` 并接入 `App.tsx` 主导航，默认展示禁用保护开关与出网边界提示，支持 Ollama / LM Studio 与 BYOK 端点配置、折叠/展开态清晰可见的连通性测试反馈、默认「全面分析」与「自定义」子菜单、默认「保留昵称与链接」隐私脱敏与自定义关键词、非聊天群过滤开关，以及两阶段预览确认发送；`!isDesktopHost()` 模式下 MUST 通过 `syntheticAiAnalysisDemo.ts` 仅基于 `wxid_synthetic_*` 样本零网络模拟完整流程。
 
 #### Scenario: 在浏览器合成模式与桌面模式下完成两阶段 AI 对话分析流程
 - **WHEN** 在 `AiAnalysisWorkspace` 中启用开关、配置 Ollama 或 BYOK 端点、选择分析任务并依次执行“生成脱敏预览”和勾选确认后的“确认发送”

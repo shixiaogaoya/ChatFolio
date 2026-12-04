@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use chatfolio_core_db::AccountDb;
+use chatfolio_core_db::{AccountDb, ChatSession, SessionKind};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{ExportAssetStore, validate_export_output_dir, write_bytes_atomic};
@@ -127,6 +127,10 @@ impl PrivacyRedactionStats {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// AI 语料切窗、连发合并、过滤与脱敏选项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -139,6 +143,8 @@ pub struct AiCorpusOptions {
     pub min_turns_per_window: usize,
     pub filter_system_noise: bool,
     pub filter_media_only: bool,
+    #[serde(default = "default_true")]
+    pub filter_non_chat_sessions: bool,
     pub system_prompt: Option<String>,
     pub redaction: PrivacyRedactionConfig,
 }
@@ -153,6 +159,7 @@ impl Default for AiCorpusOptions {
             min_turns_per_window: DEFAULT_MIN_TURNS_PER_WINDOW,
             filter_system_noise: true,
             filter_media_only: true,
+            filter_non_chat_sessions: true,
             system_prompt: None,
             redaction: PrivacyRedactionConfig::default(),
         }
@@ -200,6 +207,7 @@ pub struct AiCorpusContextCollection {
     pub total_turns: usize,
     pub total_source_messages: usize,
     pub filtered_noise_count: usize,
+    pub filtered_sessions_count: usize,
     pub merged_burst_count: usize,
     pub cancelled: bool,
 }
@@ -212,6 +220,8 @@ pub struct AiCorpusPreview {
     pub total_turns: usize,
     pub total_source_messages: usize,
     pub filtered_noise_count: usize,
+    #[serde(default)]
+    pub filtered_sessions_count: usize,
     pub merged_burst_count: usize,
     pub estimated_tokens: u64,
     pub estimated_chars: u64,
@@ -243,6 +253,8 @@ pub struct AiCorpusExportReport {
     pub turn_count: usize,
     pub source_message_count: usize,
     pub filtered_noise_count: usize,
+    #[serde(default)]
+    pub filtered_sessions_count: usize,
     pub merged_burst_count: usize,
     pub estimated_tokens: u64,
     pub files_written: usize,
@@ -295,6 +307,7 @@ struct AiCorpusManifest {
     turn_count: usize,
     source_message_count: usize,
     filtered_noise_count: usize,
+    filtered_sessions_count: usize,
     merged_burst_count: usize,
     estimated_tokens: u64,
     redaction_stats: PrivacyRedactionStats,
@@ -307,6 +320,7 @@ struct CollectedCorpusState {
     total_turns: usize,
     source_message_count: usize,
     filtered_noise_count: usize,
+    filtered_sessions_count: usize,
     merged_burst_count: usize,
     estimated_tokens: u64,
     estimated_chars: u64,
@@ -566,6 +580,7 @@ pub fn build_ai_corpus_preview(
         total_turns: collected.total_turns,
         total_source_messages: collected.source_message_count,
         filtered_noise_count: collected.filtered_noise_count,
+        filtered_sessions_count: collected.filtered_sessions_count,
         merged_burst_count: collected.merged_burst_count,
         estimated_tokens: collected.estimated_tokens,
         estimated_chars: collected.estimated_chars,
@@ -622,6 +637,7 @@ pub fn collect_ai_corpus_context(
         total_turns: collected.total_turns,
         total_source_messages: collected.source_message_count,
         filtered_noise_count: collected.filtered_noise_count,
+        filtered_sessions_count: collected.filtered_sessions_count,
         merged_burst_count: collected.merged_burst_count,
         cancelled: collected.cancelled,
     })
@@ -677,6 +693,7 @@ pub fn export_accounts_ai_corpus(
             turn_count: collected.total_turns,
             source_message_count: collected.source_message_count,
             filtered_noise_count: collected.filtered_noise_count,
+            filtered_sessions_count: collected.filtered_sessions_count,
             merged_burst_count: collected.merged_burst_count,
             estimated_tokens: collected.estimated_tokens,
             files_written: 0,
@@ -708,6 +725,7 @@ pub fn export_accounts_ai_corpus(
         turn_count: collected.total_turns,
         source_message_count: collected.source_message_count,
         filtered_noise_count: collected.filtered_noise_count,
+        filtered_sessions_count: collected.filtered_sessions_count,
         merged_burst_count: collected.merged_burst_count,
         estimated_tokens: collected.estimated_tokens,
         redaction_stats: collected.redaction_stats.clone(),
@@ -730,6 +748,7 @@ pub fn export_accounts_ai_corpus(
         turn_count: collected.total_turns,
         source_message_count: collected.source_message_count,
         filtered_noise_count: collected.filtered_noise_count,
+        filtered_sessions_count: collected.filtered_sessions_count,
         merged_burst_count: collected.merged_burst_count,
         estimated_tokens: collected.estimated_tokens,
         files_written,
@@ -769,6 +788,7 @@ fn collect_corpus_windows(
         total_turns: 0,
         source_message_count: 0,
         filtered_noise_count: 0,
+        filtered_sessions_count: 0,
         merged_burst_count: 0,
         estimated_tokens: 0,
         estimated_chars: 0,
@@ -776,6 +796,7 @@ fn collect_corpus_windows(
         cancelled: false,
     };
 
+    let auto_filter_sessions = options.filter_non_chat_sessions && session_filter.is_none();
     let dummy_store = ExportAssetStore::new(&PathBuf::from("."));
     let mut totals = ExportRunTotals::new();
 
@@ -791,76 +812,126 @@ fn collect_corpus_windows(
                 state.cancelled = true;
                 return Ok(state);
             }
-            emit_progress(
-                on_progress,
-                "exporting_messages",
-                &account.account_id,
-                Some(sess.title.clone()),
-                &totals,
-                &dummy_store,
-            );
-            let Some((normalized, peer_names_seen)) = read_and_normalize_session_messages(
-                &account.db,
-                &sess.session_id,
-                &account.display_name,
+            if !collect_single_session_windows(
+                account,
+                &sess,
                 start_timestamp,
                 end_timestamp,
                 options,
+                auto_filter_sessions,
+                (gap_secs, burst_secs, max_turns, min_turns),
                 &mut state,
+                &mut totals,
+                &dummy_store,
                 cancel,
-            )?
-            else {
+                on_progress,
+            )? {
                 state.cancelled = true;
                 return Ok(state);
-            };
-            if normalized.is_empty() {
-                continue;
-            }
-            state.session_count += 1;
-            let raw_title = if options.redaction.anonymize_names {
-                if sess.is_group {
-                    format!("群聊#{}", state.session_count)
-                } else {
-                    format!("对话#{}", state.session_count)
-                }
-            } else {
-                redact_text_with_config(
-                    &sess.title,
-                    &options.redaction,
-                    &peer_names_seen,
-                    &mut state.redaction_stats,
-                )
-            };
-
-            let built = segment_and_merge_windows(
-                &account.account_id,
-                &sess.session_id,
-                &raw_title,
-                sess.is_group,
-                &normalized,
-                gap_secs,
-                burst_secs,
-                max_turns,
-                min_turns,
-                &mut state.merged_burst_count,
-            );
-            for entry in built {
-                state.total_turns += entry.window.turns.len();
-                state.estimated_tokens = state
-                    .estimated_tokens
-                    .saturating_add(entry.window.estimated_tokens);
-                for t in &entry.window.turns {
-                    state.estimated_chars = state
-                        .estimated_chars
-                        .saturating_add(u64::try_from(t.content.chars().count()).unwrap_or(0));
-                }
-                totals.total_messages = state.total_turns;
-                state.windows.push(entry);
             }
         }
     }
 
     Ok(state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_single_session_windows(
+    account: &ExportAccountSource,
+    sess: &ChatSession,
+    start_timestamp: Option<i64>,
+    end_timestamp: Option<i64>,
+    options: &AiCorpusOptions,
+    auto_filter_sessions: bool,
+    window_params: (i64, i64, usize, usize),
+    state: &mut CollectedCorpusState,
+    totals: &mut ExportRunTotals,
+    dummy_store: &ExportAssetStore,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&dyn Fn(&ExportProgress)>,
+) -> Result<bool, ExportError> {
+    if auto_filter_sessions && is_non_chat_session(sess) {
+        state.filtered_sessions_count += 1;
+        return Ok(true);
+    }
+    emit_progress(
+        on_progress,
+        "exporting_messages",
+        &account.account_id,
+        Some(sess.title.clone()),
+        totals,
+        dummy_store,
+    );
+    let Some((mut normalized, peer_names_seen)) = read_and_normalize_session_messages(
+        &account.db,
+        &sess.session_id,
+        &account.display_name,
+        start_timestamp,
+        end_timestamp,
+        options,
+        state,
+        cancel,
+    )?
+    else {
+        return Ok(false);
+    };
+    if auto_filter_sessions && sess.is_group && !normalized.iter().any(|m| m.is_self) {
+        if !normalized.is_empty() {
+            state.filtered_sessions_count += 1;
+            state.filtered_noise_count += normalized.len();
+        }
+        return Ok(true);
+    }
+    if options.filter_non_chat_sessions && sess.is_group && !normalized.is_empty() {
+        normalized = filter_promotional_group_messages(normalized, state);
+    }
+    if normalized.is_empty() {
+        return Ok(true);
+    }
+
+    state.session_count += 1;
+    let raw_title = if options.redaction.anonymize_names {
+        if sess.is_group {
+            format!("群聊#{}", state.session_count)
+        } else {
+            format!("对话#{}", state.session_count)
+        }
+    } else {
+        redact_text_with_config(
+            &sess.title,
+            &options.redaction,
+            &peer_names_seen,
+            &mut state.redaction_stats,
+        )
+    };
+
+    let (gap_secs, burst_secs, max_turns, min_turns) = window_params;
+    let built = segment_and_merge_windows(
+        &account.account_id,
+        &sess.session_id,
+        &raw_title,
+        sess.is_group,
+        &normalized,
+        gap_secs,
+        burst_secs,
+        max_turns,
+        min_turns,
+        &mut state.merged_burst_count,
+    );
+    for entry in built {
+        state.total_turns += entry.window.turns.len();
+        state.estimated_tokens = state
+            .estimated_tokens
+            .saturating_add(entry.window.estimated_tokens);
+        for t in &entry.window.turns {
+            state.estimated_chars = state
+                .estimated_chars
+                .saturating_add(u64::try_from(t.content.chars().count()).unwrap_or(0));
+        }
+        totals.total_messages = state.total_turns;
+        state.windows.push(entry);
+    }
+    Ok(true)
 }
 
 type NormalizedSessionResult = Option<(Vec<NormalizedMessageItem>, Vec<(String, String)>)>;
@@ -970,6 +1041,109 @@ fn read_and_normalize_session_messages(
     }
 
     Ok(Some((items, peer_names_seen)))
+}
+
+fn filter_promotional_group_messages(
+    normalized: Vec<NormalizedMessageItem>,
+    state: &mut CollectedCorpusState,
+) -> Vec<NormalizedMessageItem> {
+    let mut kept = Vec::with_capacity(normalized.len());
+    let mut seen_long_texts: HashMap<(String, String), usize> = HashMap::new();
+    for item in normalized {
+        if !item.is_self && is_promotional_broadcast_text(&item.content) {
+            state.filtered_noise_count += 1;
+            continue;
+        }
+        let char_len = item.content.chars().count();
+        if !item.is_self && char_len >= 25 {
+            let key = (item.speaker_label.clone(), item.content.clone());
+            let seen = seen_long_texts.entry(key).or_insert(0);
+            *seen += 1;
+            if *seen >= 2 {
+                state.filtered_noise_count += 1;
+                continue;
+            }
+        }
+        kept.push(item);
+    }
+    kept
+}
+
+const KNOWN_NON_CHAT_SESSION_IDS: &[&str] = &[
+    "filehelper",
+    "notifymessage",
+    "newsapp",
+    "weixin",
+    "fmessage",
+    "mphelper",
+    "qmessage",
+    "tmessage",
+    "weibo",
+    "qqmail",
+    "brandsessionholder",
+    "brandservicesessionholder",
+    "floatbottle",
+    "medianote",
+    "shakeapp",
+    "lbsapp",
+    "masssendapp",
+    "officialaccounts",
+];
+
+const PROMO_BROADCAST_KEYWORDS: &[&str] = &[
+    "起配送",
+    "点餐截止",
+    "品质商家",
+    "配送团队",
+    "外卖",
+    "下单",
+    "领券",
+    "优惠券",
+    "免费领",
+    "扫码",
+    "加微信",
+    "包邮",
+    "秒杀",
+    "拼团",
+    "特价",
+    "招生",
+    "咨询报名",
+    "私信领取",
+    "全天不间断配送",
+    "宅宿干饭",
+    "直达寝室",
+    "点餐送",
+];
+
+fn is_non_chat_session(sess: &ChatSession) -> bool {
+    if sess.is_folded
+        || matches!(
+            sess.session_kind,
+            SessionKind::FoldedGroup
+                | SessionKind::ServiceAccount
+                | SessionKind::SubscriptionAccount
+                | SessionKind::System
+        )
+    {
+        return true;
+    }
+    let lower = sess.session_id.trim().to_ascii_lowercase();
+    lower.starts_with("gh_")
+        || lower.starts_with("chatroom_session_box")
+        || KNOWN_NON_CHAT_SESSION_IDS.contains(&lower.as_str())
+}
+
+fn is_promotional_broadcast_text(text: &str) -> bool {
+    let mut hits = 0_usize;
+    for kw in PROMO_BROADCAST_KEYWORDS {
+        if text.contains(kw) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn should_filter_message(msg: &ExportMessageRecord, options: &AiCorpusOptions) -> bool {

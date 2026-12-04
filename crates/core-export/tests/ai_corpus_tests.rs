@@ -448,3 +448,198 @@ fn ai_corpus_huge_first_window_and_redacted_account_jsonl() {
         assert!(content.contains("## 对话窗口"), "分片不得为空窗口：{pf:?}");
     }
 }
+
+fn seed_non_chat_filter_fixture(
+    base: &std::path::Path,
+) -> (ExportAccountSource, String, String, String) {
+    let synth = must_ok(generate_synthetic_account(base), "生成合成账号");
+
+    let contact_conn = must_ok(
+        Connection::open(synth.decrypted_db_dir.join("contact.db")),
+        "打开 contact.db",
+    );
+    let session_conn = must_ok(
+        Connection::open(synth.decrypted_db_dir.join("session.db")),
+        "打开 session.db",
+    );
+    let msg_conn = must_ok(
+        Connection::open(synth.decrypted_db_dir.join("message_0.db")),
+        "打开 message_0.db",
+    );
+
+    let promo_group_id = "synthetic_promo_01@chatroom";
+    let folded_group_id = "synthetic_folded_01@chatroom";
+    let service_id = "gh_synthetic_service_01";
+
+    must_ok(
+        contact_conn.execute_batch("ALTER TABLE contact ADD COLUMN flag INTEGER DEFAULT 0;"),
+        "扩展 contact.flag 测试列",
+    );
+
+    for (uname, nick, flag, sess_type) in [
+        (promo_group_id, "校园外卖配送群（合成）", 0_i64, 2_i64),
+        (folded_group_id, "折叠资料群（合成）", chatfolio_core_db::CONTACT_FLAG_FOLDED, 2_i64),
+        (service_id, "模拟服务号推送", 0_i64, 1_i64),
+    ] {
+        must_ok(
+            contact_conn.execute(
+                "INSERT OR REPLACE INTO contact (username, nick_name, remark, flag) VALUES (?1, ?2, '', ?3)",
+                rusqlite::params![uname, nick, flag],
+            ),
+            "写入测试联系人",
+        );
+        must_ok(
+            session_conn.execute(
+                "INSERT OR REPLACE INTO SessionTable (username, type, unread_count, summary, last_timestamp, last_sender_display_name) VALUES (?1, ?2, 0, ?3, ?4, '')",
+                rusqlite::params![uname, sess_type, "测试摘要", 1_764_330_000_i64],
+            ),
+            "写入测试会话",
+        );
+    }
+
+    let insert_msg_into = |sid: &str, lid: i64, sender_flag: i64, text: &str| {
+        let tbl = chatfolio_core_db::msg_table_name_for_session(sid);
+        let ddl = format!(
+            "CREATE TABLE IF NOT EXISTS \"{tbl}\" (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, real_sender_id INTEGER, create_time INTEGER, WCDB_CT_message_content INTEGER DEFAULT 0, message_content BLOB, packed_info_data BLOB);"
+        );
+        must_ok(msg_conn.execute_batch(&ddl), "确保测试消息表存在");
+        must_ok(
+            msg_conn.execute(
+                &format!("INSERT OR REPLACE INTO \"{tbl}\" VALUES (?1, ?2, 1, ?3, ?4, 0, ?5, NULL)"),
+                rusqlite::params![lid, 950_000 + lid, sender_flag, 1_764_330_000_i64 + lid * 400, text],
+            ),
+            "写入测试消息",
+        );
+    };
+
+    // 1) 无本人发言的广告推送群
+    insert_msg_into(promo_group_id, 501, 2, "优选品质商家，外卖10:20起配送，点餐截止21:00，专业配送团队");
+    insert_msg_into(promo_group_id, 502, 2, "今日特价外卖包邮下单领券，扫码直达寝室");
+    // 2) 折叠群
+    insert_msg_into(folded_group_id, 503, 1, "这是折叠群内的历史记录");
+    insert_msg_into(folded_group_id, 504, 2, "收到");
+    // 3) 服务号
+    insert_msg_into(service_id, 505, 2, "服务号推送通知一");
+    insert_msg_into(service_id, 506, 2, "服务号推送通知二");
+    // 4) 活跃交流群（有我方发言 + 夹带广告刷屏与重复文本）
+    let active_group_tbl = chatfolio_core_db::msg_table_name_for_session(&synth.group_session_id);
+    for (lid, text) in [
+        (601_i64, "优选品质商家，外卖10:20起配送，点餐截止21:00，专业配送团队"),
+        (602_i64, "这是一条超过二十五个字符的群内反复刷屏同步测试消息内容"),
+        (603_i64, "这是一条超过二十五个字符的群内反复刷屏同步测试消息内容"),
+    ] {
+        must_ok(
+            msg_conn.execute(
+                &format!("INSERT OR IGNORE INTO \"{active_group_tbl}\" VALUES (?1, ?2, 1, 2, ?3, 0, ?4, NULL)"),
+                rusqlite::params![lid, 950_000 + lid, 1_764_330_400_i64 + lid * 10, text],
+            ),
+            "写入活跃群额外测试消息",
+        );
+    }
+
+    let test_db = must_ok(
+        AccountDb::open_db_dir(&synth.decrypted_db_dir, &synth.wxid, Some(&synth.source_account_dir)),
+        "打开测试库",
+    );
+    let source = ExportAccountSource {
+        account_id: synth.account_id,
+        wxid: synth.wxid,
+        display_name: "我".to_owned(),
+        db: test_db,
+        media_cache: must_ok(
+            AccountMediaCache::open_existing(base.join("workspace"), "wxid_synthetic_self_0001"),
+            "打开 MediaCache",
+        ),
+        source_account_dir: Some(synth.source_account_dir),
+        v2_key: None,
+        emoticon_key: None,
+        ffmpeg_path: None,
+        workspace_db_dir: synth.decrypted_db_dir,
+    };
+    (
+        source,
+        promo_group_id.to_owned(),
+        folded_group_id.to_owned(),
+        service_id.to_owned(),
+    )
+}
+
+#[test]
+fn ai_corpus_auto_filters_folded_service_and_zero_self_promo_groups() {
+    let tmp = must_ok(TempDir::new(), "创建非聊天群过滤测试目录");
+    let base = tmp.path().join("seed_filter");
+    let (source, promo_group_id, folded_group_id, service_id) =
+        seed_non_chat_filter_fixture(&base);
+
+    // 默认开启自动过滤且未手选会话：过滤折叠群、服务号、无我方发言的广告群，并剔除群内推广与重复消息
+    let default_opts = AiCorpusOptions::default();
+    let preview_filtered = must_ok(
+        build_ai_corpus_preview(std::slice::from_ref(&source), None, None, None, &default_opts, 10, None),
+        "默认过滤预览",
+    );
+    assert!(
+        preview_filtered.filtered_sessions_count >= 3,
+        "应至少过滤折叠群、服务号和零我方发言广告群，实际={}",
+        preview_filtered.filtered_sessions_count
+    );
+    let filtered_ids: Vec<&str> = preview_filtered
+        .windows_preview
+        .iter()
+        .map(|w| w.session_id.as_str())
+        .collect();
+    assert!(!filtered_ids.contains(&promo_group_id.as_str()));
+    assert!(!filtered_ids.contains(&folded_group_id.as_str()));
+    assert!(!filtered_ids.contains(&service_id.as_str()));
+
+    let collected = must_ok(
+        chatfolio_core_export::collect_ai_corpus_context(
+            std::slice::from_ref(&source),
+            None,
+            None,
+            None,
+            &default_opts,
+            20,
+            None,
+        ),
+        "收集上下文",
+    );
+    for entry in &collected.windows {
+        for turn in &entry.window.turns {
+            assert!(!turn.content.contains("点餐截止21:00"));
+        }
+    }
+
+    // 显式手选折叠群或关闭过滤开关时应正常保留
+    let explicit_preview = must_ok(
+        build_ai_corpus_preview(
+            std::slice::from_ref(&source),
+            Some(std::slice::from_ref(&folded_group_id)),
+            None,
+            None,
+            &default_opts,
+            10,
+            None,
+        ),
+        "手选折叠群应允许保留",
+    );
+    assert_eq!(explicit_preview.filtered_sessions_count, 0);
+    assert!(explicit_preview.total_windows >= 1);
+
+    let unfiltered_opts = AiCorpusOptions {
+        filter_non_chat_sessions: false,
+        ..Default::default()
+    };
+    let unfiltered = must_ok(
+        build_ai_corpus_preview(&[source], None, None, None, &unfiltered_opts, 20, None),
+        "关闭过滤开关预览",
+    );
+    assert_eq!(unfiltered.filtered_sessions_count, 0);
+    let unfiltered_ids: Vec<&str> = unfiltered
+        .windows_preview
+        .iter()
+        .map(|w| w.session_id.as_str())
+        .collect();
+    assert!(unfiltered_ids.contains(&promo_group_id.as_str()));
+    assert!(unfiltered_ids.contains(&folded_group_id.as_str()));
+    assert!(unfiltered_ids.contains(&service_id.as_str()));
+}

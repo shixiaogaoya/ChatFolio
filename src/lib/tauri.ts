@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   cancelSyntheticAiAnalysis,
+  exportSyntheticAiAnalysisHtml,
   getSyntheticAiAnalysisConfig,
   getSyntheticAiModelCatalog,
   prepareSyntheticAiAnalysisPreview,
@@ -2208,6 +2209,8 @@ export interface ExportSessionItemDto {
   title: string;
   is_group: boolean;
   last_timestamp: number;
+  is_folded?: boolean;
+  session_kind?: SessionKind;
 }
 
 export interface ExportMediaOptionsInput {
@@ -2421,6 +2424,7 @@ export interface AiCorpusOptions {
   min_turns_per_window: number;
   filter_system_noise: boolean;
   filter_media_only: boolean;
+  filter_non_chat_sessions?: boolean;
   system_prompt: string | null;
   redaction: PrivacyRedactionConfig;
 }
@@ -2451,6 +2455,7 @@ export interface AiCorpusPreviewDto {
   total_turns: number;
   total_source_messages: number;
   filtered_noise_count: number;
+  filtered_sessions_count?: number;
   merged_burst_count: number;
   estimated_tokens: number;
   estimated_chars: number;
@@ -2487,6 +2492,7 @@ export interface AiCorpusExportReportDto {
   turn_count: number;
   source_message_count: number;
   filtered_noise_count: number;
+  filtered_sessions_count?: number;
   merged_burst_count: number;
   estimated_tokens: number;
   files_written: number;
@@ -2782,6 +2788,7 @@ export interface GroupMemberRankDto {
   is_self: boolean;
   message_count: number;
   text_chars: number;
+  group_share_x10?: number;
 }
 
 export interface MonthlyMessageTrendDto {
@@ -3053,6 +3060,7 @@ export interface AiAnalysisPreviewDto {
   estimated_chars: number;
   source_message_count: number;
   filtered_noise_count: number;
+  filtered_sessions_count?: number;
   merged_burst_count: number;
   redaction_stats: PrivacyRedactionStats;
   windows_preview: AiCorpusWindow[];
@@ -3075,6 +3083,32 @@ export interface AiAnalysisResultDto {
   total_tokens: number | null;
   elapsed_ms: number;
   redaction_stats: PrivacyRedactionStats;
+}
+
+export interface ExportAiAnalysisHtmlInput {
+  task_label: string;
+  model: string;
+  endpoint_host: string;
+  is_local_endpoint: boolean;
+  account_id?: string | null;
+  account_label?: string | null;
+  session_summary?: string | null;
+  content_markdown: string;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
+  elapsed_ms: number;
+  redaction_stats: PrivacyRedactionStats;
+  output_dir?: string | null;
+  theme_default?: string | null;
+  theme_preset?: string | null;
+}
+
+export interface AiAnalysisHtmlExportDto {
+  output_dir: string;
+  html_path: string;
+  file_name: string;
+  byte_len: number;
 }
 
 export async function getAiAnalysisConfig(): Promise<AiAnalysisConfigDto> {
@@ -3146,6 +3180,41 @@ export async function refreshAiModelCatalog(
   return invoke<AiModelCatalogDto>("refresh_ai_model_catalog", { force });
 }
 
+export async function exportAiAnalysisHtml(
+  input: ExportAiAnalysisHtmlInput,
+): Promise<AiAnalysisHtmlExportDto> {
+  if (!isTauriRuntime()) {
+    return exportSyntheticAiAnalysisHtml(input);
+  }
+  return invoke<AiAnalysisHtmlExportDto>("export_ai_analysis_html", { input });
+}
+
+export async function saveAiAnalysisHtmlAs(
+  input: ExportAiAnalysisHtmlInput,
+  suggestedName?: string,
+): Promise<AiAnalysisHtmlExportDto | null> {
+  if (!isTauriRuntime()) {
+    return exportSyntheticAiAnalysisHtml(input, true);
+  }
+  return invoke<AiAnalysisHtmlExportDto | null>("save_ai_analysis_html_as", {
+    suggestedName: suggestedName ?? null,
+    input,
+  });
+}
+
+export async function openAiAnalysisReport(
+  htmlPath: string,
+  revealOnly = false,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("open_ai_analysis_report", {
+    htmlPath,
+    revealOnly,
+  });
+}
+
 export async function syncWindowTheme(input: {
   theme: ThemePreference;
   theme_preset: ThemePreset;
@@ -3154,5 +3223,5 @@ export async function syncWindowTheme(input: {
   if (!isDesktopHost()) {
     return;
   }
-  await invoke("sync_window_theme", input);
+  await invoke("sync_window_theme", { input });
 }

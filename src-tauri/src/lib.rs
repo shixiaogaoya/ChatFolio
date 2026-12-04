@@ -126,6 +126,9 @@ pub fn run() {
             commands::cancel_ai_analysis,
             commands::get_ai_model_catalog,
             commands::refresh_ai_model_catalog,
+            commands::export_ai_analysis_html,
+            commands::save_ai_analysis_html_as,
+            commands::open_ai_analysis_report,
             commands::sync_window_theme,
         ]);
 

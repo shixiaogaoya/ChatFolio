@@ -6,8 +6,13 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Code2,
   Copy,
+  Download,
+  ExternalLink,
   Eye,
+  FileText,
+  FolderOpen,
   HelpCircle,
   KeyRound,
   ListTodo,
@@ -32,6 +37,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SafeMarkdownView } from "@/components/ai/SafeMarkdownView";
 import {
   parseCustomKeywords,
   sumRedactionHits,
@@ -68,6 +74,7 @@ import {
 } from "@/lib/modelsDevSnapshot";
 import {
   type AiAnalysisConfigDto,
+  type AiAnalysisHtmlExportDto,
   type AiAnalysisPreviewDto,
   type AiAnalysisResultDto,
   type AiAnalysisTaskKind,
@@ -78,18 +85,21 @@ import {
   type AppError,
   cancelAiAnalysis,
   type ExportableAccountDto,
+  exportAiAnalysisHtml,
   type ExportSessionItemDto,
   getAiAnalysisConfig,
   getAiModelCatalog,
   isDesktopHost,
   listExportableAccounts,
   listExportAccountSessions,
+  openAiAnalysisReport,
   parseAppError,
   prepareAiAnalysisPreview,
   type PrivacyRedactionConfig,
   refreshAiModelCatalog,
   runAiAnalysis,
   saveAiAnalysisConfig,
+  saveAiAnalysisHtmlAs,
   testAiConnection,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
@@ -293,9 +303,60 @@ const DEFAULT_CORPUS_OPTIONS: AiCorpusOptions = {
   min_turns_per_window: 2,
   filter_system_noise: true,
   filter_media_only: true,
+  filter_non_chat_sessions: true,
   system_prompt: null,
   redaction: DEFAULT_REDACTION,
 };
+
+const AUTO_EXPORT_HTML_STORAGE_KEY = "chatfolio:ai-auto-export-html";
+
+function isNonChatExportSession(sess: ExportSessionItemDto): boolean {
+  if (
+    sess.is_folded ||
+    sess.session_kind === "folded_group" ||
+    sess.session_kind === "service_account" ||
+    sess.session_kind === "subscription_account" ||
+    sess.session_kind === "system"
+  ) {
+    return true;
+  }
+  const lower = sess.session_id.trim().toLowerCase();
+  return (
+    lower.startsWith("gh_") ||
+    lower.startsWith("chatroom_session_box") ||
+    lower === "filehelper" ||
+    lower === "notifymessage" ||
+    lower === "newsapp" ||
+    lower === "weixin" ||
+    lower === "brandsessionholder" ||
+    lower === "brandservicesessionholder"
+  );
+}
+
+function getNonChatSessionBadge(sess: ExportSessionItemDto): string | null {
+  if (sess.is_folded || sess.session_kind === "folded_group") return "折叠群";
+  if (sess.session_kind === "service_account" || sess.session_id.startsWith("gh_")) return "服务号";
+  if (sess.session_kind === "subscription_account") return "订阅号";
+  if (sess.session_kind === "system" || sess.session_id === "filehelper") return "系统";
+  return null;
+}
+
+function resolveTaskLabel(task: AiAnalysisTaskKind): string {
+  switch (task) {
+    case "comprehensive_analysis":
+      return "全面分析";
+    case "relationship_summary":
+      return "关系摘要";
+    case "topic_clustering":
+      return "话题聚类";
+    case "todo_extraction":
+      return "待办提取";
+    case "sentiment_trend":
+      return "情绪趋势";
+    case "custom_qa":
+      return "自定义分析";
+  }
+}
 
 const REDACTION_FIELDS: {
   key: keyof Omit<PrivacyRedactionConfig, "custom_keywords">;
@@ -347,6 +408,7 @@ export function AiAnalysisWorkspace({
   const [manualOverrides, setManualOverrides] = useState<ManualParamOverrides>(NO_MANUAL_OVERRIDES);
   const [smartHelpOpen, setSmartHelpOpen] = useState(false);
   const [connResult, setConnResult] = useState<AiConnectionTestDto | null>(null);
+  const [connError, setConnError] = useState<AppError | null>(null);
   const [configError, setConfigError] = useState<AppError | null>(null);
   const [configExpanded, setConfigExpanded] = useState(true);
   const configExpandInitializedRef = useRef(false);
@@ -372,6 +434,8 @@ export function AiAnalysisWorkspace({
   const [minTurnsPerWindow, setMinTurnsPerWindow] = useState(2);
   const [filterSystemNoise, setFilterSystemNoise] = useState(true);
   const [filterMediaOnly, setFilterMediaOnly] = useState(true);
+  const [filterNonChatSessions, setFilterNonChatSessions] = useState(true);
+  const [showNonChatInPicker, setShowNonChatInPicker] = useState(false);
   const [taskMode, setTaskMode] = useState<"comprehensive" | "custom">("comprehensive");
   const [customDimensions, setCustomDimensions] = useState<
     Record<CustomDimensionId, boolean>
@@ -391,6 +455,23 @@ export function AiAnalysisWorkspace({
   const [result, setResult] = useState<AiAnalysisResultDto | null>(null);
   const [runError, setRunError] = useState<AppError | null>(null);
   const [copiedResult, setCopiedResult] = useState(false);
+  const [resultViewMode, setResultViewMode] = useState<"rendered" | "raw">("rendered");
+  const [autoExportHtml, setAutoExportHtml] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_EXPORT_HTML_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [htmlExportState, setHtmlExportState] = useState<{
+    exporting: boolean;
+    exported: AiAnalysisHtmlExportDto | null;
+    error: AppError | null;
+  }>({
+    exporting: false,
+    exported: null,
+    error: null,
+  });
   const previewReqSeqRef = useRef(0);
   const lastActivePropRef = useRef<string | null>(activeAccountId);
 
@@ -550,6 +631,7 @@ export function AiAnalysisWorkspace({
     setPreviewError(null);
     setRunError(null);
     setResult(null);
+    setHtmlExportState({ exporting: false, exported: null, error: null });
   }, []);
 
   const currentRecommendation = useMemo(
@@ -691,6 +773,7 @@ export function AiAnalysisWorkspace({
     setModelDropdownOpen(false);
     setModelFilter("");
     setConnResult(null);
+    setConnError(null);
     setConfigNotice(null);
     applySmartRecommendation(nextModel, nextUrl, next, {}, manualOverrides);
     invalidatePreview();
@@ -761,6 +844,8 @@ export function AiAnalysisWorkspace({
   };
 
   const handleToggleEnabled = (checked: boolean) => {
+    setConnResult(null);
+    setConnError(null);
     void persistImmediateSetting({ enabled: checked });
   };
 
@@ -919,6 +1004,7 @@ export function AiAnalysisWorkspace({
     setConfigError(null);
     setConfigNotice(null);
     setConnResult(null);
+    setConnError(null);
     try {
       const res = await testAiConnection({
         enabled: enabledDraft,
@@ -955,7 +1041,7 @@ export function AiAnalysisWorkspace({
         setModelDropdownOpen(false);
       }
     } catch (err) {
-      setConfigError(parseAppError(err));
+      setConnError(parseAppError(err));
     } finally {
       if (mode === "fetch_models") {
         setFetchingModels(false);
@@ -1060,6 +1146,7 @@ export function AiAnalysisWorkspace({
         min_turns_per_window: minTurnsPerWindow,
         filter_system_noise: filterSystemNoise,
         filter_media_only: filterMediaOnly,
+        filter_non_chat_sessions: filterNonChatSessions,
         redaction:
           privacyMode === "default"
             ? {
@@ -1102,6 +1189,89 @@ export function AiAnalysisWorkspace({
     }
   };
 
+  const buildExportHtmlInput = (res: AiAnalysisResultDto) => {
+    const isDark = document.documentElement.classList.contains("dark");
+    const themePreset = document.documentElement.getAttribute("data-theme-preset");
+    return {
+      task_label: resolveTaskLabel(res.task),
+      model: res.model,
+      endpoint_host: res.endpoint_host,
+      is_local_endpoint: res.is_local_endpoint,
+      account_id: selectedAccountId || null,
+      account_label: selectedAccountMeta
+        ? selectedAccountMeta.display_name || selectedAccountMeta.account_id
+        : null,
+      session_summary: selectedSessionSummary,
+      content_markdown: res.content,
+      prompt_tokens: res.prompt_tokens,
+      completion_tokens: res.completion_tokens,
+      total_tokens: res.total_tokens,
+      elapsed_ms: res.elapsed_ms,
+      redaction_stats: res.redaction_stats,
+      theme_default: isDark ? "dark" : "light",
+      theme_preset: themePreset,
+    };
+  };
+
+  const runHtmlAutoExport = async (res: AiAnalysisResultDto) => {
+    setHtmlExportState({ exporting: true, exported: null, error: null });
+    try {
+      const dto = await exportAiAnalysisHtml(buildExportHtmlInput(res));
+      setHtmlExportState({ exporting: false, exported: dto, error: null });
+    } catch (err) {
+      setHtmlExportState({
+        exporting: false,
+        exported: null,
+        error: parseAppError(err),
+      });
+    }
+  };
+
+  const handleSaveHtmlAs = async () => {
+    if (!result || htmlExportState.exporting) {
+      return;
+    }
+    setHtmlExportState((prev) => ({ ...prev, exporting: true, error: null }));
+    try {
+      const suggested = htmlExportState.exported?.file_name ?? "ai-analysis-report.html";
+      const dto = await saveAiAnalysisHtmlAs(buildExportHtmlInput(result), suggested);
+      if (dto) {
+        setHtmlExportState({ exporting: false, exported: dto, error: null });
+      } else {
+        setHtmlExportState((prev) => ({ ...prev, exporting: false }));
+      }
+    } catch (err) {
+      setHtmlExportState((prev) => ({
+        ...prev,
+        exporting: false,
+        error: parseAppError(err),
+      }));
+    }
+  };
+
+  const handleOpenHtmlReport = async (revealOnly: boolean) => {
+    if (!htmlExportState.exported?.html_path) {
+      return;
+    }
+    try {
+      await openAiAnalysisReport(htmlExportState.exported.html_path, revealOnly);
+    } catch (err) {
+      setHtmlExportState((prev) => ({
+        ...prev,
+        error: parseAppError(err),
+      }));
+    }
+  };
+
+  const handleToggleAutoExportHtml = (checked: boolean) => {
+    setAutoExportHtml(checked);
+    try {
+      localStorage.setItem(AUTO_EXPORT_HTML_STORAGE_KEY, String(checked));
+    } catch {
+      // 忽略存储限制
+    }
+  };
+
   const handleRunAnalysis = async () => {
     if (!preview || !previewConfirmed || running) {
       return;
@@ -1110,11 +1280,16 @@ export function AiAnalysisWorkspace({
     setCancelling(false);
     setRunError(null);
     setCopiedResult(false);
+    setResultViewMode("rendered");
+    setHtmlExportState({ exporting: false, exported: null, error: null });
     try {
       const res = await runAiAnalysis({
         confirmed_preview_hash: preview.preview_hash,
       });
       setResult(res);
+      if (autoExportHtml) {
+        void runHtmlAutoExport(res);
+      }
     } catch (err) {
       setRunError(parseAppError(err));
     } finally {
@@ -1160,9 +1335,16 @@ export function AiAnalysisWorkspace({
     () => new Map(sessions.map((s) => [s.session_id, s])),
     [sessions],
   );
+  const nonChatSessionCount = useMemo(
+    () => sessions.filter((s) => isNonChatExportSession(s)).length,
+    [sessions],
+  );
   const filteredSessions = useMemo(() => {
     const q = sessionFilterQuery.trim().toLowerCase();
     return sessions.filter((s) => {
+      if (!showNonChatInPicker && !q && isNonChatExportSession(s)) {
+        return false;
+      }
       if (sessionTypeFilter === "direct" && s.is_group) return false;
       if (sessionTypeFilter === "group" && !s.is_group) return false;
       if (!q) return true;
@@ -1172,10 +1354,12 @@ export function AiAnalysisWorkspace({
         s.session_id.toLowerCase().includes(q)
       );
     });
-  }, [sessionFilterQuery, sessionTypeFilter, sessions]);
+  }, [sessionFilterQuery, sessionTypeFilter, sessions, showNonChatInPicker]);
   const selectedSessionSummary = useMemo(() => {
     if (selectedSessionIds.length === 0) {
-      return "全部主要会话（按预算截取）";
+      return filterNonChatSessions
+        ? "全部常规对话（自动过滤折叠/推送群）"
+        : "全部主要会话（按预算截取）";
     }
     if (selectedSessionIds.length === 1) {
       const first = sessionMap.get(selectedSessionIds[0]);
@@ -1357,59 +1541,143 @@ export function AiAnalysisWorkspace({
       {/* 1. 模型端点与 DPAPI 凭据配置（已就绪默认折叠为单行紧凑条） */}
       <Card>
         {!showEndpointEditor ? (
-          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3.5 text-xs">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <Bot className="h-4 w-4 text-primary" />
-                <span>模型端点</span>
-              </div>
-              <Badge variant="outline" className="text-[11px]">
-                {activeProviderPreset.label}
-              </Badge>
-              <span className="truncate font-mono text-foreground">{modelDraft || "未选模型"}</span>
-              <span className="hidden text-muted-foreground sm:inline">·</span>
-              <span className="hidden truncate font-mono text-muted-foreground sm:inline">
-                {activeEndpointHost}
-              </span>
-              {config?.has_api_key ? (
-                <Badge variant="secondary" className="font-mono text-[10px]">
-                  fp:{config.api_key_fingerprint}
+          <div>
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3.5 text-xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <Bot className="h-4 w-4 text-primary" />
+                  <span>模型端点</span>
+                </div>
+                <Badge variant="outline" className="text-[11px]">
+                  {activeProviderPreset.label}
                 </Badge>
-              ) : draftIsLocalEndpoint ? (
-                <Badge variant="secondary" className="text-[10px]">
-                  本机免密钥
-                </Badge>
-              ) : null}
-            </div>
+                <span className="truncate font-mono text-foreground">{modelDraft || "未选模型"}</span>
+                <span className="hidden text-muted-foreground sm:inline">·</span>
+                <span className="hidden truncate font-mono text-muted-foreground sm:inline">
+                  {activeEndpointHost}
+                </span>
+                {config?.has_api_key ? (
+                  <Badge variant="secondary" className="font-mono text-[10px]">
+                    fp:{config.api_key_fingerprint}
+                  </Badge>
+                ) : draftIsLocalEndpoint ? (
+                  <Badge variant="secondary" className="text-[10px]">
+                    本机免密钥
+                  </Badge>
+                ) : null}
 
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 px-2.5 text-xs"
-                disabled={testingConn || fetchingModels || savingConfig || running}
-                onClick={() => void runEndpointProbe("test_connection")}
-              >
                 {testingConn ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <PlugZap className="h-3.5 w-3.5" />
-                )}
-                <span>测试连通性</span>
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-8 px-2.5 text-xs"
-                onClick={() => setConfigExpanded(true)}
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span>修改配置</span>
-              </Button>
-            </div>
-          </CardContent>
+                  <Badge
+                    variant="outline"
+                    className="gap-1 border-primary/40 bg-primary/10 text-[10px] text-primary"
+                  >
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>测试中...</span>
+                  </Badge>
+                ) : connResult ? (
+                  <Badge
+                    variant="outline"
+                    className="gap-1 border-emerald-500/45 bg-emerald-500/15 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 tabular-nums"
+                  >
+                    <CheckCircle2 className="h-3 w-3" />
+                    <span>
+                      已连通 · {connResult.elapsed_ms} ms
+                      {connResult.models.length > 0 ? ` · ${connResult.models.length} 模型` : ""}
+                    </span>
+                  </Badge>
+                ) : connError ? (
+                  <Badge
+                    variant="outline"
+                    className="gap-1 border-destructive/45 bg-destructive/15 text-[10px] font-medium text-destructive"
+                  >
+                    <AlertCircle className="h-3 w-3" />
+                    <span>连接失败</span>
+                  </Badge>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 px-2.5 text-xs"
+                  disabled={testingConn || fetchingModels || savingConfig || running}
+                  onClick={() => void runEndpointProbe("test_connection")}
+                >
+                  {testingConn ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <PlugZap className="h-3.5 w-3.5" />
+                  )}
+                  <span>{testingConn ? "测试中..." : "测试连通性"}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 px-2.5 text-xs"
+                  onClick={() => setConfigExpanded(true)}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>修改配置</span>
+                </Button>
+              </div>
+            </CardContent>
+
+            {connResult && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/25 bg-emerald-500/8 px-6 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                <div className="flex min-w-0 items-center gap-2">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span className="truncate">{connResult.message}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="font-mono text-[11px] opacity-80 tabular-nums">
+                    {connResult.elapsed_ms} ms
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="关闭连通提示"
+                    onClick={() => setConnResult(null)}
+                    className="cursor-pointer rounded p-0.5 opacity-70 hover:bg-emerald-500/15 hover:opacity-100"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {connError && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-destructive/25 bg-destructive/10 px-6 py-2 text-xs text-destructive">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words">
+                    [{connError.code}] {connError.message}
+                    {connError.hint ? `（${connError.hint}）` : ""}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-[11px] border-destructive/30 hover:bg-destructive/15"
+                    onClick={() => setConfigExpanded(true)}
+                  >
+                    修改配置
+                  </Button>
+                  <button
+                    type="button"
+                    aria-label="关闭连接失败提示"
+                    onClick={() => setConnError(null)}
+                    className="cursor-pointer rounded p-0.5 opacity-75 hover:bg-destructive/15 hover:opacity-100"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         ) : (
           <>
             <CardHeader className="pb-3">
@@ -1480,6 +1748,8 @@ export function AiAnalysisWorkspace({
                 onChange={(e) => {
                   const nextUrl = e.target.value;
                   setBaseUrlDraft(nextUrl);
+                  setConnResult(null);
+                  setConnError(null);
                   applySmartRecommendation(
                     modelDraft,
                     nextUrl,
@@ -1529,7 +1799,11 @@ export function AiAnalysisWorkspace({
                 }
                 value={apiKeyDraft}
                 disabled={savingConfig || running}
-                onChange={(e) => setApiKeyDraft(e.target.value)}
+                onChange={(e) => {
+                  setApiKeyDraft(e.target.value);
+                  setConnResult(null);
+                  setConnError(null);
+                }}
               />
             </div>
           </div>
@@ -2106,11 +2380,32 @@ export function AiAnalysisWorkspace({
             </div>
           )}
 
+          {connError && (
+            <div className="flex items-start gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="flex-1">
+                [{connError.code}] {connError.message}
+                {connError.hint ? `（${connError.hint}）` : ""}
+              </div>
+            </div>
+          )}
+
           {connResult && (
-            <div className="space-y-2 rounded-md border bg-background/60 p-3 text-xs">
-              <div className="flex items-center justify-between gap-2 font-medium">
-                <span>{connResult.message}</span>
-                <span className="font-mono text-muted-foreground">{connResult.elapsed_ms} ms</span>
+            <div className="space-y-2 rounded-md border border-emerald-500/35 bg-emerald-500/8 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-emerald-800 dark:text-emerald-200">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <Badge
+                    variant="outline"
+                    className="border-emerald-500/40 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-300"
+                  >
+                    已连通
+                  </Badge>
+                  <span>{connResult.message}</span>
+                </div>
+                <span className="font-mono text-emerald-700/80 dark:text-emerald-300/80 tabular-nums">
+                  {connResult.elapsed_ms} ms
+                </span>
               </div>
               {connResult.models.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2157,7 +2452,7 @@ export function AiAnalysisWorkspace({
                 ) : (
                   <PlugZap className="h-3.5 w-3.5" />
                 )}
-                <span>测试连通性</span>
+                <span>{testingConn ? "测试中..." : "测试连通性"}</span>
               </Button>
               <Button
                 type="button"
@@ -2265,7 +2560,9 @@ export function AiAnalysisWorkspace({
                     </span>
                     <span className="text-[11px] text-muted-foreground tabular-nums">
                       {selectedSessionIds.length === 0
-                        ? `未指定时将从全部 ${sessions.length} 个会话按时间倒序采样`
+                        ? filterNonChatSessions
+                          ? `未指定时将自动过滤非聊天/广告群（${Math.max(0, sessions.length - nonChatSessionCount)} 个常规会话）`
+                          : `未指定时将从全部 ${sessions.length} 个会话按时间倒序采样`
                         : `已精确限定 ${selectedSessionIds.length} 个会话`}
                     </span>
                   </div>
@@ -2331,6 +2628,19 @@ export function AiAnalysisWorkspace({
                               </button>
                             ))}
                           </div>
+                          {nonChatSessionCount > 0 && (
+                            <Button
+                              type="button"
+                              variant={showNonChatInPicker ? "secondary" : "ghost"}
+                              size="sm"
+                              className="h-7 px-2 text-[11px]"
+                              onClick={() => setShowNonChatInPicker((prev) => !prev)}
+                            >
+                              {showNonChatInPicker
+                                ? "隐藏折叠/推送"
+                                : `显示折叠/推送 (${nonChatSessionCount})`}
+                            </Button>
+                          )}
                           {selectedSessionIds.length > 0 && (
                             <Button
                               type="button"
@@ -2400,10 +2710,16 @@ export function AiAnalysisWorkspace({
                                       {checked && <Check className="h-3 w-3" />}
                                     </span>
                                     <span className="truncate">{title}</span>
-                                    {s.is_group && (
-                                      <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                        群聊
+                                    {getNonChatSessionBadge(s) ? (
+                                      <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                        {getNonChatSessionBadge(s)}
                                       </Badge>
+                                    ) : (
+                                      s.is_group && (
+                                        <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                          群聊
+                                        </Badge>
+                                      )
                                     )}
                                   </span>
                                   <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -2575,7 +2891,8 @@ export function AiAnalysisWorkspace({
                       {WINDOW_GAP_PRESETS.find((g) => g.value === sessionGapSecs)?.label ??
                         `${Math.round(sessionGapSecs / 60)} 分钟`}
                       切窗 · 最少 {minTurnsPerWindow} 轮
-                      {filterSystemNoise || filterMediaOnly ? " · 已开启噪声过滤" : ""}
+                      {filterNonChatSessions ? " · 已过滤推送/广告群" : ""}
+                      {filterSystemNoise || filterMediaOnly ? " · 已过滤噪声" : ""}
                     </span>
                     <ChevronDown
                       className={cn(
@@ -2664,6 +2981,18 @@ export function AiAnalysisWorkspace({
                           }}
                         />
                         <span>过滤纯图片/表情无文本消息</span>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-2 text-xs">
+                        <Switch
+                          aria-label="过滤非聊天会话与广告推送群"
+                          checked={filterNonChatSessions}
+                          disabled={running || previewLoading}
+                          onCheckedChange={(checked) => {
+                            setFilterNonChatSessions(checked);
+                            invalidatePreview();
+                          }}
+                        />
+                        <span>过滤折叠群、服务号与无本人发言的广告/推送群</span>
                       </label>
                     </div>
                   </div>
@@ -3179,6 +3508,14 @@ export function AiAnalysisWorkspace({
             </div>
 
             <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+              {(preview.filtered_sessions_count ?? 0) > 0 && (
+                <Badge
+                  variant="secondary"
+                  className="border-amber-500/35 bg-amber-500/10 font-sans text-amber-800 dark:text-amber-200 tabular-nums"
+                >
+                  已过滤 {preview.filtered_sessions_count} 个折叠/推送/广告群
+                </Badge>
+              )}
               {(
                 [
                   { label: "手机号", count: preview.redaction_stats.phones_redacted },
@@ -3253,37 +3590,48 @@ export function AiAnalysisWorkspace({
             )}
           </CardContent>
 
-          <CardFooter className="justify-end gap-2 border-t pt-4">
-            {running && (
+          <CardFooter className="flex-wrap items-center justify-between gap-3 border-t pt-4">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Switch
+                aria-label="分析完成后自动导出 HTML 报告"
+                checked={autoExportHtml}
+                disabled={running}
+                onCheckedChange={handleToggleAutoExportHtml}
+              />
+              <span>分析完成后自动导出离线 HTML 报告</span>
+            </label>
+            <div className="flex items-center gap-2">
+              {running && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  disabled={cancelling}
+                  onClick={() => void handleCancelAnalysis()}
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  <span>{cancelling ? "正在中止..." : "中止分析"}</span>
+                </Button>
+              )}
               <Button
                 type="button"
-                variant="destructive"
                 size="sm"
-                disabled={cancelling}
-                onClick={() => void handleCancelAnalysis()}
+                disabled={!previewConfirmed || running || previewLoading || !config?.enabled}
+                onClick={() => void handleRunAnalysis()}
               >
-                <Square className="h-3.5 w-3.5" />
-                <span>{cancelling ? "正在中止..." : "中止分析"}</span>
+                {running ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                <span>{running ? "正在分析中..." : "确认发送并开始分析"}</span>
               </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              disabled={!previewConfirmed || running || previewLoading || !config?.enabled}
-              onClick={() => void handleRunAnalysis()}
-            >
-              {running ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Send className="h-3.5 w-3.5" />
-              )}
-              <span>{running ? "正在分析中..." : "确认发送并开始分析"}</span>
-            </Button>
+            </div>
           </CardFooter>
         </Card>
       )}
 
-      {/* 4. 分析结果纯文本安全展示 */}
+      {/* 4. 分析结果安全 Markdown 渲染与 HTML 报告导出 */}
       {result && (
         <Card className="border-emerald-500/35">
           <CardHeader className="pb-3">
@@ -3292,11 +3640,47 @@ export function AiAnalysisWorkspace({
                 <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                 <span>分析结果（{result.model}）</span>
               </CardTitle>
-              <div className="flex items-center gap-2">
-                <Badge variant="secondary" className="font-mono text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
                   耗时 {result.elapsed_ms} ms
                   {result.total_tokens != null ? ` · Tokens ${result.total_tokens}` : ""}
                 </Badge>
+                <div
+                  role="tablist"
+                  aria-label="结果视图切换"
+                  className="inline-flex items-center gap-0.5 rounded-md border bg-muted/45 p-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultViewMode === "rendered"}
+                    onClick={() => setResultViewMode("rendered")}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                      resultViewMode === "rendered"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <FileText className="h-3 w-3" />
+                    <span>渲染</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={resultViewMode === "raw"}
+                    onClick={() => setResultViewMode("raw")}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                      resultViewMode === "raw"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <Code2 className="h-3 w-3" />
+                    <span>原文</span>
+                  </button>
+                </div>
                 <Button
                   type="button"
                   variant="outline"
@@ -3304,14 +3688,111 @@ export function AiAnalysisWorkspace({
                   onClick={() => void handleCopyResult()}
                 >
                   <Copy className="h-3.5 w-3.5" />
-                  <span>{copiedResult ? "已复制" : "复制结果"}</span>
+                  <span>{copiedResult ? "已复制" : "复制 Markdown"}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={htmlExportState.exporting}
+                  onClick={() => void handleSaveHtmlAs()}
+                >
+                  {htmlExportState.exporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  <span>{desktopHost ? "另存为 HTML" : "下载 HTML"}</span>
                 </Button>
               </div>
             </div>
           </CardHeader>
-          <CardContent>
-            <div className="rounded-md border bg-background/70 p-4 text-sm leading-relaxed whitespace-pre-wrap break-words">
-              {result.content}
+          <CardContent className="space-y-3">
+            {htmlExportState.exporting && (
+              <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                <span>正在导出单文件离线 HTML 报告...</span>
+              </div>
+            )}
+
+            {htmlExportState.error && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    自动导出 HTML 失败：[{htmlExportState.error.code}] {htmlExportState.error.message}
+                  </span>
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-[11px]"
+                  onClick={() => result && void runHtmlAutoExport(result)}
+                >
+                  重试导出
+                </Button>
+              </div>
+            )}
+
+            {htmlExportState.exported && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-emerald-800 dark:text-emerald-200">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span className="truncate font-mono" title={htmlExportState.exported.html_path}>
+                    {desktopHost
+                      ? `已导出报告：${htmlExportState.exported.file_name}`
+                      : `已生成离线 HTML 报告：${htmlExportState.exported.file_name}`}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {desktopHost ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => void handleOpenHtmlReport(false)}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>打开报告</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => void handleOpenHtmlReport(true)}
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                        <span>打开目录</span>
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2 text-[11px]"
+                      onClick={() => void handleSaveHtmlAs()}
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>下载 HTML 文件</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-md border bg-background/70 p-4">
+              {resultViewMode === "rendered" ? (
+                <SafeMarkdownView content={result.content} />
+              ) : (
+                <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                  {result.content}
+                </pre>
+              )}
             </div>
           </CardContent>
         </Card>

@@ -164,6 +164,7 @@ export function buildSyntheticChatStats(
               is_self: false,
               message_count: 468,
               text_chars: 11240,
+              group_share_x10: 385,
             },
             {
               session_id: "10001@chatroom",
@@ -173,6 +174,7 @@ export function buildSyntheticChatStats(
               is_self: true,
               message_count: 348,
               text_chars: 8910,
+              group_share_x10: 286,
             },
             {
               session_id: "10001@chatroom",
@@ -182,6 +184,7 @@ export function buildSyntheticChatStats(
               is_self: false,
               message_count: 294,
               text_chars: 6430,
+              group_share_x10: 242,
             },
           ],
     monthly_trend: [

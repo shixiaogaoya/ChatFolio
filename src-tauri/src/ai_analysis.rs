@@ -347,6 +347,8 @@ pub struct AiAnalysisPreviewDto {
     pub estimated_chars: u64,
     pub source_message_count: usize,
     pub filtered_noise_count: usize,
+    #[serde(default)]
+    pub filtered_sessions_count: usize,
     pub merged_burst_count: usize,
     pub redaction_stats: PrivacyRedactionStats,
     pub windows_preview: Vec<AiCorpusWindow>,
@@ -373,6 +375,47 @@ pub struct AiAnalysisResultDto {
     pub total_tokens: Option<u64>,
     pub elapsed_ms: u64,
     pub redaction_stats: PrivacyRedactionStats,
+}
+
+/// 导出 AI 分析 HTML 报告请求入参。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportAiAnalysisHtmlInput {
+    pub task_label: String,
+    pub model: String,
+    pub endpoint_host: String,
+    pub is_local_endpoint: bool,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub session_summary: Option<String>,
+    pub content_markdown: String,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub redaction_stats: PrivacyRedactionStats,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub theme_default: Option<String>,
+    #[serde(default)]
+    pub theme_preset: Option<String>,
+}
+
+/// 导出 AI 分析 HTML 报告返回摘要 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AiAnalysisHtmlExportDto {
+    pub output_dir: String,
+    pub html_path: String,
+    pub file_name: String,
+    pub byte_len: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1513,6 +1556,7 @@ pub fn prepare_ai_analysis_preview_with_paths(
         estimated_chars,
         source_message_count: packed.source_message_count,
         filtered_noise_count: corpus.filtered_noise_count,
+        filtered_sessions_count: corpus.filtered_sessions_count,
         merged_burst_count: corpus.merged_burst_count,
         redaction_stats: packed.redaction_stats,
         windows_preview: packed.windows_preview,
@@ -2142,6 +2186,976 @@ pub async fn refresh_ai_model_catalog_with_paths_and_url(
 }
 
 // ---------------------------------------------------------------------------
+// 4.5. AI 分析 Markdown 转纯离线安全 HTML 报告与打开定位
+// ---------------------------------------------------------------------------
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_safe_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+fn try_consume_inline_md_token(rest: &str, kind: u8, out: &mut String) -> Option<usize> {
+    match kind {
+        0 => {
+            let end = 1 + rest[1..].find('`')?;
+            if end > 1 {
+                out.push_str("<code>");
+                out.push_str(&escape_html(&rest[1..end]));
+                out.push_str("</code>");
+                return Some(end + 1);
+            }
+        }
+        1 => {
+            let end = 2 + rest[2..].find("**")?;
+            if end > 2 {
+                out.push_str("<strong>");
+                out.push_str(&render_inline_markdown_html(&rest[2..end]));
+                out.push_str("</strong>");
+                return Some(end + 2);
+            }
+        }
+        2 => {
+            let end = 2 + rest[2..].find("~~")?;
+            if end > 2 {
+                out.push_str("<del>");
+                out.push_str(&render_inline_markdown_html(&rest[2..end]));
+                out.push_str("</del>");
+                return Some(end + 2);
+            }
+        }
+        3 => {
+            let close_idx = 1 + rest[1..].find(']')?;
+            if rest[close_idx + 1..].starts_with('(') {
+                let close_paren = close_idx + 2 + rest[close_idx + 2..].find(')')?;
+                let label = &rest[1..close_idx];
+                let raw_url = &rest[close_idx + 2..close_paren];
+                if let Some(safe_href) = sanitize_safe_http_url(raw_url) {
+                    let _ = write!(
+                        out,
+                        "<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{}</a>",
+                        escape_html(&safe_href),
+                        render_inline_markdown_html(label)
+                    );
+                } else {
+                    out.push_str(&render_inline_markdown_html(label));
+                }
+                return Some(close_paren + 1);
+            }
+        }
+        4 => {
+            let end = find_closing_single_star_byte(rest, 1)?;
+            out.push_str("<em>");
+            out.push_str(&render_inline_markdown_html(&rest[1..end]));
+            out.push_str("</em>");
+            return Some(end + 1);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn render_inline_markdown_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while !rest.is_empty() {
+        let earliest = [
+            rest.find('`').map(|p| (p, 0_u8)),
+            rest.find("**").map(|p| (p, 1_u8)),
+            rest.find("~~").map(|p| (p, 2_u8)),
+            rest.find('[').map(|p| (p, 3_u8)),
+            find_single_star_byte(rest).map(|p| (p, 4_u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(pos, kind)| (*pos, *kind));
+
+        let Some((pos, kind)) = earliest else {
+            out.push_str(&escape_html(rest));
+            break;
+        };
+
+        if pos > 0 {
+            out.push_str(&escape_html(&rest[..pos]));
+            rest = &rest[pos..];
+        }
+
+        if let Some(consumed) = try_consume_inline_md_token(rest, kind, &mut out) {
+            rest = &rest[consumed..];
+            continue;
+        }
+
+        let Some(first_ch) = rest.chars().next() else {
+            break;
+        };
+        let mut buf = [0_u8; 4];
+        out.push_str(&escape_html(first_ch.encode_utf8(&mut buf)));
+        rest = &rest[first_ch.len_utf8()..];
+    }
+
+    out
+}
+
+fn find_single_star_byte(text: &str) -> Option<usize> {
+    find_closing_single_star_byte(text, 0)
+}
+
+fn find_closing_single_star_byte(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    (from..bytes.len()).find(|&idx| {
+        bytes[idx] == b'*'
+            && bytes.get(idx + 1).copied() != Some(b'*')
+            && (idx == 0 || bytes.get(idx - 1).copied() != Some(b'*'))
+    })
+}
+
+fn split_md_table_row(line: &str) -> Vec<String> {
+    let mut trimmed = line.trim();
+    if let Some(stripped) = trimmed.strip_prefix('|') {
+        trimmed = stripped;
+    }
+    if let Some(stripped) = trimmed.strip_suffix('|') {
+        trimmed = stripped;
+    }
+    trimmed.split('|').map(|cell| cell.trim().to_owned()).collect()
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    let cells = split_md_table_row(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let core = c.trim_start_matches(':').trim_end_matches(':');
+            core.len() >= 3 && core.chars().all(|ch| ch == '-')
+        })
+}
+
+fn is_md_horizontal_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*') || t.chars().all(|c| c == '_'))
+}
+
+fn match_md_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=4).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    let after_ws = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t'))?;
+    let clean = after_ws.trim().trim_end_matches('#').trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some((hashes, clean))
+    }
+}
+
+fn match_md_unordered_item(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+}
+
+fn match_md_ordered_item(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let digit_count = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count == 0 {
+        return None;
+    }
+    let rest = &trimmed[digit_count..];
+    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+}
+
+/// 将 Markdown 纯文本安全渲染为无脚本纯静态 HTML 片段。
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn render_markdown_to_safe_html(markdown: &str) -> String {
+    let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut out = String::with_capacity(markdown.len().saturating_mul(2));
+    let mut i = 0_usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if let Some(lang_raw) = trimmed.strip_prefix("```") {
+            let lang = lang_raw.trim();
+            i += 1;
+            let mut code_lines = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            out.push_str("<div class=\"code-block\">");
+            if !lang.is_empty() {
+                let _ = write!(out, "<div class=\"code-lang\">{}</div>", escape_html(lang));
+            }
+            let _ = writeln!(
+                out,
+                "<pre><code>{}</code></pre></div>",
+                escape_html(&code_lines.join("\n"))
+            );
+            continue;
+        }
+
+        if is_md_horizontal_rule(line) {
+            out.push_str("<hr />\n");
+            i += 1;
+            continue;
+        }
+
+        if let Some((level, heading_text)) = match_md_heading(trimmed) {
+            let _ = writeln!(
+                out,
+                "<h{level}>{}</h{level}>",
+                render_inline_markdown_html(heading_text)
+            );
+            i += 1;
+            continue;
+        }
+
+        if trimmed.contains('|') && i + 1 < lines.len() && is_md_table_separator(lines[i + 1]) {
+            let header_cells = split_md_table_row(line);
+            i += 2;
+            out.push_str("<div class=\"table-wrap\"><table><thead><tr>");
+            for cell in &header_cells {
+                let _ = write!(out, "<th>{}</th>", render_inline_markdown_html(cell));
+            }
+            out.push_str("</tr></thead><tbody>");
+            while i < lines.len() && lines[i].trim().contains('|') {
+                let row = split_md_table_row(lines[i]);
+                out.push_str("<tr>");
+                for col_idx in 0..header_cells.len() {
+                    let val = row.get(col_idx).map_or("", String::as_str);
+                    let _ = write!(out, "<td>{}</td>", render_inline_markdown_html(val));
+                }
+                out.push_str("</tr>");
+                i += 1;
+            }
+            out.push_str("</tbody></table></div>\n");
+            continue;
+        }
+
+        if trimmed.starts_with('>') {
+            out.push_str("<blockquote>");
+            while i < lines.len() && lines[i].trim().starts_with('>') {
+                let qline = lines[i].trim().trim_start_matches('>').trim_start();
+                let _ = write!(out, "<p>{}</p>", render_inline_markdown_html(qline));
+                i += 1;
+            }
+            out.push_str("</blockquote>\n");
+            continue;
+        }
+
+        if match_md_unordered_item(line).is_some() {
+            out.push_str("<ul>\n");
+            while i < lines.len() {
+                let Some(item_text) = match_md_unordered_item(lines[i]) else {
+                    break;
+                };
+                let _ = writeln!(out, "  <li>{}</li>", render_inline_markdown_html(item_text));
+                i += 1;
+            }
+            out.push_str("</ul>\n");
+            continue;
+        }
+
+        if match_md_ordered_item(line).is_some() {
+            out.push_str("<ol>\n");
+            while i < lines.len() {
+                let Some(item_text) = match_md_ordered_item(lines[i]) else {
+                    break;
+                };
+                let _ = writeln!(out, "  <li>{}</li>", render_inline_markdown_html(item_text));
+                i += 1;
+            }
+            out.push_str("</ol>\n");
+            continue;
+        }
+
+        out.push_str("<p>");
+        let mut first_line = true;
+        while i < lines.len() {
+            let cur = lines[i];
+            let cur_trim = cur.trim();
+            if cur_trim.is_empty()
+                || cur_trim.starts_with("```")
+                || cur_trim.starts_with('>')
+                || is_md_horizontal_rule(cur)
+                || match_md_heading(cur_trim).is_some()
+                || match_md_unordered_item(cur).is_some()
+                || match_md_ordered_item(cur).is_some()
+                || (cur_trim.contains('|') && i + 1 < lines.len() && is_md_table_separator(lines[i + 1]))
+            {
+                break;
+            }
+            if !first_line {
+                out.push_str("<br />");
+            }
+            out.push_str(&render_inline_markdown_html(cur_trim));
+            first_line = false;
+            i += 1;
+        }
+        out.push_str("</p>\n");
+    }
+
+    out
+}
+
+fn civil_ymd_from_days_utc8(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let month = u32::try_from(m).unwrap_or(1);
+    let day = u32::try_from(d).unwrap_or(1);
+    (year, month, day)
+}
+
+fn format_utc8_timestamps(unix_secs: u64) -> (String, String) {
+    let secs_i64 = i64::try_from(unix_secs).unwrap_or(0).saturating_add(8 * 3600);
+    let days = secs_i64.div_euclid(86_400);
+    let sec_of_day = secs_i64.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+    let (year, month, day) = civil_ymd_from_days_utc8(days);
+    (
+        format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}"),
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} (UTC+8)"),
+    )
+}
+
+fn build_report_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "report".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+const AI_REPORT_HTML_CSS: &str = r#"
+:root {
+  color-scheme: light dark;
+  --bg: #f6f4ef;
+  --card: #ffffff;
+  --muted: #f2efe9;
+  --border: #e5e0d5;
+  --text: #1c1917;
+  --text-muted: #6b645c;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    --bg: #171513;
+    --card: #211e1b;
+    --muted: #2a2622;
+    --border: #38332d;
+    --text: #f3efe9;
+    --text-muted: #a69d92;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #171513;
+  --card: #211e1b;
+  --muted: #2a2622;
+  --border: #38332d;
+  --text: #f3efe9;
+  --text-muted: #a69d92;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 28px 16px 48px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.7;
+}
+.container { max-width: 900px; margin: 0 auto; }
+.header {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px 24px;
+  margin-bottom: 18px;
+}
+.brand-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.brand {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+.badge {
+  font-size: 11px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+.title {
+  margin: 0 0 12px;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.meta code {
+  background: var(--muted);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--text);
+}
+.content {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 24px 28px;
+}
+.content h1, .content h2, .content h3, .content h4 {
+  color: var(--text);
+  line-height: 1.35;
+  margin: 1.25em 0 0.55em;
+}
+.content h1:first-child, .content h2:first-child, .content h3:first-child { margin-top: 0; }
+.content h1 { font-size: 20px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+.content h2 { font-size: 17px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }
+.content h3 { font-size: 15px; }
+.content h4 { font-size: 14px; }
+.content p { margin: 0.65em 0; }
+.content ul, .content ol { margin: 0.55em 0; padding-left: 22px; }
+.content li { margin: 0.3em 0; }
+.content blockquote {
+  margin: 0.8em 0;
+  padding: 8px 14px;
+  border-left: 3px solid var(--accent);
+  background: var(--muted);
+  border-radius: 0 8px 8px 0;
+  color: var(--text-muted);
+}
+.content blockquote p { margin: 0.25em 0; }
+.content code {
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 0.88em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.code-block {
+  margin: 0.85em 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--muted);
+}
+.code-lang {
+  padding: 4px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-transform: uppercase;
+}
+.code-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 12.5px;
+}
+.code-block pre code {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+.table-wrap {
+  margin: 0.85em 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+thead th { background: var(--muted); font-weight: 600; }
+tbody tr:last-child td { border-bottom: none; }
+hr { border: none; border-top: 1px solid var(--border); margin: 1.2em 0; }
+a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.footer {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+@media print {
+  body { background: #fff; color: #000; padding: 0; }
+  .header, .content { border-color: #ddd; }
+}
+"#;
+
+/// 渲染自包含、零脚本、零外链的 AI 对话分析 HTML 报告文档。
+#[must_use]
+pub fn render_ai_analysis_report_html(
+    input: &ExportAiAnalysisHtmlInput,
+    generated_at_label: &str,
+) -> String {
+    let theme_attr = match input.theme_default.as_deref() {
+        Some("dark") => "dark",
+        Some("light") => "light",
+        _ => "system",
+    };
+    let preset_accent = match input.theme_preset.as_deref() {
+        Some("neutral") => "#2563eb",
+        Some("sage") => "#15803d",
+        Some("slate") => "#3b82f6",
+        _ => "#c96442",
+    };
+    let body_html = render_markdown_to_safe_html(&input.content_markdown);
+    let task_label = escape_html(input.task_label.trim());
+    let model = escape_html(input.model.trim());
+    let endpoint = escape_html(input.endpoint_host.trim());
+    let endpoint_kind = if input.is_local_endpoint {
+        "本机回环推理"
+    } else {
+        "远端 HTTPS 接口"
+    };
+    let account_label = input
+        .account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_html);
+    let session_summary = input
+        .session_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_html);
+    let tokens_str = input
+        .total_tokens
+        .map_or_else(|| "—".to_owned(), |t| t.to_string());
+    let redactions_str = input.redaction_stats.total_redactions().to_string();
+    let title = format!("ChatFolio AI 对话分析报告 · {task_label}");
+
+    let mut meta_pills = vec![
+        format!("<span><strong>任务</strong> {task_label}</span>"),
+        format!("<span><strong>模型</strong> <code>{model}</code></span>"),
+        format!("<span><strong>端点</strong> <code>{endpoint}</code>（{endpoint_kind}）</span>"),
+    ];
+    if let Some(acc) = account_label {
+        meta_pills.push(format!("<span><strong>账号</strong> {acc}</span>"));
+    }
+    if let Some(sess) = session_summary {
+        meta_pills.push(format!("<span><strong>会话范围</strong> {sess}</span>"));
+    }
+    meta_pills.push(format!("<span><strong>Tokens</strong> {tokens_str}</span>"));
+    meta_pills.push(format!(
+        "<span><strong>本地隐私脱敏</strong> {redactions_str} 处</span>"
+    ));
+    meta_pills.push(format!(
+        "<span><strong>生成时间</strong> {}</span>",
+        escape_html(generated_at_label)
+    ));
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN" data-theme="{theme_attr}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title}</title>
+<style>
+:root {{ --accent: {preset_accent}; }}
+{AI_REPORT_HTML_CSS}
+</style>
+</head>
+<body>
+  <div class="container">
+    <section class="header">
+      <div class="brand-row">
+        <span class="brand">ChatFolio · AI 对话分析报告</span>
+        <span class="badge">纯离线静态归档（脱敏语料生成）</span>
+      </div>
+      <h1 class="title">{task_label}</h1>
+      <div class="meta">{meta_joined}</div>
+    </section>
+    <article class="content">
+{body_html}
+    </article>
+    <footer class="footer">由 ChatFolio 本地分析并生成 · 不包含原始未脱敏身份凭据</footer>
+  </div>
+</body>
+</html>
+"#,
+        meta_joined = meta_pills.join("")
+    )
+}
+
+fn collect_ai_export_protected_dirs(
+    paths: &ConfigPaths,
+    viewer: Option<&ViewerState>,
+    account_id: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut protected = vec![paths.bootstrap_file()];
+    if let Ok(global_cfg) = crate::config::load_global_config_with_paths(paths) {
+        let ws = PathBuf::from(&global_cfg.workspace_dir);
+        if !ws.as_os_str().is_empty() {
+            protected.push(ws.join("accounts"));
+            protected.push(ws.join("config.json"));
+            protected.push(ws.join("providers"));
+        }
+    }
+    if let Some(v) = viewer
+        && let Ok(resolved) =
+            viewer::resolve_active_account_and_db_with_paths(paths, v, account_id, false)
+    {
+        protected.push(resolved.db.binding().decrypted_db_dir.clone());
+        if let Some(src) = &resolved.db.binding().source_account_dir
+            && !src.as_os_str().is_empty()
+        {
+            protected.push(src.clone());
+        }
+        resolved.db.close_connections();
+    }
+    protected
+}
+
+fn write_html_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            AppError::new(
+                "EXPORT_WRITE_FAILED",
+                format!("创建导出目录 `{}` 失败：{err}", parent.display()),
+                "请检查目录权限或改选其他导出目录。",
+            )
+        })?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_argument(
+                format!("拒绝写入符号链接文件：{}", target.display()),
+                "请选择正常的本地 HTML 文件路径。",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(AppError::invalid_argument(
+                format!("目标路径是目录而非文件：{}", target.display()),
+                "请指定 `.html` 文件名。",
+            ));
+        }
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".ai-report-{}-{nanos}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::new(
+            "EXPORT_WRITE_FAILED",
+            format!("写入 HTML 报告临时文件失败：{err}"),
+            "请检查磁盘空间或目录写入权限。",
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::new(
+            "EXPORT_WRITE_FAILED",
+            format!("落盘 HTML 报告失败：{err}"),
+            "请检查目标文件是否被其他程序占用。",
+        ));
+    }
+    Ok(())
+}
+
+/// 将 AI 对话分析结果导出为单文件纯离线 HTML 报告（自动生成文件名并原子落盘）。
+pub fn export_ai_analysis_html(
+    viewer_state: &ViewerState,
+    default_base_dir: &Path,
+    input: &ExportAiAnalysisHtmlInput,
+) -> Result<AiAnalysisHtmlExportDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    export_ai_analysis_html_with_paths(&paths, Some(viewer_state), default_base_dir, input)
+}
+
+/// 使用指定 [`ConfigPaths`] 导出 AI 分析 HTML 报告（便于隔离单测）。
+pub fn export_ai_analysis_html_with_paths(
+    paths: &ConfigPaths,
+    viewer_state: Option<&ViewerState>,
+    default_base_dir: &Path,
+    input: &ExportAiAnalysisHtmlInput,
+) -> Result<AiAnalysisHtmlExportDto, AppError> {
+    if input.content_markdown.trim().is_empty() {
+        return Err(AppError::invalid_argument(
+            "AI 分析结果正文为空，无法导出 HTML 报告。",
+            "请等待分析完成后再导出。",
+        ));
+    }
+    let protected_dirs =
+        collect_ai_export_protected_dirs(paths, viewer_state, input.account_id.as_deref());
+    let raw_output_dir = input
+        .output_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || default_base_dir.join("ai-reports").to_string_lossy().into_owned(),
+            ToOwned::to_owned,
+        );
+    let validated_dir = export::validate_host_output_dir(&raw_output_dir, &protected_dirs)?;
+
+    let (stamp_file, stamp_human) = format_utc8_timestamps(now_unix_secs());
+    let slug = build_report_slug(&input.task_label);
+    let file_name = format!("ai-analysis-{stamp_file}-{slug}.html");
+    let html_path = validated_dir.join(&file_name);
+    let html = render_ai_analysis_report_html(input, &stamp_human);
+    write_html_bytes_atomic(&html_path, html.as_bytes())?;
+    let byte_len = fs::metadata(&html_path)
+        .map_or_else(|_| u64::try_from(html.len()).unwrap_or(0), |m| m.len());
+
+    Ok(AiAnalysisHtmlExportDto {
+        output_dir: validated_dir.to_string_lossy().into_owned(),
+        html_path: html_path.to_string_lossy().into_owned(),
+        file_name,
+        byte_len,
+    })
+}
+
+/// 将 AI 对话分析 HTML 报告原子写入用户选择的明确目标文件路径（含受保护目录拦截）。
+pub fn save_ai_analysis_html_to_path(
+    viewer_state: &ViewerState,
+    destination_path: &str,
+    input: &ExportAiAnalysisHtmlInput,
+) -> Result<AiAnalysisHtmlExportDto, AppError> {
+    let paths = viewer::resolve_paths_or_err()?;
+    save_ai_analysis_html_to_path_with_paths(&paths, Some(viewer_state), destination_path, input)
+}
+
+pub(crate) fn save_ai_analysis_html_to_path_with_paths(
+    paths: &ConfigPaths,
+    viewer_state: Option<&ViewerState>,
+    destination_path: &str,
+    input: &ExportAiAnalysisHtmlInput,
+) -> Result<AiAnalysisHtmlExportDto, AppError> {
+    if input.content_markdown.trim().is_empty() {
+        return Err(AppError::invalid_argument(
+            "AI 分析结果正文为空，无法导出 HTML 报告。",
+            "请等待分析完成后再导出。",
+        ));
+    }
+    let trimmed = destination_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_argument(
+            "目标文件路径不能为空。",
+            "请选择有效的 `.html` 保存位置。",
+        ));
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.is_absolute() {
+        return Err(AppError::invalid_argument(
+            "导出路径必须为绝对路径。",
+            "请使用文件选择器重新选择保存位置。",
+        ));
+    }
+    let Some(parent) = target.parent() else {
+        return Err(AppError::invalid_argument(
+            "目标路径缺少父目录。",
+            "请选择有效文件夹下的 `.html` 文件。",
+        ));
+    };
+    let protected_dirs =
+        collect_ai_export_protected_dirs(paths, viewer_state, input.account_id.as_deref());
+    let validated_dir =
+        export::validate_host_output_dir(&parent.to_string_lossy(), &protected_dirs)?;
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ai-analysis-report.html")
+        .to_owned();
+    let final_path = validated_dir.join(&file_name);
+
+    let (_, stamp_human) = format_utc8_timestamps(now_unix_secs());
+    let html = render_ai_analysis_report_html(input, &stamp_human);
+    write_html_bytes_atomic(&final_path, html.as_bytes())?;
+    let byte_len = fs::metadata(&final_path)
+        .map_or_else(|_| u64::try_from(html.len()).unwrap_or(0), |m| m.len());
+
+    Ok(AiAnalysisHtmlExportDto {
+        output_dir: validated_dir.to_string_lossy().into_owned(),
+        html_path: final_path.to_string_lossy().into_owned(),
+        file_name,
+        byte_len,
+    })
+}
+
+/// 在系统默认浏览器或文件管理器中打开/定位已导出的 HTML 分析报告。
+pub fn open_ai_analysis_report(html_path: &str, reveal_only: bool) -> Result<(), AppError> {
+    let trimmed = html_path.trim();
+    if trimmed.is_empty() || trimmed.contains(['"', '\'', '\n', '\r', '\0']) {
+        return Err(AppError::invalid_argument(
+            "报告路径包含非法字符或为空。",
+            "请重新导出后再尝试打开。",
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(AppError::invalid_argument(
+            "报告路径必须为绝对路径。",
+            "请重新导出后再尝试打开。",
+        ));
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|err| {
+        AppError::new(
+            "EXPORT_FILE_MISSING",
+            format!("未能找到已导出的 HTML 报告：{err}"),
+            "文件可能已被移动或删除，请重新导出。",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::invalid_argument(
+            "安全拦截：目标报告必须为普通 `.html` 文件，禁止打开符号链接或目录。",
+            "请重新导出后再试。",
+        ));
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !ext_ok {
+        return Err(AppError::invalid_argument(
+            "仅允许打开 `.html` / `.htm` 格式的分析报告。",
+            "请重新导出 HTML 报告。",
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        if reveal_only {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+            cmd.spawn().map(|_| ()).map_err(|err| {
+                AppError::new(
+                    "OPEN_REPORT_FAILED",
+                    format!("打开报告所在文件夹失败：{err}"),
+                    "请手动前往导出目录查看。",
+                )
+            })
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(&path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| {
+                    AppError::new(
+                        "OPEN_REPORT_FAILED",
+                        format!("打开 HTML 报告失败：{err}"),
+                        "请手动在文件管理器中双击打开该 HTML 文件。",
+                    )
+                })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let target = if reveal_only {
+            path.parent().unwrap_or(&path)
+        } else {
+            path.as_path()
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| {
+                AppError::new(
+                    "OPEN_REPORT_FAILED",
+                    format!("打开 HTML 报告失败：{err}"),
+                    "请手动前往导出目录查看。",
+                )
+            })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 5. 单元测试（全本地零外网）
 // ---------------------------------------------------------------------------
 
@@ -2512,6 +3526,7 @@ mod tests {
             total_turns: 25,
             total_source_messages: 25,
             filtered_noise_count: 0,
+            filtered_sessions_count: 0,
             merged_burst_count: 0,
             cancelled: false,
         };
@@ -2944,5 +3959,62 @@ mod tests {
         assert!(prompt.contains("话题聚类"));
         assert!(prompt.contains("待办提取"));
         assert!(prompt.contains("情绪趋势"));
+    }
+
+    #[test]
+    fn ai_analysis_html_export_escapes_xss_renders_markdown_and_blocks_protected_dirs() {
+        let temp = must_ok(TempDir::new(), "创建 HTML 报告导出测试目录");
+        let (paths, account_id) = setup_paths_and_account(temp.path());
+        let viewer = ViewerState::default();
+        let export_root = temp.path().join("exports");
+
+        let input = ExportAiAnalysisHtmlInput {
+            task_label: "全面分析".to_owned(),
+            model: "deepseek-v4".to_owned(),
+            endpoint_host: "127.0.0.1:11434".to_owned(),
+            is_local_endpoint: true,
+            account_id: Some(account_id.clone()),
+            account_label: Some("演示账号".to_owned()),
+            session_summary: Some("全部主要会话".to_owned()),
+            content_markdown: "## 1. 核心摘要\n\n- **重点** [安全链接](https://example.invalid) 与 [危险脚本](javascript:alert(1))\n\n| 指标 | 数值 |\n| --- | --- |\n| 消息 | 42 |\n\n<script>alert('xss')</script>".to_owned(),
+            prompt_tokens: Some(120),
+            completion_tokens: Some(80),
+            total_tokens: Some(200),
+            elapsed_ms: 450,
+            redaction_stats: PrivacyRedactionStats::default(),
+            output_dir: Some(export_root.to_string_lossy().into_owned()),
+            theme_default: Some("dark".to_owned()),
+            theme_preset: Some("slate".to_owned()),
+        };
+
+        let dto = must_ok(
+            export_ai_analysis_html_with_paths(&paths, Some(&viewer), &export_root, &input),
+            "导出 AI 分析 HTML 报告",
+        );
+        let html_file = PathBuf::from(&dto.html_path);
+        assert!(html_file.is_file());
+        let html = must_ok(fs::read_to_string(&html_file), "读取导出的 HTML");
+        assert!(html.contains("<h2>1. 核心摘要</h2>"));
+        assert!(html.contains("<strong>重点</strong>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("https://example.invalid"));
+        assert!(!html.contains("<script>alert('xss')</script>"));
+        assert!(!html.contains("javascript:alert(1)"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+
+        let protected_dir = paths
+            .default_workspace_dir
+            .join("accounts")
+            .join(&account_id);
+        let overlap_input = ExportAiAnalysisHtmlInput {
+            output_dir: Some(protected_dir.to_string_lossy().into_owned()),
+            ..input
+        };
+        let Err(err) =
+            export_ai_analysis_html_with_paths(&paths, Some(&viewer), &export_root, &overlap_input)
+        else {
+            panic!("写入工作区受保护目录必须被拦截");
+        };
+        assert_eq!(err.code, "EXPORT_CONFLICT");
     }
 }

@@ -94,6 +94,9 @@ pub struct GroupMemberRank {
     pub is_self: bool,
     pub message_count: u64,
     pub text_chars: u64,
+    /// 占该群全部非系统发言的千分比（`0..=1000`，如 `422` 表示 `42.2%`）。
+    #[serde(default)]
+    pub group_share_x10: u32,
 }
 
 /// 按自然月统计的消息收发趋势条目。
@@ -504,26 +507,7 @@ fn finalize_report(
         })
         .collect();
 
-    let mut members: Vec<GroupMemberAgg> = acc.group_members.into_values().collect();
-    members.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then_with(|| b.text_chars.cmp(&a.text_chars))
-            .then_with(|| a.sender_id.cmp(&b.sender_id))
-    });
-    let top_group_members = members
-        .into_iter()
-        .take(DEFAULT_TOP_GROUP_MEMBERS_LIMIT)
-        .map(|m| GroupMemberRank {
-            session_id: m.session_id,
-            session_title: m.session_title,
-            sender_id: m.sender_id,
-            sender_name: m.sender_name,
-            is_self: m.is_self,
-            message_count: m.count,
-            text_chars: m.text_chars,
-        })
-        .collect();
+    let top_group_members = build_top_group_members(acc.group_members);
 
     let monthly_trend = acc
         .monthly
@@ -582,6 +566,40 @@ fn finalize_report(
         top_emoticons,
         cancelled,
     }
+}
+
+fn build_top_group_members(
+    group_members: HashMap<(String, String), GroupMemberAgg>,
+) -> Vec<GroupMemberRank> {
+    let mut group_totals: HashMap<String, u64> = HashMap::new();
+    for m in group_members.values() {
+        *group_totals.entry(m.session_id.clone()).or_insert(0) += m.count;
+    }
+
+    let mut members: Vec<GroupMemberAgg> = group_members.into_values().collect();
+    members.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.text_chars.cmp(&a.text_chars))
+            .then_with(|| a.sender_id.cmp(&b.sender_id))
+    });
+    members
+        .into_iter()
+        .take(DEFAULT_TOP_GROUP_MEMBERS_LIMIT)
+        .map(|m| {
+            let group_total = group_totals.get(&m.session_id).copied().unwrap_or(0);
+            GroupMemberRank {
+                session_id: m.session_id,
+                session_title: m.session_title,
+                sender_id: m.sender_id,
+                sender_name: m.sender_name,
+                is_self: m.is_self,
+                message_count: m.count,
+                text_chars: m.text_chars,
+                group_share_x10: compute_per_mille(m.count, group_total),
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn compute_per_mille(part: u64, total: u64) -> u32 {
@@ -1200,5 +1218,44 @@ mod tests {
         assert_eq!(acc.first_ts, None);
         acc.update_time_bounds(1_764_316_800, Some("2025-11-28"));
         assert_eq!(acc.first_ts, Some(1_764_316_800));
+    }
+
+    #[test]
+    fn group_member_share_uses_full_group_denominator_before_top_truncation() {
+        let mut acc = StatsAccumulator::new();
+        // 群内共 20 名成员：前 1 名发 50 条，其余 19 名合计发 150 条（全群 200 条）
+        acc.group_members.insert(
+            ("g1@chatroom".to_owned(), "u0".to_owned()),
+            GroupMemberAgg {
+                session_id: "g1@chatroom".to_owned(),
+                session_title: "测试群".to_owned(),
+                sender_id: "u0".to_owned(),
+                sender_name: "核心成员".to_owned(),
+                is_self: false,
+                count: 50,
+                text_chars: 500,
+            },
+        );
+        for idx in 1..=19 {
+            let sid = format!("u{idx:02}");
+            let cnt = if idx <= 14 { 10 } else { 2 };
+            acc.group_members.insert(
+                ("g1@chatroom".to_owned(), sid.clone()),
+                GroupMemberAgg {
+                    session_id: "g1@chatroom".to_owned(),
+                    session_title: "测试群".to_owned(),
+                    sender_id: sid.clone(),
+                    sender_name: sid,
+                    is_self: false,
+                    count: cnt,
+                    text_chars: cnt * 10,
+                },
+            );
+        }
+        // 全群总计：50 + 14*10 + 5*2 = 200；50 / 200 = 250 千分比（25.0%）
+        let report = finalize_report("acc".to_owned(), acc, 15, 20, false);
+        assert_eq!(report.top_group_members.len(), 15);
+        assert_eq!(report.top_group_members[0].sender_id, "u0");
+        assert_eq!(report.top_group_members[0].group_share_x10, 250);
     }
 }
