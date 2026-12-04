@@ -5,7 +5,6 @@ import {
   Gauge,
   ListMusic,
   Loader2,
-  MessageSquare,
   Pause,
   Play,
   RefreshCw,
@@ -728,11 +727,41 @@ export function MessageStreamPane({
 
   if (!session) {
     return (
-      <section className="flex flex-1 flex-col items-center justify-center p-8 text-center text-muted-foreground">
-        <MessageSquare className="mb-3 h-10 w-10 opacity-35" />
-        <div className="text-sm font-medium text-foreground">
-          选择一个会话查看聊天记录
-        </div>
+      <section
+        aria-label="未打开会话"
+        className="flex flex-1 flex-col items-center justify-center bg-background p-8 select-none"
+      >
+        <svg
+          viewBox="0 0 96 96"
+          className="h-24 w-24 text-foreground opacity-[0.09] dark:opacity-[0.12]"
+          aria-hidden="true"
+        >
+          {/* 前层 ChatFolio 气泡页（含右上书签角标） */}
+          <path
+            d="M20 16 H47 V32.5 L53 28 L59 32.5 V16 H62 A8 8 0 0 1 70 24 V52 A8 8 0 0 1 62 60 H35 L23.5 70.8 C22.3 71.9 20.5 71 20.5 69.4 V60 H20 A8 8 0 0 1 12 52 V24 A8 8 0 0 1 20 16 Z"
+            fill="currentColor"
+          />
+          {/* 中层叠页露边（不重叠的右下 L 形圆角描边） */}
+          <path
+            d="M76 28 V58 A8 8 0 0 1 68 66 H38"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeOpacity="0.72"
+          />
+          {/* 底层叠页露边（不重叠的右下 L 形圆角描边） */}
+          <path
+            d="M82 35 V64 A8 8 0 0 1 74 72 H45"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeOpacity="0.45"
+          />
+        </svg>
       </section>
     );
   }

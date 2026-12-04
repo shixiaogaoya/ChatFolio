@@ -1802,3 +1802,51 @@ fn probe_local_video_and_file_attachment_handles_fallback_and_blocks_escapes()
 
     Ok(())
 }
+
+#[test]
+fn list_sessions_reads_unread_count_and_handles_missing_or_negative_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let db_dir = tmp.path().join("with_unread");
+    std::fs::create_dir_all(&db_dir)?;
+
+    let session_conn = rusqlite::Connection::open(db_dir.join("session.db"))?;
+    session_conn.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE SessionTable(username TEXT PRIMARY KEY, unread_count INTEGER, last_timestamp INTEGER, summary TEXT);
+         INSERT INTO SessionTable VALUES ('wxid_synthetic_read', 0, 1764320900, '已读消息');
+         INSERT INTO SessionTable VALUES ('wxid_synthetic_unread', 5, 1764320800, '未读消息');
+         INSERT INTO SessionTable VALUES ('wxid_synthetic_neg', -3, 1764320700, '负数钳位');
+         COMMIT;",
+    )?;
+    drop(session_conn);
+
+    let db = AccountDb::open_db_dir(&db_dir, "wxid_synthetic_owner", None)?;
+    let sessions = db.list_sessions()?;
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions[0].session_id, "wxid_synthetic_read");
+    assert_eq!(sessions[0].unread_count, 0);
+    assert_eq!(sessions[1].session_id, "wxid_synthetic_unread");
+    assert_eq!(sessions[1].unread_count, 5);
+    assert_eq!(sessions[2].session_id, "wxid_synthetic_neg");
+    assert_eq!(sessions[2].unread_count, 0);
+
+    // 缺少 unread_count 列的旧表应安全回退 0
+    let legacy_dir = tmp.path().join("legacy_no_unread");
+    std::fs::create_dir_all(&legacy_dir)?;
+    let legacy_conn = rusqlite::Connection::open(legacy_dir.join("session.db"))?;
+    legacy_conn.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN;
+         CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INTEGER, summary TEXT);
+         INSERT INTO SessionTable VALUES ('wxid_synthetic_legacy', 1764320600, '旧表摘要');
+         COMMIT;",
+    )?;
+    drop(legacy_conn);
+
+    let legacy_db = AccountDb::open_db_dir(&legacy_dir, "wxid_synthetic_owner", None)?;
+    let legacy_sessions = legacy_db.list_sessions()?;
+    assert_eq!(legacy_sessions.len(), 1);
+    assert_eq!(legacy_sessions[0].unread_count, 0);
+
+    Ok(())
+}

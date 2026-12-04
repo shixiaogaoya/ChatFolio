@@ -884,6 +884,7 @@ pub struct ViewerSessionDto {
     pub has_avatar: bool,
     pub is_folded: bool,
     pub session_kind: SessionKind,
+    pub unread_count: u32,
 }
 
 /// 倒序分页查询会话消息入参。
@@ -1720,6 +1721,7 @@ fn list_viewer_sessions_in_handle(
             has_avatar,
             is_folded: session.is_folded,
             session_kind: session.session_kind,
+            unread_count: session.unread_count,
         });
     }
 
@@ -4956,12 +4958,14 @@ mod tests {
         assert_eq!(all_sessions.len(), 2);
         assert_eq!(all_sessions[0].session_id, synth.group_session_id);
         assert!(all_sessions[0].is_group);
+        assert_eq!(all_sessions[0].unread_count, 3);
         assert_eq!(
             all_sessions[0].last_message_preview.as_deref(),
             Some("群聊最新消息")
         );
         assert!(!all_sessions[0].has_avatar);
         assert_eq!(all_sessions[1].session_id, synth.direct_session_id);
+        assert_eq!(all_sessions[1].unread_count, 0);
         assert!(all_sessions[1].has_avatar);
 
         let filtered = must_ok(

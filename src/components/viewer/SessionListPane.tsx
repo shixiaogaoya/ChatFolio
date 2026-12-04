@@ -91,6 +91,8 @@ function SessionRow({
     <button
       type="button"
       onClick={onSelect}
+      aria-pressed={selected}
+      title={selected ? "再次点击关闭当前会话" : undefined}
       className={cn(
         "flex h-full w-full cursor-pointer items-center gap-3 border-b border-border/50 px-3 py-2.5 text-left transition-colors",
         selected
@@ -105,9 +107,11 @@ function SessionRow({
             "flex h-10 w-10 items-center justify-center overflow-hidden rounded-lg border text-xs font-semibold",
             avatarUrl && !avatarLoadFailed
               ? "bg-muted"
-              : systemKind || session.is_group
-                ? "border-border/70 bg-transparent"
-                : cn("border-transparent", tone.bgClass, tone.textClass),
+              : systemKind
+                ? "border-transparent bg-transparent"
+                : session.is_group
+                  ? "border-border/70 bg-transparent"
+                  : cn("border-transparent", tone.bgClass, tone.textClass),
           )}
         >
           {avatarUrl && !avatarLoadFailed ? (
@@ -250,7 +254,7 @@ function FolderGroupRow({
       <div className="relative shrink-0">
         <SystemAvatarIcon
           kind={entry.avatarKind}
-          className="h-10 w-10 rounded-lg border border-border/70"
+          className="h-10 w-10 overflow-hidden rounded-lg"
         />
         {hasUnread && (
           <span

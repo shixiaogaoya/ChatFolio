@@ -32,11 +32,11 @@
 - **THEN** 提交瞬时切库保留既有视频流令牌而不打断播放，前端立即收到 `sync:live-updated` 上屏新消息，静默窗口结束后才在后台触发增量 `fts.db` 追平
 
 ### Requirement: 实时同步控制 IPC 与前端聊天界面无感增量刷新
-桌面宿主 MUST 暴露 `get_live_sync_status`、`set_live_sync_enabled` 与 `trigger_live_sync_now` 命令及 `sync:live-status` / `sync:live-updated` 事件（严禁含明文密钥）；主导航与工作台 MUST 整合为「同步管理」（顶部总控卡含开关、状态及次级「立即全库同步」与异常修复），聊天顶栏提供轻量状态胶囊、一键暂停及异常直跳；收到 `sync:live-updated` 时前端 MUST 原地刷新会话列表并按尾游标去重追加消息，保留媒体池与语音/弹窗不中断，按底部贴近态滚底或浮现新消息提示；非桌面预览 MUST 降级为 `wxid_synthetic_*` 合成状态。
+桌面宿主 MUST 暴露 `get_live_sync_status`、`set_live_sync_enabled` 与 `trigger_live_sync_now` 命令及 `sync:live-status` / `sync:live-updated` 事件（严禁含明文密钥）；主导航与工作台 MUST 整合为「同步管理」（顶部总控卡含开关、状态及次级「立即全库同步」与异常修复），聊天浏览界面不展示同步状态与暂停控件，仅在收到 `sync:live-updated` 时静默原地刷新会话列表（结合 `unread_count` 对账未读标记）并按尾游标去重追加消息，保留媒体池与语音/弹窗不中断，按底部贴近态滚底或浮现新消息提示；非桌面预览 MUST 降级为 `wxid_synthetic_*` 合成状态。
 
 #### Scenario: 聊天界面无感追加新消息并在翻看历史时保持视口锚点
 - **WHEN** 用户正处于底部或向上翻看历史消息（同时播放语音或打开灯箱）期间收到 `sync:live-updated` 推送
 - **THEN** 会话列表原地刷新摘要且不清空媒体缓存或中断语音/弹窗；处于底部时新消息自动上屏滚底，翻看历史时保持当前视口位置并显示「↓ 有 N 条新消息」跳转提示
 #### Scenario: 纯浏览器预览模式安全降级为合成实时状态
 - **WHEN** 在 `!isDesktopHost()` 纯浏览器环境打开聊天浏览与同步管理工作台
-- **THEN** 「同步管理」页面与聊天顶栏状态控件及模拟新消息演示仅基于 `wxid_synthetic_*` 数据运行，零网络且不访问真实文件系统
+- **THEN** 「同步管理」页面与模拟新消息演示仅基于 `wxid_synthetic_*` 数据运行，零网络且不访问真实文件系统

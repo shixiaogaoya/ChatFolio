@@ -1783,6 +1783,7 @@ export function appendSyntheticLiveMessage(targetSessionId?: string | null): {
   list.push(newMessage);
   targetSession.last_timestamp = nextTimestamp;
   targetSession.last_message_preview = preview;
+  targetSession.unread_count = (targetSession.unread_count ?? 0) + 1;
 
   return {
     sessionId,

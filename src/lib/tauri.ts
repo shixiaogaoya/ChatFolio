@@ -375,6 +375,7 @@ export interface ViewerSessionDto {
   has_avatar: boolean;
   is_folded: boolean;
   session_kind?: SessionKind;
+  unread_count?: number;
 }
 
 export interface GetSessionMessagesInput {
@@ -2958,6 +2959,7 @@ export async function exportAnnualReportHtml(
 export type AiProviderKind = "ollama" | "lm_studio" | "openai_compatible";
 
 export type AiAnalysisTaskKind =
+  | "comprehensive_analysis"
   | "relationship_summary"
   | "topic_clustering"
   | "todo_extraction"
@@ -3142,4 +3144,15 @@ export async function refreshAiModelCatalog(
     return refreshSyntheticAiModelCatalog(force);
   }
   return invoke<AiModelCatalogDto>("refresh_ai_model_catalog", { force });
+}
+
+export async function syncWindowTheme(input: {
+  theme: ThemePreference;
+  theme_preset: ThemePreset;
+  resolved_dark: boolean;
+}): Promise<void> {
+  if (!isDesktopHost()) {
+    return;
+  }
+  await invoke("sync_window_theme", input);
 }

@@ -107,6 +107,7 @@ impl AiProviderKind {
 #[serde(rename_all = "snake_case")]
 pub enum AiAnalysisTaskKind {
     #[default]
+    ComprehensiveAnalysis,
     RelationshipSummary,
     TopicClustering,
     TodoExtraction,
@@ -1239,6 +1240,9 @@ pub async fn test_ai_connection_with_input_and_paths(
 fn build_task_system_prompt(task: AiAnalysisTaskKind, custom_question: Option<&str>) -> Result<String, AppError> {
     let base = "你是严谨、客观的中文微信聊天记录分析助手。所有消息已做隐私脱敏，请仅基于给定对话内容回答，不得编造未出现的事实，用清晰的中文分点呈现。";
     let specific = match task {
+        AiAnalysisTaskKind::ComprehensiveAnalysis => {
+            "任务：请全面分析这段对话，依次输出四个清晰模块：\n1. 关系摘要：梳理双方关系定位、沟通风格、核心互动阶段与彼此关注焦点；\n2. 话题聚类：按主题聚类提取反复讨论的主要话题、时间脉络与关键结论；\n3. 待办提取：提取明确提到的待办事项、约定时间、责任人及未闭环跟进项（无明确待办请如实说明）；\n4. 情绪趋势：分析整体情绪基调、语气变化阶段与关键转折点。"
+        }
         AiAnalysisTaskKind::RelationshipSummary => {
             "任务：梳理双方关系定位、沟通风格、核心互动阶段与彼此关注焦点。"
         }
@@ -2926,5 +2930,19 @@ mod tests {
         rt.block_on(async {
             let _ = server_task.await;
         });
+    }
+
+    #[test]
+    fn comprehensive_analysis_is_default_and_covers_all_dimensions() {
+        assert_eq!(
+            AiAnalysisTaskKind::default(),
+            AiAnalysisTaskKind::ComprehensiveAnalysis
+        );
+        let prompt = build_task_system_prompt(AiAnalysisTaskKind::ComprehensiveAnalysis, None)
+            .unwrap_or_else(|err| panic!("构建全面分析提示词失败: {err:?}"));
+        assert!(prompt.contains("关系摘要"));
+        assert!(prompt.contains("话题聚类"));
+        assert!(prompt.contains("待办提取"));
+        assert!(prompt.contains("情绪趋势"));
     }
 }

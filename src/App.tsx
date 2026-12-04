@@ -71,6 +71,7 @@ import {
   resolveShellFfmpegSource,
   saveGlobalConfig,
   type SetupAccountItem,
+  syncWindowTheme,
   type ThemePreference,
   type UpdateCheckResultDto,
   validateFfmpegPathInput,
@@ -419,14 +420,26 @@ export default function App() {
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    setResolvedDark(applyAppearanceToDom(appearance, mediaQuery.matches));
+    const initialDark = applyAppearanceToDom(appearance, mediaQuery.matches);
+    setResolvedDark(initialDark);
+    void syncWindowTheme({
+      theme: appearance.theme,
+      theme_preset: appearance.theme_preset,
+      resolved_dark: initialDark,
+    }).catch(() => {});
 
     if (appearance.theme !== "system") {
       return;
     }
 
     const handleChange = (event: MediaQueryListEvent) => {
-      setResolvedDark(applyAppearanceToDom(appearance, event.matches));
+      const nextDark = applyAppearanceToDom(appearance, event.matches);
+      setResolvedDark(nextDark);
+      void syncWindowTheme({
+        theme: appearance.theme,
+        theme_preset: appearance.theme_preset,
+        resolved_dark: nextDark,
+      }).catch(() => {});
     };
     mediaQuery.addEventListener("change", handleChange);
     return () => {
@@ -1001,10 +1014,6 @@ export default function App() {
               onNavigateToWizard={() => {
                 userPickedNavRef.current = true;
                 setActiveNav("wizard");
-              }}
-              onNavigateToSync={() => {
-                userPickedNavRef.current = true;
-                setActiveNav("sync");
               }}
             />
           </main>

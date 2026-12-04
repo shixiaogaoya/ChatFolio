@@ -1220,6 +1220,19 @@ pub async fn refresh_ai_model_catalog(
     ai_analysis::refresh_ai_model_catalog(&ai_state, force.unwrap_or(false)).await
 }
 
+/// 根据当前前端解析的明暗态与主题预设同步 Windows 原生窗口标题栏配色。
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn sync_window_theme(
+    window: tauri::WebviewWindow,
+    theme: config::ThemePreference,
+    theme_preset: config::ThemePreset,
+    resolved_dark: bool,
+) -> Result<(), AppError> {
+    crate::win32_titlebar::apply_window_titlebar_theme(&window, theme, theme_preset, resolved_dark);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

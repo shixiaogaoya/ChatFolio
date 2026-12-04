@@ -52,6 +52,8 @@ pub struct ChatSession {
     pub is_folded: bool,
     #[serde(default)]
     pub session_kind: SessionKind,
+    #[serde(default)]
+    pub unread_count: u32,
 }
 
 /// 支持渲染与导出的消息类型枚举。

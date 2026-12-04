@@ -413,6 +413,78 @@ export function buildMediaSaveFileName(
 }
 
 /**
+ * 结合微信 `SessionTable.unread_count` 真实已读态对账前端会话未读红点：
+ * - 若微信中 `unread_count <= 0`（已查看/已读）或当前在 ChatFolio 中打开，一律清除红点；
+ * - 实时同步期间仅对 `unread_count > 0` 且发生更新或新增的会话打上未读标记。
+ */
+export function reconcileUnreadSessionIds(params: {
+  prevUnread: Set<string>;
+  prevSessions: ViewerSessionDto[];
+  nextSessions: ViewerSessionDto[];
+  activeSessionId: string | null;
+  isLiveUpdate: boolean;
+  allowNewSessionMark?: boolean;
+}): Set<string> {
+  const {
+    prevUnread,
+    prevSessions,
+    nextSessions,
+    activeSessionId,
+    isLiveUpdate,
+    allowNewSessionMark = false,
+  } = params;
+  const nextMap = new Map(nextSessions.map((item) => [item.session_id, item]));
+  const prevMap = new Map(prevSessions.map((item) => [item.session_id, item]));
+
+  const next = new Set<string>();
+  for (const id of prevUnread) {
+    if (id === activeSessionId) {
+      continue;
+    }
+    const latest = nextMap.get(id);
+    if (!latest || (latest.unread_count ?? 0) <= 0) {
+      continue;
+    }
+    next.add(id);
+  }
+
+  if (isLiveUpdate) {
+    for (const item of nextSessions) {
+      if (item.session_id === activeSessionId) {
+        continue;
+      }
+      const nextUnread = item.unread_count ?? 0;
+      if (nextUnread <= 0) {
+        continue;
+      }
+      const old = prevMap.get(item.session_id);
+      const changed = !old
+        ? allowNewSessionMark
+        : item.last_timestamp > old.last_timestamp ||
+          item.last_message_preview !== old.last_message_preview ||
+          nextUnread > (old.unread_count ?? 0);
+      if (changed) {
+        next.add(item.session_id);
+      }
+    }
+  }
+
+  if (next.size === prevUnread.size) {
+    let identical = true;
+    for (const id of next) {
+      if (!prevUnread.has(id)) {
+        identical = false;
+        break;
+      }
+    }
+    if (identical) {
+      return prevUnread;
+    }
+  }
+  return next;
+}
+
+/**
  * 可视区懒加载联系人本地头像 Hook（配合 IntersectionObserver + 共享去重加载 + 引用计数 + 缺失缓存）。
  */
 export function useLazyAvatar(params: {

@@ -1,14 +1,19 @@
 import {
   AlertCircle,
   Bot,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   HelpCircle,
   KeyRound,
+  ListTodo,
   Loader2,
+  MessageSquare,
+  MessageSquareText,
   PlugZap,
   RefreshCw,
   RotateCcw,
@@ -20,14 +25,21 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Tags,
   Trash2,
+  TrendingUp,
+  Users,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   parseCustomKeywords,
   sumRedactionHits,
 } from "@/components/export/AiCorpusOptionsCard";
-import { formatSessionDisplayTitle } from "@/components/viewer/viewerUtils";
+import {
+  formatSessionDisplayTitle,
+  formatSessionTime,
+} from "@/components/viewer/viewerUtils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -43,6 +55,7 @@ import { Input } from "@/components/ui/input";
 import { Select, type SelectOption } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import {
   buildContextQuickPresets,
   formatTokenCountShort,
@@ -135,39 +148,129 @@ const NO_MANUAL_OVERRIDES: ManualParamOverrides = {
   timeout: false,
 };
 
-const TASK_OPTIONS: {
-  id: AiAnalysisTaskKind;
+type CustomDimensionId =
+  | "relationship_summary"
+  | "topic_clustering"
+  | "todo_extraction"
+  | "sentiment_trend";
+
+const CUSTOM_DIMENSION_OPTIONS: {
+  id: CustomDimensionId;
   label: string;
-  desc: string;
+  promptDesc: string;
+  icon: typeof Users;
 }[] = [
   {
     id: "relationship_summary",
     label: "关系摘要",
-    desc: "梳理关系定位、沟通风格与核心阶段",
+    promptDesc: "关系摘要（梳理双方关系定位、沟通风格、核心互动阶段与关注焦点）",
+    icon: Users,
   },
   {
     id: "topic_clustering",
     label: "话题聚类",
-    desc: "聚合高频讨论主题、脉络与关键结论",
+    promptDesc: "话题聚类（按主题聚类提取反复讨论的主要话题、时间脉络与关键结论）",
+    icon: Tags,
   },
   {
     id: "todo_extraction",
     label: "待办提取",
-    desc: "提取约定时间、待办与未闭环跟进项",
+    promptDesc: "待办提取（提取明确提到的待办事项、约定时间、责任人及未闭环跟进项）",
+    icon: ListTodo,
   },
   {
     id: "sentiment_trend",
     label: "情绪趋势",
-    desc: "分析语气基调、情绪起伏与关键转折",
-  },
-  {
-    id: "custom_qa",
-    label: "自定义问答",
-    desc: "围绕脱敏后的对话历史回答指定问题",
+    promptDesc: "情绪趋势（分析整体情绪基调、语气变化阶段与关键转折点）",
+    icon: TrendingUp,
   },
 ];
 
-const DEFAULT_REDACTION: PrivacyRedactionConfig = {
+const DEFAULT_CUSTOM_DIMENSIONS: Record<CustomDimensionId, boolean> = {
+  relationship_summary: true,
+  topic_clustering: true,
+  todo_extraction: true,
+  sentiment_trend: true,
+};
+
+const CUSTOM_QA_TEMPLATES: { label: string; question: string }[] = [
+  {
+    label: "共识与分歧",
+    question: "双方在这段对话中达成了哪些核心共识，还存在哪些未解决的分歧？",
+  },
+  {
+    label: "关键时间线",
+    question: "请按时间顺序梳理这段对话中的关键节点、决定与转折点。",
+  },
+  {
+    label: "费用与约定",
+    question: "对话中提到了哪些金额、费用分摊、时间约定或交付要求？",
+  },
+  {
+    label: "沟通习惯",
+    question: "基于这段对话，双方各自的表达习惯、关注重点与回应节奏有什么特点？",
+  },
+];
+
+type DatePresetId = "all" | "7d" | "30d" | "90d" | "ytd" | "custom";
+
+const DATE_PRESET_OPTIONS: { id: DatePresetId; label: string }[] = [
+  { id: "all", label: "全部时间" },
+  { id: "7d", label: "近 7 天" },
+  { id: "30d", label: "近 30 天" },
+  { id: "90d", label: "近 90 天" },
+  { id: "ytd", label: "今年" },
+  { id: "custom", label: "自定义" },
+];
+
+const WINDOW_GAP_PRESETS: { value: number; label: string }[] = [
+  { value: 900, label: "15 分钟" },
+  { value: 1800, label: "30 分钟" },
+  { value: 3600, label: "1 小时" },
+  { value: 7200, label: "2 小时" },
+];
+
+const MIN_TURNS_PRESETS: { value: number; label: string }[] = [
+  { value: 1, label: "1 轮" },
+  { value: 2, label: "2 轮" },
+  { value: 4, label: "4 轮" },
+];
+
+function formatLocalIsoDate(date: Date): string {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function resolveDatePresetRange(preset: Exclude<DatePresetId, "custom">): {
+  start: string;
+  end: string;
+} {
+  if (preset === "all") {
+    return { start: "", end: "" };
+  }
+  const now = new Date();
+  const end = formatLocalIsoDate(now);
+  if (preset === "ytd") {
+    return { start: `${now.getFullYear()}-01-01`, end };
+  }
+  const daysBack = preset === "7d" ? 6 : preset === "30d" ? 29 : 89;
+  const startDt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack);
+  return { start: formatLocalIsoDate(startDt), end };
+}
+
+const KEEP_NAMES_URLS_REDACTION: Omit<PrivacyRedactionConfig, "custom_keywords"> = {
+  redact_phones: true,
+  redact_emails: true,
+  redact_id_cards: true,
+  redact_bank_cards: true,
+  redact_wxids: true,
+  redact_urls: false,
+  anonymize_names: false,
+};
+
+const ALL_REDACTION: Omit<PrivacyRedactionConfig, "custom_keywords"> = {
   redact_phones: true,
   redact_emails: true,
   redact_id_cards: true,
@@ -175,6 +278,10 @@ const DEFAULT_REDACTION: PrivacyRedactionConfig = {
   redact_wxids: true,
   redact_urls: true,
   anonymize_names: true,
+};
+
+const DEFAULT_REDACTION: PrivacyRedactionConfig = {
+  ...KEEP_NAMES_URLS_REDACTION,
   custom_keywords: [],
 };
 
@@ -241,19 +348,36 @@ export function AiAnalysisWorkspace({
   const [smartHelpOpen, setSmartHelpOpen] = useState(false);
   const [connResult, setConnResult] = useState<AiConnectionTestDto | null>(null);
   const [configError, setConfigError] = useState<AppError | null>(null);
+  const [configExpanded, setConfigExpanded] = useState(true);
+  const configExpandInitializedRef = useRef(false);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
+  const sessionPickerRef = useRef<HTMLDivElement | null>(null);
+  const previewCardRef = useRef<HTMLDivElement | null>(null);
   const autoRefreshAttemptedRef = useRef(false);
 
   const [accounts, setAccounts] = useState<ExportableAccountDto[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [sessions, setSessions] = useState<ExportSessionItemDto[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState("");
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
+  const [sessionFilterQuery, setSessionFilterQuery] = useState("");
+  const [sessionTypeFilter, setSessionTypeFilter] = useState<"all" | "direct" | "group">("all");
+  const [datePreset, setDatePreset] = useState<DatePresetId>("all");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const startDateInputRef = useRef<DateInputHandle | null>(null);
   const endDateInputRef = useRef<DateInputHandle | null>(null);
-  const [task, setTask] = useState<AiAnalysisTaskKind>("relationship_summary");
+  const [windowTuningOpen, setWindowTuningOpen] = useState(false);
+  const [sessionGapSecs, setSessionGapSecs] = useState(1800);
+  const [minTurnsPerWindow, setMinTurnsPerWindow] = useState(2);
+  const [filterSystemNoise, setFilterSystemNoise] = useState(true);
+  const [filterMediaOnly, setFilterMediaOnly] = useState(true);
+  const [taskMode, setTaskMode] = useState<"comprehensive" | "custom">("comprehensive");
+  const [customDimensions, setCustomDimensions] = useState<
+    Record<CustomDimensionId, boolean>
+  >(DEFAULT_CUSTOM_DIMENSIONS);
   const [customQuestion, setCustomQuestion] = useState("");
+  const [privacyMode, setPrivacyMode] = useState<"default" | "custom">("default");
   const [redaction, setRedaction] = useState<PrivacyRedactionConfig>(DEFAULT_REDACTION);
   const [customKeywordsText, setCustomKeywordsText] = useState("");
 
@@ -287,6 +411,14 @@ export function AiAnalysisWorkspace({
       setTempDraft(cfg.temperature_x100);
       setTimeoutDraft(cfg.timeout_secs);
       setAutoUpdateCatalog(cfg.auto_update_model_catalog);
+      if (!configExpandInitializedRef.current) {
+        configExpandInitializedRef.current = true;
+        const isEndpointReady =
+          cfg.provider !== "openai_compatible" ||
+          isLoopbackBaseUrl(cfg.base_url) ||
+          cfg.has_api_key;
+        setConfigExpanded(!isEndpointReady);
+      }
       const initRec = resolveAiModelRecommendation({
         model: cfg.model,
         baseUrl: cfg.base_url,
@@ -313,7 +445,9 @@ export function AiAnalysisWorkspace({
         const prevValid = Boolean(prev && readyList.some((a) => a.account_id === prev));
         if (activePropChanged && preferredReady) {
           if (prev !== preferredReady.account_id) {
-            setSelectedSessionId("");
+            setSelectedSessionIds([]);
+            setSessionPickerOpen(false);
+            setSessionFilterQuery("");
             previewReqSeqRef.current += 1;
             setPreview(null);
             setPreviewConfirmed(false);
@@ -383,6 +517,31 @@ export function AiAnalysisWorkspace({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [modelDropdownOpen]);
+
+  useEffect(() => {
+    if (!sessionPickerOpen) {
+      return;
+    }
+    const onPointerDown = (event: MouseEvent) => {
+      if (
+        sessionPickerRef.current &&
+        !sessionPickerRef.current.contains(event.target as Node)
+      ) {
+        setSessionPickerOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSessionPickerOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sessionPickerOpen]);
 
   const invalidatePreview = useCallback(() => {
     previewReqSeqRef.current += 1;
@@ -675,7 +834,7 @@ export function AiAnalysisWorkspace({
     refreshingCatalog,
   ]);
 
-  const handleSaveConfig = async (clearApiKey = false) => {
+  const handleSaveConfig = async (clearApiKey = false): Promise<boolean> => {
     setSavingConfig(true);
     setConfigError(null);
     setConfigNotice(null);
@@ -742,8 +901,10 @@ export function AiAnalysisWorkspace({
         setConfigNotice("AI 分析配置已安全保存。");
       }
       invalidatePreview();
+      return true;
     } catch (err) {
       setConfigError(parseAppError(err));
+      return false;
     } finally {
       setSavingConfig(false);
     }
@@ -845,6 +1006,45 @@ export function AiAnalysisWorkspace({
       });
       return;
     }
+    let resolvedTask: AiAnalysisTaskKind = "comprehensive_analysis";
+    let resolvedCustomQuestion: string | null = null;
+    if (taskMode === "custom") {
+      const selectedDims = CUSTOM_DIMENSION_OPTIONS.filter(
+        (d) => customDimensions[d.id],
+      );
+      const trimmedQ = customQuestion.trim();
+      if (selectedDims.length === 0 && !trimmedQ) {
+        setPreviewError({
+          code: "INVALID_ARGUMENT",
+          message: "在「自定义」模式下请至少勾选一个分析维度，或填写具体提问。",
+          hint: "勾选维度或输入问题后再生成脱敏预览。",
+        });
+        return;
+      }
+      if (!trimmedQ) {
+        if (selectedDims.length === CUSTOM_DIMENSION_OPTIONS.length) {
+          resolvedTask = "comprehensive_analysis";
+          resolvedCustomQuestion = null;
+        } else if (selectedDims.length === 1) {
+          resolvedTask = selectedDims[0].id;
+          resolvedCustomQuestion = null;
+        } else {
+          resolvedTask = "custom_qa";
+          resolvedCustomQuestion = `请仅针对以下勾选维度分点分析：\n${selectedDims
+            .map((d, idx) => `${idx + 1}. ${d.promptDesc}`)
+            .join("\n")}`;
+        }
+      } else if (selectedDims.length === 0) {
+        resolvedTask = "custom_qa";
+        resolvedCustomQuestion = trimmedQ;
+      } else {
+        resolvedTask = "custom_qa";
+        resolvedCustomQuestion = `请结合以下两个部分输出：\n（一）指定维度分析：\n${selectedDims
+          .map((d, idx) => `${idx + 1}. ${d.promptDesc}`)
+          .join("\n")}\n（二）重点回答用户问题：\n${trimmedQ}`;
+      }
+    }
+
     const reqSeq = ++previewReqSeqRef.current;
     setPreviewLoading(true);
     setPreviewError(null);
@@ -856,24 +1056,40 @@ export function AiAnalysisWorkspace({
       const endUnix = endMs !== null ? Math.floor(endMs / 1000) : null;
       const options: AiCorpusOptions = {
         ...DEFAULT_CORPUS_OPTIONS,
-        redaction: {
-          ...redaction,
-          custom_keywords: parseCustomKeywords(customKeywordsText),
-        },
+        session_gap_secs: sessionGapSecs,
+        min_turns_per_window: minTurnsPerWindow,
+        filter_system_noise: filterSystemNoise,
+        filter_media_only: filterMediaOnly,
+        redaction:
+          privacyMode === "default"
+            ? {
+                ...KEEP_NAMES_URLS_REDACTION,
+                custom_keywords: [],
+              }
+            : {
+                ...redaction,
+                custom_keywords: parseCustomKeywords(customKeywordsText),
+              },
       };
       const res = await prepareAiAnalysisPreview({
         account_ids: [selectedAccountId],
-        session_ids: selectedSessionId ? [selectedSessionId] : null,
+        session_ids: selectedSessionIds.length > 0 ? selectedSessionIds : null,
         start_timestamp: startUnix,
         end_timestamp: endUnix,
-        task,
-        custom_question: task === "custom_qa" ? customQuestion : null,
+        task: resolvedTask,
+        custom_question: resolvedCustomQuestion,
         options,
       });
       if (reqSeq !== previewReqSeqRef.current) {
         return;
       }
       setPreview(res);
+      requestAnimationFrame(() => {
+        previewCardRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      });
     } catch (err) {
       if (reqSeq !== previewReqSeqRef.current) {
         return;
@@ -936,8 +1152,125 @@ export function AiAnalysisWorkspace({
     () => accounts.filter((a) => a.has_decrypted_db),
     [accounts],
   );
+  const selectedAccountMeta = useMemo(
+    () => readyAccounts.find((a) => a.account_id === selectedAccountId) ?? null,
+    [readyAccounts, selectedAccountId],
+  );
+  const sessionMap = useMemo(
+    () => new Map(sessions.map((s) => [s.session_id, s])),
+    [sessions],
+  );
+  const filteredSessions = useMemo(() => {
+    const q = sessionFilterQuery.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (sessionTypeFilter === "direct" && s.is_group) return false;
+      if (sessionTypeFilter === "group" && !s.is_group) return false;
+      if (!q) return true;
+      const title = formatSessionDisplayTitle(s).toLowerCase();
+      return (
+        title.includes(q) ||
+        s.session_id.toLowerCase().includes(q)
+      );
+    });
+  }, [sessionFilterQuery, sessionTypeFilter, sessions]);
+  const selectedSessionSummary = useMemo(() => {
+    if (selectedSessionIds.length === 0) {
+      return "全部主要会话（按预算截取）";
+    }
+    if (selectedSessionIds.length === 1) {
+      const first = sessionMap.get(selectedSessionIds[0]);
+      return first ? formatSessionDisplayTitle(first) : selectedSessionIds[0];
+    }
+    const first = sessionMap.get(selectedSessionIds[0]);
+    const firstLabel = first ? formatSessionDisplayTitle(first) : selectedSessionIds[0];
+    return `已选 ${selectedSessionIds.length} 个会话（${firstLabel} 等）`;
+  }, [selectedSessionIds, sessionMap]);
+  const parsedCustomKeywords = useMemo(
+    () => parseCustomKeywords(customKeywordsText),
+    [customKeywordsText],
+  );
+  const enabledRedactionCount = useMemo(
+    () => REDACTION_FIELDS.filter((f) => redaction[f.key]).length,
+    [redaction],
+  );
+  const privacySummaryHint = useMemo(() => {
+    if (privacyMode === "default") {
+      return "自动脱敏手机号、邮箱、证件号、银行卡与 wxid";
+    }
+    const base = `已开启 ${enabledRedactionCount}/${REDACTION_FIELDS.length} 项脱敏`;
+    return parsedCustomKeywords.length > 0
+      ? `${base} · ${parsedCustomKeywords.length} 个敏感词`
+      : base;
+  }, [enabledRedactionCount, parsedCustomKeywords.length, privacyMode]);
+  const selectedCustomDimensions = useMemo(
+    () => CUSTOM_DIMENSION_OPTIONS.filter((d) => customDimensions[d.id]),
+    [customDimensions],
+  );
+  const taskSummaryHint = useMemo(() => {
+    if (taskMode === "comprehensive") {
+      return "一次输出关系、话题、待办与情绪全维度报告";
+    }
+    const dimCount = selectedCustomDimensions.length;
+    const hasQ = customQuestion.trim().length > 0;
+    if (dimCount === 0 && !hasQ) {
+      return "请勾选至少一个分析维度或填写提问";
+    }
+    if (dimCount > 0 && hasQ) {
+      return `已选 ${dimCount} 项维度 + 自定义提问`;
+    }
+    if (dimCount > 0) {
+      return `已选 ${dimCount}/${CUSTOM_DIMENSION_OPTIONS.length} 项分析维度`;
+    }
+    return "仅围绕自定义问题作答";
+  }, [customQuestion, selectedCustomDimensions.length, taskMode]);
+  const activeProviderPreset = useMemo(
+    () => PROVIDER_PRESETS.find((p) => p.id === providerDraft) ?? PROVIDER_PRESETS[0],
+    [providerDraft],
+  );
   const draftIsLocalEndpoint =
     providerDraft !== "openai_compatible" || isLoopbackBaseUrl(baseUrlDraft);
+  const showEndpointEditor =
+    configExpanded || isConfigDirty || Boolean(configError);
+  const activeEndpointHost = useMemo(() => {
+    try {
+      const parsed = new URL(baseUrlDraft.trim());
+      return parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+    } catch {
+      return baseUrlDraft.trim() || "未填写";
+    }
+  }, [baseUrlDraft]);
+
+  const handleApplyDatePreset = (preset: DatePresetId) => {
+    setDatePreset(preset);
+    if (preset !== "custom") {
+      const range = resolveDatePresetRange(preset);
+      setStartDate(range.start);
+      setEndDate(range.end);
+      invalidatePreview();
+    }
+  };
+
+  const handleToggleSessionSelection = (sessionId: string) => {
+    setSelectedSessionIds((prev) =>
+      prev.includes(sessionId)
+        ? prev.filter((id) => id !== sessionId)
+        : [...prev, sessionId],
+    );
+    invalidatePreview();
+  };
+
+  const handleRemoveCustomKeyword = (keywordToRemove: string) => {
+    const nextList = parsedCustomKeywords.filter((item) => item !== keywordToRemove);
+    setCustomKeywordsText(nextList.join(", "));
+    invalidatePreview();
+  };
+
+  const handleSaveAndPreview = async () => {
+    const ok = await handleSaveConfig(false);
+    if (ok) {
+      await handlePreparePreview();
+    }
+  };
   const formattedCatalogDate = useMemo(() => {
     if (!catalog?.updated_at_unix) {
       return null;
@@ -1021,48 +1354,116 @@ export function AiAnalysisWorkspace({
         </CardContent>
       </Card>
 
-      {/* 1. 模型端点与 DPAPI 凭据配置 */}
+      {/* 1. 模型端点与 DPAPI 凭据配置（已就绪默认折叠为单行紧凑条） */}
       <Card>
-        <CardHeader className="pb-4">
-          <div className="space-y-1">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Bot className="h-4 w-4 text-primary" />
-              <span>1. 模型端点与密钥配置</span>
-            </CardTitle>
-            <CardDescription>
-              默认接入 OpenAI 兼容 HTTPS 接口，也支持切换至本机 Ollama / LM Studio（API Key 经 Windows DPAPI 独立加密保存）。
-            </CardDescription>
-          </div>
-        </CardHeader>
+        {!showEndpointEditor ? (
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3.5 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-foreground">
+                <Bot className="h-4 w-4 text-primary" />
+                <span>模型端点</span>
+              </div>
+              <Badge variant="outline" className="text-[11px]">
+                {activeProviderPreset.label}
+              </Badge>
+              <span className="truncate font-mono text-foreground">{modelDraft || "未选模型"}</span>
+              <span className="hidden text-muted-foreground sm:inline">·</span>
+              <span className="hidden truncate font-mono text-muted-foreground sm:inline">
+                {activeEndpointHost}
+              </span>
+              {config?.has_api_key ? (
+                <Badge variant="secondary" className="font-mono text-[10px]">
+                  fp:{config.api_key_fingerprint}
+                </Badge>
+              ) : draftIsLocalEndpoint ? (
+                <Badge variant="secondary" className="text-[10px]">
+                  本机免密钥
+                </Badge>
+              ) : null}
+            </div>
 
-        <CardContent className="space-y-4">
-          <div className="grid gap-2.5 sm:grid-cols-3">
-            {PROVIDER_PRESETS.map((preset) => {
-              const active = providerDraft === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  disabled={savingConfig || running}
-                  onClick={() => handleSelectProvider(preset.id)}
-                  className={cn(
-                    "cursor-pointer rounded-lg border p-3 text-left transition-colors disabled:opacity-50",
-                    active
-                      ? "border-primary bg-primary/8"
-                      : "border-border bg-background/50 hover:bg-accent/50",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-1 text-sm font-medium">
-                    <span>{preset.label}</span>
-                    <Badge variant={active ? "default" : "outline"} className="text-[10px]">
-                      {preset.badge}
-                    </Badge>
-                  </div>
-                  <div className="mt-1 text-xs text-muted-foreground">{preset.hint}</div>
-                </button>
-              );
-            })}
-          </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
+                disabled={testingConn || fetchingModels || savingConfig || running}
+                onClick={() => void runEndpointProbe("test_connection")}
+              >
+                {testingConn ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5" />
+                )}
+                <span>测试连通性</span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
+                onClick={() => setConfigExpanded(true)}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>修改配置</span>
+              </Button>
+            </div>
+          </CardContent>
+        ) : (
+          <>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <Bot className="h-4 w-4 text-primary" />
+                    <span>1. 模型端点与密钥配置</span>
+                  </CardTitle>
+                  <CardDescription>
+                    支持 OpenAI 兼容 HTTPS 接口与本机 Ollama / LM Studio，API Key 经 Windows DPAPI 独立加密保存。
+                  </CardDescription>
+                </div>
+                {!isConfigDirty && !configError && config && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 px-2.5 text-xs text-muted-foreground"
+                    onClick={() => setConfigExpanded(false)}
+                  >
+                    <ChevronUp className="h-3.5 w-3.5" />
+                    <span>收起</span>
+                  </Button>
+                )}
+              </div>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <div className="space-y-1.5">
+                <div className="inline-flex w-full flex-wrap gap-1 rounded-lg border bg-muted/45 p-1 sm:w-auto">
+                  {PROVIDER_PRESETS.map((preset) => {
+                    const active = providerDraft === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={savingConfig || running}
+                        onClick={() => handleSelectProvider(preset.id)}
+                        className={cn(
+                          "inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 sm:flex-initial",
+                          active
+                            ? "bg-background text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <span>{preset.label}</span>
+                        <span className="text-[10px] opacity-75">{preset.badge}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-muted-foreground">{activeProviderPreset.hint}</p>
+              </div>
 
           {/* 第一行：请求地址 + API Key */}
           <div className="grid gap-3 md:grid-cols-2">
@@ -1743,50 +2144,67 @@ export function AiAnalysisWorkspace({
           )}
         </CardContent>
 
-        <CardFooter className="flex-wrap justify-end gap-2 border-t pt-4">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={testingConn || fetchingModels || savingConfig || running}
-            onClick={() => void runEndpointProbe("test_connection")}
-          >
-            {testingConn ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <PlugZap className="h-3.5 w-3.5" />
-            )}
-            <span>测试连通性</span>
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={savingConfig || running}
-            onClick={() => void handleSaveConfig(false)}
-          >
-            {savingConfig ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
-            <span>保存配置</span>
-          </Button>
-        </CardFooter>
+            <CardFooter className="flex-wrap justify-end gap-2 border-t pt-4">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={testingConn || fetchingModels || savingConfig || running}
+                onClick={() => void runEndpointProbe("test_connection")}
+              >
+                {testingConn ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5" />
+                )}
+                <span>测试连通性</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingConfig || running}
+                onClick={() =>
+                  void handleSaveConfig(false).then((ok) => {
+                    if (ok) {
+                      setConfigExpanded(false);
+                    }
+                  })
+                }
+              >
+                {savingConfig ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>保存配置</span>
+              </Button>
+            </CardFooter>
+          </>
+        )}
       </Card>
 
       {/* 2. 选择分析对象、分析任务与隐私脱敏规则 */}
       <Card>
         <CardHeader className="pb-4">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Sparkles className="h-4 w-4 text-primary" />
-            <span>2. 选择对话窗口、分析任务与脱敏规则</span>
-          </CardTitle>
-          <CardDescription>
-            此步骤纯本地运行（零网络），先在工作区只读数据库中完成隐私脱敏与 Token 预算估算。
-          </CardDescription>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Sparkles className="h-4 w-4 text-primary" />
+                <span>2. 选择对话窗口、分析任务与脱敏规则</span>
+              </CardTitle>
+              <CardDescription>
+                纯本地零网络完成隐私脱敏与 Token 预算估算，确认无误后再提交给模型。
+              </CardDescription>
+            </div>
+            {readyAccounts.length === 1 && selectedAccountMeta && (
+              <Badge variant="outline" className="font-sans text-xs font-normal">
+                账号：{selectedAccountMeta.display_name || selectedAccountMeta.account_id}
+              </Badge>
+            )}
+          </div>
         </CardHeader>
 
-        <CardContent className="space-y-4">
+        <CardContent className="space-y-5">
           {readyAccounts.length === 0 ? (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-dashed p-4 text-xs">
               <span className="text-muted-foreground">
@@ -1797,186 +2215,833 @@ export function AiAnalysisWorkspace({
               </Button>
             </div>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="ai-acc-select"
-                  className="block text-xs font-medium text-muted-foreground"
-                >
-                  目标账号
-                </label>
-                <Select
-                  id="ai-acc-select"
-                  ariaLabel="选择目标账号"
-                  searchable={readyAccounts.length > 8}
-                  value={selectedAccountId}
-                  disabled={running || previewLoading}
-                  options={readyAccounts.map(
-                    (acc): SelectOption => ({
-                      value: acc.account_id,
-                      label: acc.display_name || acc.account_id,
-                    }),
+            <div className="space-y-3">
+              <div
+                className={cn(
+                  "grid gap-3",
+                  readyAccounts.length > 1 ? "md:grid-cols-12" : "md:grid-cols-1",
+                )}
+              >
+                {readyAccounts.length > 1 && (
+                  <div className="space-y-1.5 md:col-span-4">
+                    <label
+                      htmlFor="ai-acc-select"
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      目标账号
+                    </label>
+                    <Select
+                      id="ai-acc-select"
+                      ariaLabel="选择目标账号"
+                      searchable={readyAccounts.length > 8}
+                      value={selectedAccountId}
+                      disabled={running || previewLoading}
+                      options={readyAccounts.map(
+                        (acc): SelectOption => ({
+                          value: acc.account_id,
+                          label: acc.display_name || acc.account_id,
+                        }),
+                      )}
+                      onChange={(val) => {
+                        setSelectedAccountId(val);
+                        setSelectedSessionIds([]);
+                        setSessionPickerOpen(false);
+                        setSessionFilterQuery("");
+                        invalidatePreview();
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div
+                  className={cn(
+                    "space-y-1.5",
+                    readyAccounts.length > 1 ? "md:col-span-8" : "",
                   )}
-                  onChange={(val) => {
-                    setSelectedAccountId(val);
-                    setSelectedSessionId("");
-                    invalidatePreview();
-                  }}
-                />
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      会话范围
+                    </span>
+                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                      {selectedSessionIds.length === 0
+                        ? `未指定时将从全部 ${sessions.length} 个会话按时间倒序采样`
+                        : `已精确限定 ${selectedSessionIds.length} 个会话`}
+                    </span>
+                  </div>
+
+                  <div ref={sessionPickerRef} className="relative">
+                    <button
+                      id="ai-session-select"
+                      type="button"
+                      aria-label="选择会话范围"
+                      aria-expanded={sessionPickerOpen}
+                      disabled={running || previewLoading}
+                      onClick={() => setSessionPickerOpen((prev) => !prev)}
+                      className={cn(
+                        "flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-background px-3.5 text-left text-sm shadow-xs transition-colors hover:border-foreground/25 disabled:cursor-not-allowed disabled:opacity-50",
+                        sessionPickerOpen && "border-ring ring-2 ring-ring/30",
+                      )}
+                    >
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{selectedSessionSummary}</span>
+                      </span>
+                      <ChevronDown
+                        className={cn(
+                          "h-4 w-4 shrink-0 text-muted-foreground transition-transform",
+                          sessionPickerOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+
+                    {sessionPickerOpen && (
+                      <div className="absolute left-0 right-0 top-full z-40 mt-1.5 rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-xl">
+                        <div className="flex flex-wrap items-center gap-1.5 pb-2">
+                          <div className="relative min-w-44 flex-1">
+                            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                            <Input
+                              aria-label="搜索会话名称或 ID"
+                              className="h-8 rounded-md pl-8 text-xs"
+                              placeholder="搜索联系人、群名或 wxid..."
+                              value={sessionFilterQuery}
+                              onChange={(e) => setSessionFilterQuery(e.target.value)}
+                            />
+                          </div>
+                          <div className="inline-flex items-center gap-0.5 rounded-md bg-muted/60 p-0.5 text-[11px]">
+                            {(
+                              [
+                                { id: "all", label: "全部" },
+                                { id: "direct", label: "私聊" },
+                                { id: "group", label: "群聊" },
+                              ] as const
+                            ).map((tab) => (
+                              <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => setSessionTypeFilter(tab.id)}
+                                className={cn(
+                                  "cursor-pointer rounded px-2 py-1 font-medium transition-colors",
+                                  sessionTypeFilter === tab.id
+                                    ? "bg-background text-foreground shadow-xs"
+                                    : "text-muted-foreground hover:text-foreground",
+                                )}
+                              >
+                                {tab.label}
+                              </button>
+                            ))}
+                          </div>
+                          {selectedSessionIds.length > 0 && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-[11px]"
+                              onClick={() => {
+                                setSelectedSessionIds([]);
+                                invalidatePreview();
+                              }}
+                            >
+                              恢复全部
+                            </Button>
+                          )}
+                        </div>
+
+                        <div className="max-h-60 space-y-0.5 overflow-y-auto pr-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedSessionIds([]);
+                              setSessionPickerOpen(false);
+                              invalidatePreview();
+                            }}
+                            className={cn(
+                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors",
+                              selectedSessionIds.length === 0
+                                ? "bg-primary/10 font-medium text-primary"
+                                : "hover:bg-accent",
+                            )}
+                          >
+                            <span>全部主要会话（按 Token 预算自动截取）</span>
+                            {selectedSessionIds.length === 0 && (
+                              <Check className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                          </button>
+
+                          {filteredSessions.length === 0 ? (
+                            <div className="px-2.5 py-3 text-center text-xs text-muted-foreground">
+                              没有匹配的会话
+                            </div>
+                          ) : (
+                            filteredSessions.slice(0, 100).map((s) => {
+                              const checked = selectedSessionIds.includes(s.session_id);
+                              const title = formatSessionDisplayTitle(s);
+                              return (
+                                <button
+                                  key={s.session_id}
+                                  type="button"
+                                  onClick={() => handleToggleSessionSelection(s.session_id)}
+                                  className={cn(
+                                    "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors",
+                                    checked
+                                      ? "bg-primary/10 font-medium text-primary"
+                                      : "hover:bg-accent",
+                                  )}
+                                >
+                                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                                    <span
+                                      className={cn(
+                                        "flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
+                                        checked
+                                          ? "border-primary bg-primary text-primary-foreground"
+                                          : "border-input bg-background",
+                                      )}
+                                    >
+                                      {checked && <Check className="h-3 w-3" />}
+                                    </span>
+                                    <span className="truncate">{title}</span>
+                                    {s.is_group && (
+                                      <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                        群聊
+                                      </Badge>
+                                    )}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                                    {formatSessionTime(s.last_timestamp)}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {filteredSessions.length > 100 && (
+                          <div className="mt-1 border-t px-2 pt-1.5 text-[11px] text-muted-foreground">
+                            仅展示前 100 / {filteredSessions.length} 个会话，请输入关键词缩小范围
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {selectedSessionIds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {selectedSessionIds.map((sid) => {
+                        const meta = sessionMap.get(sid);
+                        const label = meta ? formatSessionDisplayTitle(meta) : sid;
+                        return (
+                          <span
+                            key={sid}
+                            className="inline-flex items-center gap-1 rounded-md border bg-muted/50 px-2 py-0.5 text-[11px] text-foreground"
+                          >
+                            <span className="max-w-44 truncate">{label}</span>
+                            <button
+                              type="button"
+                              aria-label={`移除会话 ${label}`}
+                              disabled={running || previewLoading}
+                              onClick={() => handleToggleSessionSelection(sid)}
+                              className="cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-50"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setSelectedSessionIds([]);
+                          invalidatePreview();
+                        }}
+                        className="cursor-pointer px-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="ai-session-select"
-                  className="block text-xs font-medium text-muted-foreground"
-                >
-                  会话范围
-                </label>
-                <Select
-                  id="ai-session-select"
-                  ariaLabel="选择会话范围"
-                  value={selectedSessionId}
-                  disabled={running || previewLoading}
-                  options={[
-                    { value: "", label: "全部主要会话（按预算截取）" },
-                    ...sessions.map(
-                      (s): SelectOption => ({
-                        value: s.session_id,
-                        label: formatSessionDisplayTitle(s),
-                      }),
-                    ),
-                  ]}
-                  onChange={(val) => {
-                    setSelectedSessionId(val);
-                    invalidatePreview();
-                  }}
-                />
+              {/* 快捷时间区间 + 可选自定义日期 */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground mr-1">
+                      <Calendar className="h-3.5 w-3.5" />
+                      <span>时间范围</span>
+                    </span>
+                    {DATE_PRESET_OPTIONS.map((opt) => {
+                      const active = datePreset === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={running || previewLoading}
+                          onClick={() => handleApplyDatePreset(opt.id)}
+                          className={cn(
+                            "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                            active
+                              ? "border-primary bg-primary/10 text-primary"
+                              : "border-border bg-background/60 text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {(startDate || endDate) && datePreset !== "custom" && (
+                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {startDate || "最早"} ~ {endDate || "最新"}
+                    </span>
+                  )}
+                </div>
+
+                {datePreset === "custom" && (
+                  <div className="grid gap-3 rounded-lg border bg-background/50 p-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="ai-start-date"
+                        className="block text-[11px] font-medium text-muted-foreground"
+                      >
+                        起始日期（可选）
+                      </label>
+                      <DateInput
+                        ref={startDateInputRef}
+                        id="ai-start-date"
+                        ariaLabel="起始日期"
+                        value={startDate}
+                        disabled={running || previewLoading}
+                        onChange={(next) => {
+                          setStartDate(next);
+                          invalidatePreview();
+                        }}
+                        onComplete={() => endDateInputRef.current?.focusYear()}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="ai-end-date"
+                          className="block text-[11px] font-medium text-muted-foreground"
+                        >
+                          结束日期（可选）
+                        </label>
+                        {(startDate || endDate) && (
+                          <button
+                            type="button"
+                            onClick={() => handleApplyDatePreset("all")}
+                            className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground"
+                          >
+                            清除日期
+                          </button>
+                        )}
+                      </div>
+                      <DateInput
+                        ref={endDateInputRef}
+                        id="ai-end-date"
+                        ariaLabel="结束日期"
+                        value={endDate}
+                        disabled={running || previewLoading}
+                        onChange={(next) => {
+                          setEndDate(next);
+                          invalidatePreview();
+                        }}
+                        onBackspaceFromStart={() =>
+                          startDateInputRef.current?.focusDay()
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="ai-start-date"
-                  className="block text-xs font-medium text-muted-foreground"
+              {/* 轻量对话切窗微调（默认收起） */}
+              <div className="rounded-lg border bg-background/40">
+                <button
+                  type="button"
+                  aria-expanded={windowTuningOpen}
+                  onClick={() => setWindowTuningOpen((prev) => !prev)}
+                  className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-accent/40"
                 >
-                  起始日期（可选）
-                </label>
-                <DateInput
-                  ref={startDateInputRef}
-                  id="ai-start-date"
-                  ariaLabel="起始日期"
-                  value={startDate}
-                  disabled={running || previewLoading}
-                  onChange={(next) => {
-                    setStartDate(next);
-                    invalidatePreview();
-                  }}
-                  onComplete={() => endDateInputRef.current?.focusYear()}
-                />
-              </div>
+                  <span className="flex items-center gap-1.5 font-medium text-foreground">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>对话切窗微调</span>
+                  </span>
+                  <span className="flex items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+                    <span>
+                      {WINDOW_GAP_PRESETS.find((g) => g.value === sessionGapSecs)?.label ??
+                        `${Math.round(sessionGapSecs / 60)} 分钟`}
+                      切窗 · 最少 {minTurnsPerWindow} 轮
+                      {filterSystemNoise || filterMediaOnly ? " · 已开启噪声过滤" : ""}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 transition-transform",
+                        windowTuningOpen && "rotate-180",
+                      )}
+                    />
+                  </span>
+                </button>
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="ai-end-date"
-                  className="block text-xs font-medium text-muted-foreground"
-                >
-                  结束日期（可选）
-                </label>
-                <DateInput
-                  ref={endDateInputRef}
-                  id="ai-end-date"
-                  ariaLabel="结束日期"
-                  value={endDate}
-                  disabled={running || previewLoading}
-                  onChange={(next) => {
-                    setEndDate(next);
-                    invalidatePreview();
-                  }}
-                  onBackspaceFromStart={() =>
-                    startDateInputRef.current?.focusDay()
-                  }
-                />
+                {windowTuningOpen && (
+                  <div className="space-y-3 border-t px-3 py-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="text-[11px] text-muted-foreground">对话分段间隔</div>
+                        <div className="flex flex-wrap gap-1">
+                          {WINDOW_GAP_PRESETS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={running || previewLoading}
+                              onClick={() => {
+                                setSessionGapSecs(opt.value);
+                                invalidatePreview();
+                              }}
+                              className={cn(
+                                "cursor-pointer rounded border px-2 py-1 text-[11px] transition-colors disabled:opacity-50",
+                                sessionGapSecs === opt.value
+                                  ? "border-primary bg-primary/10 font-medium text-primary"
+                                  : "bg-background text-muted-foreground hover:text-foreground",
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-[11px] text-muted-foreground">单窗口最少轮次</div>
+                        <div className="flex flex-wrap gap-1">
+                          {MIN_TURNS_PRESETS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={running || previewLoading}
+                              onClick={() => {
+                                setMinTurnsPerWindow(opt.value);
+                                invalidatePreview();
+                              }}
+                              className={cn(
+                                "cursor-pointer rounded border px-2 py-1 text-[11px] transition-colors disabled:opacity-50",
+                                minTurnsPerWindow === opt.value
+                                  ? "border-primary bg-primary/10 font-medium text-primary"
+                                  : "bg-background text-muted-foreground hover:text-foreground",
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      <label className="flex cursor-pointer items-center gap-2 text-xs">
+                        <Switch
+                          aria-label="过滤系统提示消息"
+                          checked={filterSystemNoise}
+                          disabled={running || previewLoading}
+                          onCheckedChange={(checked) => {
+                            setFilterSystemNoise(checked);
+                            invalidatePreview();
+                          }}
+                        />
+                        <span>过滤撤回/拍一拍等系统提示</span>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-2 text-xs">
+                        <Switch
+                          aria-label="过滤纯图片表情占位"
+                          checked={filterMediaOnly}
+                          disabled={running || previewLoading}
+                          onCheckedChange={(checked) => {
+                            setFilterMediaOnly(checked);
+                            invalidatePreview();
+                          }}
+                        />
+                        <span>过滤纯图片/表情无文本消息</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
 
           <Separator />
 
-          <div className="space-y-2">
-            <div className="text-xs font-medium text-muted-foreground">分析任务类型</div>
-            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-              {TASK_OPTIONS.map((item) => {
-                const active = task === item.id;
-                return (
+          {/* 分析任务类型（默认全面分析 + 自定义子菜单） */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-xs font-medium text-muted-foreground">分析任务</span>
+                <div
+                  role="tablist"
+                  aria-label="分析任务模式"
+                  className="inline-flex items-center gap-1 rounded-lg border bg-muted/45 p-1"
+                >
                   <button
-                    key={item.id}
                     type="button"
+                    role="tab"
+                    aria-selected={taskMode === "comprehensive"}
                     disabled={running || previewLoading}
                     onClick={() => {
-                      setTask(item.id);
+                      setTaskMode("comprehensive");
                       invalidatePreview();
                     }}
                     className={cn(
-                      "flex cursor-pointer flex-col justify-start rounded-lg border p-3 text-left transition-colors disabled:opacity-50",
-                      active
-                        ? "border-primary bg-primary/8"
-                        : "border-border bg-background/50 hover:bg-accent/50",
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                      taskMode === "comprehensive"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    <div className="text-xs font-medium text-foreground">{item.label}</div>
-                    <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      {item.desc}
-                    </div>
+                    <Sparkles className="h-3.5 w-3.5 text-primary" />
+                    <span>全面分析</span>
                   </button>
-                );
-              })}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={taskMode === "custom"}
+                    disabled={running || previewLoading}
+                    onClick={() => {
+                      setTaskMode("custom");
+                      invalidatePreview();
+                    }}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                      taskMode === "custom"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>自定义</span>
+                  </button>
+                </div>
+              </div>
+              <span className="text-[11px] text-muted-foreground">{taskSummaryHint}</span>
             </div>
-            {task === "custom_qa" && (
-              <Input
-                placeholder="输入你想问这段聊天记录的问题，例如：双方最终确定的交付时间和分工是什么？"
-                value={customQuestion}
-                disabled={running || previewLoading}
-                onChange={(e) => {
-                  setCustomQuestion(e.target.value);
-                  invalidatePreview();
-                }}
-              />
+
+            {taskMode === "custom" && (
+              <div className="space-y-3 rounded-lg border bg-background/50 p-3">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      分析维度（可多选组合）
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setCustomDimensions({ ...DEFAULT_CUSTOM_DIMENSIONS });
+                          invalidatePreview();
+                        }}
+                      >
+                        全选
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setCustomDimensions({
+                            relationship_summary: false,
+                            topic_clustering: false,
+                            todo_extraction: false,
+                            sentiment_trend: false,
+                          });
+                          invalidatePreview();
+                        }}
+                      >
+                        清空
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {CUSTOM_DIMENSION_OPTIONS.map((dim) => {
+                      const Icon = dim.icon;
+                      const active = customDimensions[dim.id];
+                      return (
+                        <button
+                          key={dim.id}
+                          type="button"
+                          aria-pressed={active}
+                          disabled={running || previewLoading}
+                          onClick={() => {
+                            setCustomDimensions((prev) => ({
+                              ...prev,
+                              [dim.id]: !prev[dim.id],
+                            }));
+                            invalidatePreview();
+                          }}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors disabled:opacity-50",
+                            active
+                              ? "border-primary/45 bg-primary/10 font-medium text-foreground"
+                              : "border-border bg-background/60 text-muted-foreground hover:bg-accent/50",
+                          )}
+                        >
+                          <Icon
+                            className={cn(
+                              "h-3 w-3 shrink-0",
+                              active ? "text-primary" : "opacity-60",
+                            )}
+                          />
+                          <span>{dim.label}</span>
+                          {active && <Check className="h-3 w-3 shrink-0 text-primary" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <Separator />
+
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                    <MessageSquareText className="h-3.5 w-3.5" />
+                    <span>自定义提问（选填；不选维度时必填）</span>
+                  </div>
+                  <Textarea
+                    aria-label="自定义分析问题"
+                    className="min-h-20 text-xs leading-relaxed"
+                    placeholder="例如：双方最终确定的交付时间和分工是什么？留空则仅按上方勾选维度输出..."
+                    value={customQuestion}
+                    disabled={running || previewLoading}
+                    onChange={(e) => {
+                      setCustomQuestion(e.target.value);
+                      invalidatePreview();
+                    }}
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-muted-foreground">常用提问：</span>
+                    {CUSTOM_QA_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setCustomQuestion(tpl.question);
+                          invalidatePreview();
+                        }}
+                        className="cursor-pointer rounded-full border bg-background px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:opacity-50"
+                      >
+                        {tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             )}
           </div>
 
           <Separator />
 
+          {/* 轻便隐私脱敏规则（默认保留昵称与链接 + 自定义展开） */}
           <div className="space-y-2.5">
-            <div className="text-xs font-medium text-muted-foreground">
-              发送前强制本地隐私脱敏开关
-            </div>
-            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              {REDACTION_FIELDS.map((field) => (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-xs font-medium text-muted-foreground">
+                  发送前本地隐私脱敏
+                </span>
                 <div
-                  key={field.key}
-                  className="flex h-10 items-center justify-between gap-2 rounded-lg border bg-background/50 px-3 text-xs"
+                  role="tablist"
+                  aria-label="隐私脱敏模式"
+                  className="inline-flex items-center gap-1 rounded-lg border bg-muted/45 p-1"
                 >
-                  <span>{field.label}</span>
-                  <Switch
-                    aria-label={field.label}
-                    checked={redaction[field.key]}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={privacyMode === "default"}
                     disabled={running || previewLoading}
-                    onCheckedChange={(checked) => {
-                      setRedaction((prev) => ({ ...prev, [field.key]: checked }));
+                    onClick={() => {
+                      setPrivacyMode("default");
                       invalidatePreview();
                     }}
-                  />
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                      privacyMode === "default"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                    <span>保留昵称与链接</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={privacyMode === "custom"}
+                    disabled={running || previewLoading}
+                    onClick={() => {
+                      setPrivacyMode("custom");
+                      invalidatePreview();
+                    }}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                      privacyMode === "custom"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>自定义</span>
+                  </button>
                 </div>
-              ))}
+              </div>
+              <span className="text-[11px] text-muted-foreground tabular-nums">
+                {privacySummaryHint}
+              </span>
             </div>
-            <Input
-              placeholder="额外自定义敏感词（英文/中文逗号分隔，将统一替换为 [已脱敏]）"
-              value={customKeywordsText}
-              disabled={running || previewLoading}
-              onChange={(e) => {
-                setCustomKeywordsText(e.target.value);
-                invalidatePreview();
-              }}
-            />
+
+            {privacyMode === "custom" && (
+              <div className="space-y-3 rounded-lg border bg-background/50 p-3">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      脱敏规则（可按需开关）
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setRedaction((prev) => ({
+                            ...ALL_REDACTION,
+                            custom_keywords: prev.custom_keywords,
+                          }));
+                          invalidatePreview();
+                        }}
+                      >
+                        全部脱敏
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setRedaction((prev) => ({
+                            ...KEEP_NAMES_URLS_REDACTION,
+                            custom_keywords: prev.custom_keywords,
+                          }));
+                          invalidatePreview();
+                        }}
+                      >
+                        保留昵称与链接
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {REDACTION_FIELDS.map((field) => {
+                      const active = redaction[field.key];
+                      return (
+                        <button
+                          key={field.key}
+                          type="button"
+                          aria-pressed={active}
+                          disabled={running || previewLoading}
+                          onClick={() => {
+                            setRedaction((prev) => ({
+                              ...prev,
+                              [field.key]: !prev[field.key],
+                            }));
+                            invalidatePreview();
+                          }}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors disabled:opacity-50",
+                            active
+                              ? "border-primary/45 bg-primary/10 font-medium text-foreground"
+                              : "border-border bg-background/60 text-muted-foreground hover:bg-accent/50",
+                          )}
+                        >
+                          <Check
+                            className={cn(
+                              "h-3 w-3 shrink-0",
+                              active ? "text-primary opacity-100" : "opacity-30",
+                            )}
+                          />
+                          <span>{field.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <Separator />
+
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    额外自定义敏感词（可选）
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      aria-label="额外自定义敏感词"
+                      className="h-9 text-xs"
+                      placeholder="输入敏感词，英文逗号分隔（将统一替换为 [已脱敏]）"
+                      value={customKeywordsText}
+                      disabled={running || previewLoading}
+                      onChange={(e) => {
+                        setCustomKeywordsText(e.target.value);
+                        invalidatePreview();
+                      }}
+                    />
+                    {customKeywordsText.trim() && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-9 shrink-0 px-2.5 text-xs text-muted-foreground"
+                        disabled={running || previewLoading}
+                        onClick={() => {
+                          setCustomKeywordsText("");
+                          invalidatePreview();
+                        }}
+                      >
+                        清空
+                      </Button>
+                    )}
+                  </div>
+                  {parsedCustomKeywords.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {parsedCustomKeywords.map((kw) => (
+                        <span
+                          key={kw}
+                          className="inline-flex items-center gap-1 rounded-md border bg-muted/50 px-2 py-0.5 font-mono text-[11px]"
+                        >
+                          <span>{kw}</span>
+                          <button
+                            type="button"
+                            aria-label={`移除敏感词 ${kw}`}
+                            disabled={running || previewLoading}
+                            onClick={() => handleRemoveCustomKeyword(kw)}
+                            className="cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-50"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {previewError && (
@@ -1990,27 +3055,84 @@ export function AiAnalysisWorkspace({
           )}
         </CardContent>
 
-        <CardFooter className="justify-end border-t pt-4">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={!selectedAccountId || previewLoading || running}
-            onClick={() => void handlePreparePreview()}
-          >
-            {previewLoading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        <CardFooter className="flex-wrap justify-between gap-3 border-t pt-4">
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            {isConfigDirty ? (
+              <>
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>端点或模型有未保存修改，可一键保存并生成预览</span>
+              </>
             ) : (
-              <Eye className="h-3.5 w-3.5" />
+              <>
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>纯本地完成脱敏与 Token 估算，不会发起网络请求</span>
+              </>
             )}
-            <span>生成脱敏预览与 Token 估算</span>
-          </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isConfigDirty ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!selectedAccountId || previewLoading || running}
+                  onClick={() => void handlePreparePreview()}
+                >
+                  {previewLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                  <span>仅生成预览</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="gap-1.5 px-4"
+                  disabled={!selectedAccountId || savingConfig || previewLoading || running}
+                  onClick={() => void handleSaveAndPreview()}
+                >
+                  {savingConfig || previewLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  <span>保存并生成预览</span>
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                variant={preview ? "outline" : "default"}
+                size="sm"
+                className="gap-1.5 px-4"
+                disabled={!selectedAccountId || previewLoading || running}
+                onClick={() => void handlePreparePreview()}
+              >
+                {previewLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : preview ? (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {previewLoading
+                    ? "生成预览中..."
+                    : preview
+                      ? "重新生成预览"
+                      : "生成脱敏预览"}
+                </span>
+              </Button>
+            )}
+          </div>
         </CardFooter>
       </Card>
 
       {/* 3. 发送前强制脱敏预览确认区 */}
       {preview && (
-        <Card className="border-primary/35">
+        <Card ref={previewCardRef} className="border-primary/35">
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle className="flex items-center gap-2 text-base">
@@ -2057,14 +3179,31 @@ export function AiAnalysisWorkspace({
             </div>
 
             <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
-              <Badge variant="outline">手机号 {preview.redaction_stats.phones_redacted}</Badge>
-              <Badge variant="outline">邮箱 {preview.redaction_stats.emails_redacted}</Badge>
-              <Badge variant="outline">身份证 {preview.redaction_stats.id_cards_redacted}</Badge>
-              <Badge variant="outline">银行卡 {preview.redaction_stats.bank_cards_redacted}</Badge>
-              <Badge variant="outline">wxid {preview.redaction_stats.wxids_redacted}</Badge>
-              <Badge variant="outline">URL {preview.redaction_stats.urls_redacted}</Badge>
-              <Badge variant="outline">昵称匿名 {preview.redaction_stats.names_anonymized}</Badge>
-              <Badge variant="outline">自定义词 {preview.redaction_stats.custom_keywords_redacted}</Badge>
+              {(
+                [
+                  { label: "手机号", count: preview.redaction_stats.phones_redacted },
+                  { label: "邮箱", count: preview.redaction_stats.emails_redacted },
+                  { label: "身份证", count: preview.redaction_stats.id_cards_redacted },
+                  { label: "银行卡", count: preview.redaction_stats.bank_cards_redacted },
+                  { label: "wxid", count: preview.redaction_stats.wxids_redacted },
+                  { label: "URL", count: preview.redaction_stats.urls_redacted },
+                  { label: "昵称匿名", count: preview.redaction_stats.names_anonymized },
+                  { label: "自定义词", count: preview.redaction_stats.custom_keywords_redacted },
+                ] as const
+              ).map((stat) => (
+                <Badge
+                  key={stat.label}
+                  variant={stat.count > 0 ? "secondary" : "outline"}
+                  className={cn(
+                    "tabular-nums",
+                    stat.count > 0
+                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "opacity-55",
+                  )}
+                >
+                  {stat.label} {stat.count}
+                </Badge>
+              ))}
             </div>
 
             <div className="space-y-1">

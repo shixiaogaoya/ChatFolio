@@ -349,12 +349,14 @@ impl AccountDb {
             let col_ts = schema.find_column(&["last_timestamp", "sort_timestamp", "create_time"]);
             let col_sender_name = schema.find_column(&["last_sender_display_name", "title"]);
             let col_preview = schema.find_column(&["summary", "digest"]);
+            let col_unread = schema.find_column(&["unread_count", "un_read_count"]);
 
             let ts_expr = col_ts.map_or_else(|| "0".to_owned(), quote_ident);
             let name_expr = col_sender_name.map_or_else(|| "''".to_owned(), quote_ident);
             let preview_expr = col_preview.map_or_else(|| "NULL".to_owned(), quote_ident);
+            let unread_expr = col_unread.map_or_else(|| "0".to_owned(), quote_ident);
             let sql = format!(
-                "SELECT {}, {ts_expr}, {name_expr}, {preview_expr} FROM {}",
+                "SELECT {}, {ts_expr}, {name_expr}, {preview_expr}, {unread_expr} FROM {}",
                 quote_ident(col_user),
                 quote_ident(&schema.name)
             );
@@ -367,11 +369,14 @@ impl AccountDb {
                 let last_message_preview = value_ref_to_string(row.get_ref(3)?)
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
+                let unread_count = value_ref_to_i64(row.get_ref(4)?)
+                    .map_or(0, |v| if v <= 0 { 0 } else { u32::try_from(v).unwrap_or(u32::MAX) });
                 Ok((
                     session_id,
                     last_timestamp,
                     fallback_name,
                     last_message_preview,
+                    unread_count,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -379,10 +384,10 @@ impl AccountDb {
 
         let has_subscription_child = raw_rows
             .iter()
-            .any(|(sid, _, _, _)| self.biz_types.get(sid) == Some(&0));
+            .any(|(sid, _, _, _, _)| self.biz_types.get(sid) == Some(&0));
 
         let mut sessions = Vec::with_capacity(raw_rows.len());
-        for (session_id, last_timestamp, fallback_name, last_message_preview) in raw_rows {
+        for (session_id, last_timestamp, fallback_name, last_message_preview, unread_count) in raw_rows {
             if session_id.is_empty()
                 || session_id.starts_with("@placeholder_")
                 || session_id.eq_ignore_ascii_case("brandservicesessionholder")
@@ -420,6 +425,7 @@ impl AccountDb {
                 last_message_preview,
                 is_folded,
                 session_kind,
+                unread_count,
             });
         }
 

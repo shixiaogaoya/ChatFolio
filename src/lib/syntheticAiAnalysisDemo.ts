@@ -177,6 +177,8 @@ function buildDemoSystemPrompt(
   const base =
     "你是严谨、客观的中文微信聊天记录分析助手。所有消息已做隐私脱敏，请仅基于给定对话内容回答，不得编造未出现的事实，用清晰的中文分点呈现。";
   switch (task) {
+    case "comprehensive_analysis":
+      return `${base}\n任务：请全面分析这段对话，依次输出关系摘要、话题聚类、待办提取与情绪趋势四个部分。`;
     case "relationship_summary":
       return `${base}\n任务：梳理双方关系定位、沟通风格、核心互动阶段与彼此关注焦点。`;
     case "topic_clustering":
@@ -451,6 +453,8 @@ export async function runSyntheticAiAnalysis(
     const sessions = listSyntheticExportAccountSessions("wxid_synthetic_demo_01");
     const sampleTitle = sessions[0]?.title ?? "合成联系人会话";
     const taskAnswer: Record<AiAnalysisTaskKind, string> = {
+      comprehensive_analysis:
+        `【合成演示结果 - 全面分析】\n基于已脱敏的 ${sampleTitle} 对话窗口：\n\n1. 关系摘要\n- 双方偏高频工作与项目协作搭档，沟通直白且节奏紧凑。\n\n2. 话题聚类\n- 方案文档确认与次日评审时间对齐；联系方式均已脱敏为 [微信号]、[邮箱] 与 [手机号]。\n\n3. 待办提取\n- 明日上午 10:00 确认并评审最新离线方案文档。\n- 核对脱敏预览输出并完成本地档案保存。\n\n4. 情绪趋势\n- 整体对话平稳务实、协作配合度高，结尾呈现明确共识与积极推进状态。`,
       relationship_summary:
         `【合成演示结果 - 关系摘要】\n基于已脱敏的 ${sampleTitle} 对话窗口分析：\n1. 双方关系定位：偏向高频工作与项目协作搭档，信息同步节奏紧凑。\n2. 互动风格：提问直白、响应及时，重要事项通过短连发消息补充细节。\n3. 隐私边界确认：发送样本中的所有手机号、邮箱与微信号均已替换为标准脱敏占位符。`,
       topic_clustering:

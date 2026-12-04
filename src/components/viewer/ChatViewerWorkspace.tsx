@@ -1,12 +1,7 @@
 import {
   AlertCircle,
-  AlertTriangle,
-  ArrowUpRight,
-  BellRing,
   KeyRound,
   Loader2,
-  Pause,
-  Play,
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
@@ -32,9 +27,9 @@ import {
   buildVoiceSaveFileName,
   collectSessionLightboxItems,
   findNextVoiceMessage,
-  formatSessionTime,
   getMessageLightboxId,
   getViewerMessageKey,
+  reconcileUnreadSessionIds,
   type ViewerMediaLoader,
   type VoicePlaybackRate,
   type VoicePlaybackState,
@@ -43,16 +38,12 @@ import {
   type AppError,
   BlobUrlPool,
   getContactAvatar,
-  getLiveSyncStatus,
   getSessionMessages,
   getSessionMessagesAround,
   getViewerAccountContext,
-  isDesktopHost,
   listViewerSessions,
-  type LiveSyncStatusDto,
   type LiveSyncUpdatedEventDto,
   MediaLoadQueue,
-  onLiveSyncStatus,
   onLiveSyncUpdated,
   parseAppError,
   readCachedMedia,
@@ -60,14 +51,11 @@ import {
   resolveViewerImage,
   resolveViewerVoice,
   saveCachedMediaAs,
-  setLiveSyncEnabled,
-  simulateSyntheticLiveMessage,
   type TimelineCursor,
   type ViewerAccountContextDto,
   type ViewerMessageDto,
   type ViewerSessionDto,
 } from "@/lib/tauri";
-import { cn } from "@/lib/utils";
 
 export interface ChatJumpTarget {
   sessionId: string;
@@ -80,7 +68,6 @@ export interface ChatJumpTarget {
 export interface ChatViewerWorkspaceProps {
   activeAccountId: string | null;
   onNavigateToWizard: () => void;
-  onNavigateToSync?: () => void;
   jumpTarget?: ChatJumpTarget | null;
   onJumpTargetConsumed?: () => void;
   refreshNonce?: number;
@@ -142,12 +129,10 @@ const INITIAL_VOICE_STATE: VoicePlaybackState = {
 export function ChatViewerWorkspace({
   activeAccountId,
   onNavigateToWizard,
-  onNavigateToSync,
   jumpTarget = null,
   onJumpTargetConsumed,
   refreshNonce,
 }: ChatViewerWorkspaceProps) {
-  const desktopHost = isDesktopHost();
   const avatarPool = useMemo(() => new BlobUrlPool(256), []);
   const messageMediaPool = useMemo(() => new BlobUrlPool(160), []);
   const mediaQueue = useMemo(() => new MediaLoadQueue(4), []);
@@ -197,11 +182,6 @@ export function ChatViewerWorkspace({
     () => new Set(),
   );
 
-  const [liveSyncStatus, setLiveSyncStatus] =
-    useState<LiveSyncStatusDto | null>(null);
-  const [isTogglingLiveSync, setIsTogglingLiveSync] = useState(false);
-  const [isSimulatingLiveMsg, setIsSimulatingLiveMsg] = useState(false);
-  const [liveActionNotice, setLiveActionNotice] = useState<string | null>(null);
   const [anchorNewMessageCount, setAnchorNewMessageCount] = useState(0);
   const [liveArrivedKeys, setLiveArrivedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -395,28 +375,32 @@ export function ChatViewerWorkspace({
       }
       setAccountContext(ctx);
       setSessionsLoading(true);
+      const prevSessionsSnapshot = sessionsRef.current;
       const list = await listViewerSessions(null);
       if (capturedAccGen !== accountGenRef.current) {
         return;
       }
       setSessions(list);
-      setSelectedSessionId((prev) => {
-        const pendingJump = pendingJumpTargetRef.current;
-        if (pendingJump && pendingJump.nonce !== consumedJumpNonceRef.current) {
-          return pendingJump.sessionId;
-        }
-        if (prev && list.some((item) => item.session_id === prev)) {
-          return prev;
-        }
-        const preferredTop = list.find(
-          (item) =>
-            !item.is_folded &&
-            item.session_kind !== "folded_group" &&
-            item.session_kind !== "service_account" &&
-            item.session_kind !== "subscription_account",
-        );
-        return (preferredTop ?? list[0])?.session_id ?? null;
-      });
+      const pendingJump = pendingJumpTargetRef.current;
+      const nextSelectedId =
+        pendingJump && pendingJump.nonce !== consumedJumpNonceRef.current
+          ? pendingJump.sessionId
+          : selectedSessionIdRef.current &&
+              list.some(
+                (item) => item.session_id === selectedSessionIdRef.current,
+              )
+            ? selectedSessionIdRef.current
+            : null;
+      setSelectedSessionId(nextSelectedId);
+      setUnreadSessionIds((prev) =>
+        reconcileUnreadSessionIds({
+          prevUnread: prev,
+          prevSessions: prevSessionsSnapshot,
+          nextSessions: list,
+          activeSessionId: nextSelectedId,
+          isLiveUpdate: false,
+        }),
+      );
     } catch (err) {
       if (capturedAccGen !== accountGenRef.current) {
         return;
@@ -458,7 +442,6 @@ export function ChatViewerWorkspace({
     setLiveArrivedKeys(new Set());
     voiceAutoRetriedKeysRef.current.clear();
     pendingLiveEventRef.current = null;
-    setLiveActionNotice(null);
     setMessages([]);
     nextCursorRef.current = null;
     setHasMore(false);
@@ -502,7 +485,6 @@ export function ChatViewerWorkspace({
     setLiveArrivedKeys(new Set());
     voiceAutoRetriedKeysRef.current.clear();
     pendingLiveEventRef.current = null;
-    setLiveActionNotice(null);
     stopAndCleanupVoice();
     setDetailModal(null);
     setActiveLightboxId(null);
@@ -516,29 +498,6 @@ export function ChatViewerWorkspace({
     messageMediaPool,
     stopAndCleanupVoice,
   ]);
-
-  const loadLiveSyncStatus = useCallback(async () => {
-    const capturedAccGen = accountGenRef.current;
-    if (!activeAccountId) {
-      setLiveSyncStatus(null);
-      return;
-    }
-    try {
-      const status = await getLiveSyncStatus();
-      if (capturedAccGen !== accountGenRef.current) {
-        return;
-      }
-      if (!status.account_id || status.account_id === activeAccountId) {
-        setLiveSyncStatus(status);
-      }
-    } catch {
-      // 仅保留顶部现有状态胶囊展示，不打断浏览主流程
-    }
-  }, [activeAccountId]);
-
-  useEffect(() => {
-    void loadLiveSyncStatus();
-  }, [loadLiveSyncStatus, refreshNonce]);
 
   const processLiveSyncUpdated = useCallback(
     async (initialEvent: LiveSyncUpdatedEventDto) => {
@@ -605,40 +564,19 @@ export function ChatViewerWorkspace({
           }
 
           if (nextSessions) {
-            const prevMap = new Map(
-              prevSessionsSnapshot.map((item) => [item.session_id, item]),
-            );
             const activeSessionIdNow = selectedSessionIdRef.current;
-            const newlyUnread: string[] = [];
-
-            for (const item of nextSessions) {
-              if (item.session_id === activeSessionIdNow) {
-                continue;
-              }
-              const old = prevMap.get(item.session_id);
-              const changed = !old
-                ? event.session_changed || event.message_changed
-                : item.last_timestamp > old.last_timestamp ||
-                  item.last_message_preview !== old.last_message_preview;
-              if (changed) {
-                newlyUnread.push(item.session_id);
-              }
-            }
-
             setSessions(nextSessions);
-            if (newlyUnread.length > 0) {
-              setUnreadSessionIds((prev) => {
-                const next = new Set(prev);
-                let mutated = false;
-                for (const id of newlyUnread) {
-                  if (!next.has(id)) {
-                    next.add(id);
-                    mutated = true;
-                  }
-                }
-                return mutated ? next : prev;
-              });
-            }
+            setUnreadSessionIds((prev) =>
+              reconcileUnreadSessionIds({
+                prevUnread: prev,
+                prevSessions: prevSessionsSnapshot,
+                nextSessions,
+                activeSessionId: activeSessionIdNow,
+                isLiveUpdate: true,
+                allowNewSessionMark:
+                  event.session_changed || event.message_changed,
+              }),
+            );
           }
 
           const currentSessionId = selectedSessionIdRef.current;
@@ -790,28 +728,7 @@ export function ChatViewerWorkspace({
 
   useEffect(() => {
     let active = true;
-    let unlistenStatus: (() => void) | null = null;
     let unlistenUpdated: (() => void) | null = null;
-
-    void onLiveSyncStatus((status) => {
-      if (!active) {
-        return;
-      }
-      if (
-        activeAccountId &&
-        status.account_id &&
-        status.account_id !== activeAccountId
-      ) {
-        return;
-      }
-      setLiveSyncStatus(status);
-    }).then((fn) => {
-      if (!active) {
-        fn();
-      } else {
-        unlistenStatus = fn;
-      }
-    });
 
     void onLiveSyncUpdated((event) => {
       if (!active) {
@@ -831,7 +748,6 @@ export function ChatViewerWorkspace({
 
     return () => {
       active = false;
-      unlistenStatus?.();
       unlistenUpdated?.();
     };
   }, [activeAccountId, processLiveSyncUpdated]);
@@ -1035,6 +951,10 @@ export function ChatViewerWorkspace({
       setHighlightedAnchor(null);
       setAnchorNotFoundNotice(false);
       setMessagesError(null);
+      setIsLoadingInitialMessages(false);
+      setIsLoadingOlderMessages(false);
+      setIsLoadingNewerMessages(false);
+      setAnchorNewMessageCount(0);
       return;
     }
     skipInitialLoadSessionRef.current = null;
@@ -1199,11 +1119,21 @@ export function ChatViewerWorkspace({
     setSessionsLoading(true);
     setBusyBannerError(null);
     try {
+      const prevSessionsSnapshot = sessionsRef.current;
       const list = await listViewerSessions(null);
       if (capturedAccGen !== accountGenRef.current) {
         return;
       }
       setSessions(list);
+      setUnreadSessionIds((prev) =>
+        reconcileUnreadSessionIds({
+          prevUnread: prev,
+          prevSessions: prevSessionsSnapshot,
+          nextSessions: list,
+          activeSessionId: selectedSessionIdRef.current,
+          isLiveUpdate: false,
+        }),
+      );
     } catch (err) {
       if (capturedAccGen !== accountGenRef.current) {
         return;
@@ -1791,50 +1721,6 @@ export function ChatViewerWorkspace({
     [resolveVoiceMediaCached],
   );
 
-  const handleToggleLiveSyncInViewer = useCallback(async () => {
-    if (!activeAccountId || !liveSyncStatus || isTogglingLiveSync) {
-      return;
-    }
-    const capturedAccGen = accountGenRef.current;
-    setIsTogglingLiveSync(true);
-    setLiveActionNotice(null);
-    try {
-      const updated = await setLiveSyncEnabled(!liveSyncStatus.enabled);
-      if (capturedAccGen !== accountGenRef.current) {
-        return;
-      }
-      setLiveSyncStatus(updated);
-    } catch (err) {
-      if (capturedAccGen === accountGenRef.current) {
-        setLiveActionNotice(parseAppError(err).message);
-      }
-    } finally {
-      if (capturedAccGen === accountGenRef.current) {
-        setIsTogglingLiveSync(false);
-      }
-    }
-  }, [activeAccountId, isTogglingLiveSync, liveSyncStatus]);
-
-  const handleSimulateLiveMessageInViewer = useCallback(async () => {
-    if (desktopHost || isSimulatingLiveMsg) {
-      return;
-    }
-    const capturedAccGen = accountGenRef.current;
-    setIsSimulatingLiveMsg(true);
-    setLiveActionNotice(null);
-    try {
-      await simulateSyntheticLiveMessage(selectedSessionId);
-    } catch (err) {
-      if (capturedAccGen === accountGenRef.current) {
-        setLiveActionNotice(parseAppError(err).message);
-      }
-    } finally {
-      if (capturedAccGen === accountGenRef.current) {
-        setIsSimulatingLiveMsg(false);
-      }
-    }
-  }, [desktopHost, isSimulatingLiveMsg, selectedSessionId]);
-
   const selectedSession = useMemo(() => {
     const found = sessions.find((item) => item.session_id === selectedSessionId);
     if (found) {
@@ -1985,156 +1871,6 @@ export function ChatViewerWorkspace({
 
   return (
     <div className="flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden">
-      {/* 聊天页顶栏实时同步状态胶囊条 */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-card/35 px-4 py-1.5 font-sans text-xs tabular-nums">
-        <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
-          <span className="truncate">
-            {liveActionNotice
-              ? liveActionNotice
-              : liveSyncStatus?.last_synced_unix
-                ? `最近同步 ${formatSessionTime(liveSyncStatus.last_synced_unix)}`
-                : "只读实时同步已接入"}
-          </span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          {!desktopHost && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={
-                isSimulatingLiveMsg || liveSyncStatus?.enabled === false
-              }
-              onClick={() => void handleSimulateLiveMessageInViewer()}
-              className="h-7 gap-1.5 rounded-full px-2.5 font-sans text-[11px]"
-              title={
-                liveSyncStatus?.enabled === false
-                  ? "请先恢复实时同步后再模拟收到新消息"
-                  : "使用 wxid_synthetic_* 样本向当前会话模拟发送一条新消息"
-              }
-            >
-              {isSimulatingLiveMsg ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <BellRing className="h-3 w-3" />
-              )}
-              <span>模拟收到新消息</span>
-            </Button>
-          )}
-
-          {(() => {
-            const state = liveSyncStatus?.state ?? null;
-            const isAlertState =
-              state === "needs_rescan" ||
-              state === "error" ||
-              state === "source_unavailable" ||
-              state === "unsupported_source";
-
-            const pillLabel = !liveSyncStatus
-              ? "同步状态检测中"
-              : state === "watching"
-                ? "实时监听中"
-                : state === "syncing"
-                  ? "正在同步..."
-                  : state === "paused"
-                    ? "实时同步已暂停"
-                    : state === "needs_rescan"
-                      ? "需重扫分片密钥"
-                      : state === "source_unavailable"
-                        ? "源目录不可用"
-                        : state === "unsupported_source"
-                          ? "不支持自动监听"
-                          : "实时同步异常";
-
-            const pillToneClass =
-              state === "watching"
-                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                : state === "syncing"
-                  ? "border-primary/40 bg-primary/10 text-primary"
-                  : state === "needs_rescan" || state === "source_unavailable"
-                    ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
-                    : state === "error"
-                      ? "border-destructive/40 bg-destructive/10 text-destructive"
-                      : "border-border bg-muted/60 text-muted-foreground";
-
-            return (
-              <div className="inline-flex items-center gap-1.5">
-                {isAlertState && onNavigateToSync ? (
-                  <button
-                    type="button"
-                    onClick={onNavigateToSync}
-                    className={cn(
-                      "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 font-sans text-[11px] font-medium tabular-nums transition-opacity hover:opacity-85",
-                      pillToneClass,
-                    )}
-                    title={
-                      liveSyncStatus?.status_message ||
-                      "点击前往「同步管理」查看详情并处理"
-                    }
-                  >
-                    <AlertTriangle className="h-3 w-3 shrink-0" />
-                    <span>{pillLabel}</span>
-                    <ArrowUpRight className="h-3 w-3 shrink-0 opacity-80" />
-                  </button>
-                ) : (
-                  <span
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 font-sans text-[11px] font-medium tabular-nums",
-                      pillToneClass,
-                    )}
-                    title={liveSyncStatus?.status_message}
-                  >
-                    {state === "syncing" ? (
-                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                    ) : (
-                      <span
-                        className={cn(
-                          "h-2 w-2 shrink-0 rounded-full",
-                          state === "watching"
-                            ? "bg-emerald-500"
-                            : state === "paused"
-                              ? "bg-muted-foreground/55"
-                              : "bg-current",
-                        )}
-                      />
-                    )}
-                    <span>{pillLabel}</span>
-                  </span>
-                )}
-
-                {liveSyncStatus &&
-                  state !== "unsupported_source" &&
-                  state !== "source_unavailable" && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={isTogglingLiveSync}
-                      onClick={() => void handleToggleLiveSyncInViewer()}
-                      className="h-7 gap-1 rounded-full border px-2.5 font-sans text-[11px] tabular-nums"
-                      title={
-                        liveSyncStatus.enabled
-                          ? "一键暂停实时同步"
-                          : "一键恢复实时同步"
-                      }
-                    >
-                      {isTogglingLiveSync ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : liveSyncStatus.enabled ? (
-                        <Pause className="h-3 w-3" />
-                      ) : (
-                        <Play className="h-3 w-3" />
-                      )}
-                      <span>{liveSyncStatus.enabled ? "暂停" : "恢复"}</span>
-                    </Button>
-                  )}
-              </div>
-            );
-          })()}
-        </div>
-      </div>
-
       {busyBannerError && (
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
           <div className="flex items-center gap-2 min-w-0">
@@ -2171,7 +1907,7 @@ export function ChatViewerWorkspace({
           accountGeneration={accountGeneration}
           onSearchChange={setSearchQuery}
           onSelectSession={(id) => {
-            setSelectedSessionId(id);
+            setSelectedSessionId((prev) => (prev === id ? null : id));
             setUnreadSessionIds((prev) => {
               if (!prev.has(id)) {
                 return prev;

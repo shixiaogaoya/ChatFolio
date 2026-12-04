@@ -14,6 +14,7 @@ pub mod setup;
 pub mod sync;
 pub mod updater;
 pub mod viewer;
+mod win32_titlebar;
 
 /// 启动 `ChatFolio` Tauri 桌面应用并注册 IPC 命令。
 #[allow(clippy::too_many_lines)]
@@ -42,6 +43,16 @@ pub fn run() {
         .manage(updater::UpdaterState::default())
         .manage(ai_analysis::AiAnalysisState::default())
         .setup(move |app| {
+            if let Some(main_win) = app.get_webview_window("main") {
+                let cfg = config::load_global_config().unwrap_or_default();
+                let resolved_dark = win32_titlebar::resolve_initial_dark(&main_win, cfg.theme);
+                win32_titlebar::apply_window_titlebar_theme(
+                    &main_win,
+                    cfg.theme,
+                    cfg.theme_preset,
+                    resolved_dark,
+                );
+            }
             setup_live_sync.start_with_app(app.handle().clone(), setup_viewer, setup_fts);
             Ok(())
         })
@@ -115,6 +126,7 @@ pub fn run() {
             commands::cancel_ai_analysis,
             commands::get_ai_model_catalog,
             commands::refresh_ai_model_catalog,
+            commands::sync_window_theme,
         ]);
 
     match builder.build(tauri::generate_context!()) {

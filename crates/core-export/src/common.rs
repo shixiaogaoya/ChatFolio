@@ -240,6 +240,7 @@ pub(crate) fn collect_target_sessions(
             last_message_preview: None,
             is_folded,
             session_kind,
+            unread_count: 0,
         });
     }
 
