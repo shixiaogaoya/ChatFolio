@@ -6,7 +6,13 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -32,6 +38,7 @@ import type {
 import { cn } from "@/lib/utils";
 
 export interface SessionListPaneProps {
+  isActive?: boolean;
   sessions: ViewerSessionDto[];
   selectedSessionId: string | null;
   unreadSessionIds?: Set<string>;
@@ -293,6 +300,7 @@ function FolderGroupRow({
 }
 
 export function SessionListPane({
+  isActive = true,
   sessions,
   selectedSessionId,
   unreadSessionIds,
@@ -308,6 +316,8 @@ export function SessionListPane({
   onAccountBusy,
 }: SessionListPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const wasActiveRef = useRef(isActive);
   const [activeFolder, setActiveFolder] = useState<FolderKind | null>(null);
 
   const { foldedSessions, serviceSessions, subscriptionSessions, topSessions } =
@@ -452,6 +462,26 @@ export function SessionListPane({
     overscan: 8,
   });
 
+  useLayoutEffect(() => {
+    const justActivated = !wasActiveRef.current && isActive;
+    wasActiveRef.current = isActive;
+    if (!justActivated) {
+      return;
+    }
+    const targetTop = savedScrollTopRef.current;
+    virtualizer.measure();
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = targetTop;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      virtualizer.measure();
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = targetTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isActive, virtualizer]);
+
   const headerCount = trimmedQuery
     ? `${displayEntries.length} / ${sessions.length}`
     : activeFolder
@@ -524,7 +554,16 @@ export function SessionListPane({
         </div>
       </div>
 
-      <div ref={scrollRef} className="flex-1 overflow-y-auto min-h-0">
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (isActive && el && el.clientHeight > 0) {
+            savedScrollTopRef.current = el.scrollTop;
+          }
+        }}
+        className="flex-1 overflow-y-auto min-h-0"
+      >
         {displayEntries.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center text-xs text-muted-foreground">
             {isLoading ? (

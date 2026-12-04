@@ -28,8 +28,8 @@
 - **THEN** 合法目录产出含语义 HTML 标签与已转义安全文本的自包含报告且不含可执行脚本，受保护目录写入被 `EXPORT_CONFLICT` 拦截
 
 ### Requirement: 前端 AI 对话分析工作台与纯离线合成演示
-前端 MUST 新增 `AiAnalysisWorkspace.tsx` 并接入 `App.tsx` 主导航，默认展示禁用保护开关与出网边界提示，支持 Ollama / LM Studio 与 BYOK 端点配置、折叠/展开态清晰可见的连通性测试反馈、默认「全面分析」与「自定义」子菜单、默认「保留昵称与链接」隐私脱敏与自定义关键词、非聊天群过滤开关，以及两阶段预览确认发送；`!isDesktopHost()` 模式下 MUST 通过 `syntheticAiAnalysisDemo.ts` 仅基于 `wxid_synthetic_*` 样本零网络模拟完整流程。
+前端 MUST 新增 `AiAnalysisWorkspace.tsx` 并接入 `App.tsx` 常驻保活主导航（切页不卸载且不中断进行中的分析），默认展示禁用保护开关与出网边界提示，支持 Ollama / LM Studio 与 BYOK 端点配置、折叠/展开态清晰可见的连通性测试反馈、默认「全面分析」与「自定义」子菜单、默认「保留昵称与链接」隐私脱敏与自定义关键词、非聊天群过滤开关，以及一键发起分析（自动串联本地脱敏校验与分析请求，不再展示强制预览确认步骤）；`!isDesktopHost()` 模式下 MUST 通过 `syntheticAiAnalysisDemo.ts` 仅基于 `wxid_synthetic_*` 样本零网络模拟完整流程。
 
-#### Scenario: 在浏览器合成模式与桌面模式下完成两阶段 AI 对话分析流程
-- **WHEN** 在 `AiAnalysisWorkspace` 中启用开关、配置 Ollama 或 BYOK 端点、选择分析任务并依次执行“生成脱敏预览”和勾选确认后的“确认发送”
-- **THEN** 未勾选确认前发送按钮保持禁用且不触发请求；预览区清晰展示脱敏命中计数、估算 Token 与待发样本正文，确认后安全以纯文本/结构化卡片展示分析结果且浏览器预览模式仅使用 `wxid_synthetic_*` 数据
+#### Scenario: 在浏览器合成模式与桌面模式下完成一键 AI 对话分析与切页持久化
+- **WHEN** 在 `AiAnalysisWorkspace` 中启用开关、配置 Ollama 或 BYOK 端点、选择分析任务并点击「开始分析」，随后立即切换至其他功能页并在分析完成后切回
+- **THEN** 未开启总开关时给出禁用提示并拦截请求；点击后自动串联本地非聊天群过滤、隐私脱敏与模型分析，切页期间任务在后台持续完成且侧边栏显示忙碌状态，切回后完整保留并渲染分析报告与离线 HTML 导出结果

@@ -74,6 +74,8 @@ import { cn } from "@/lib/utils";
 
 export interface SyncManagerWorkspaceProps {
   activeAccountId: string | null;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   onNavigateToWizard: () => void;
   onNavigateToSearch: () => void;
   onNavigateToChat: () => void;
@@ -164,6 +166,8 @@ function getStageOrder(stage: SyncProgressStage): number {
 
 export function SyncManagerWorkspace({
   activeAccountId,
+  isActive = true,
+  onBusyChange,
   onNavigateToWizard,
   onNavigateToSearch: _onNavigateToSearch,
   onNavigateToChat: _onNavigateToChat,
@@ -337,6 +341,19 @@ export function SyncManagerWorkspace({
     void loadOverview();
     void loadLiveSyncStatus();
   }, [activeAccountId, loadOverview, loadLiveSyncStatus]);
+
+  useEffect(() => {
+    if (!isActive) {
+      hideTooltip();
+      setShowCleanMenu(false);
+    }
+  }, [hideTooltip, isActive]);
+
+  useEffect(() => {
+    onBusyChange?.(
+      isSyncing || isFtsSyncing || isCleaning || isTriggeringLiveSync,
+    );
+  }, [isCleaning, isFtsSyncing, isSyncing, isTriggeringLiveSync, onBusyChange]);
 
   useEffect(() => {
     let active = true;

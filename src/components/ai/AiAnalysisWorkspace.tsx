@@ -10,7 +10,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  Eye,
   FileText,
   FolderOpen,
   HelpCircle,
@@ -107,6 +106,8 @@ import { cn } from "@/lib/utils";
 export interface AiAnalysisWorkspaceProps {
   activeAccountId: string | null;
   refreshNonce?: number;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   onNavigateToWizard: () => void;
 }
 
@@ -371,9 +372,13 @@ const REDACTION_FIELDS: {
   { key: "anonymize_names", label: "昵称匿名化" },
 ];
 
+type AnalysisRunPhase = "idle" | "saving" | "preparing" | "requesting";
+
 export function AiAnalysisWorkspace({
   activeAccountId,
   refreshNonce = 0,
+  isActive = true,
+  onBusyChange,
   onNavigateToWizard,
 }: AiAnalysisWorkspaceProps) {
   const desktopHost = isDesktopHost();
@@ -414,8 +419,12 @@ export function AiAnalysisWorkspace({
   const configExpandInitializedRef = useRef(false);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const sessionPickerRef = useRef<HTMLDivElement | null>(null);
-  const previewCardRef = useRef<HTMLDivElement | null>(null);
+  const resultCardRef = useRef<HTMLDivElement | null>(null);
   const autoRefreshAttemptedRef = useRef(false);
+  const configLoadedOnceRef = useRef(false);
+  const prevRefreshNonceRef = useRef(refreshNonce);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
 
   const [accounts, setAccounts] = useState<ExportableAccountDto[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("");
@@ -445,14 +454,16 @@ export function AiAnalysisWorkspace({
   const [redaction, setRedaction] = useState<PrivacyRedactionConfig>(DEFAULT_REDACTION);
   const [customKeywordsText, setCustomKeywordsText] = useState("");
 
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [preview, setPreview] = useState<AiAnalysisPreviewDto | null>(null);
-  const [previewConfirmed, setPreviewConfirmed] = useState(false);
-  const [previewError, setPreviewError] = useState<AppError | null>(null);
-
-  const [running, setRunning] = useState(false);
+  const [runPhase, setRunPhase] = useState<AnalysisRunPhase>("idle");
+  const running = runPhase !== "idle";
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const runPhaseRef = useRef<AnalysisRunPhase>(runPhase);
+  runPhaseRef.current = runPhase;
+  const cancelRequestedRef = useRef(false);
   const [cancelling, setCancelling] = useState(false);
   const [result, setResult] = useState<AiAnalysisResultDto | null>(null);
+  const [lastAnalysisMeta, setLastAnalysisMeta] = useState<AiAnalysisPreviewDto | null>(null);
   const [runError, setRunError] = useState<AppError | null>(null);
   const [copiedResult, setCopiedResult] = useState(false);
   const [resultViewMode, setResultViewMode] = useState<"rendered" | "raw">("rendered");
@@ -472,16 +483,65 @@ export function AiAnalysisWorkspace({
     exported: null,
     error: null,
   });
-  const previewReqSeqRef = useRef(0);
   const lastActivePropRef = useRef<string | null>(activeAccountId);
+
+  useEffect(() => {
+    if (!isActive) {
+      setModelDropdownOpen(false);
+      setSessionPickerOpen(false);
+      setSmartHelpOpen(false);
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    onBusyChange?.(running || htmlExportState.exporting);
+  }, [htmlExportState.exporting, onBusyChange, running]);
+
+  const applyAccountSelection = useCallback(
+    (accList: ExportableAccountDto[]) => {
+      setAccounts(accList);
+      const activePropChanged = lastActivePropRef.current !== activeAccountId;
+      lastActivePropRef.current = activeAccountId;
+      const readyList = accList.filter((a) => a.has_decrypted_db);
+      const preferredReady =
+        readyList.find((a) => a.account_id === activeAccountId) ??
+        readyList.find((a) => a.is_active) ??
+        readyList[0];
+
+      setSelectedAccountId((prev) => {
+        const prevValid = Boolean(prev && readyList.some((a) => a.account_id === prev));
+        if (activePropChanged && preferredReady && !runningRef.current) {
+          if (prev !== preferredReady.account_id) {
+            setSelectedSessionIds([]);
+            setSessionPickerOpen(false);
+            setSessionFilterQuery("");
+            setRunError(null);
+          }
+          return preferredReady.account_id;
+        }
+        if (prevValid) {
+          return prev;
+        }
+        return preferredReady ? preferredReady.account_id : "";
+      });
+    },
+    [activeAccountId],
+  );
 
   const loadInitialState = useCallback(async () => {
     try {
+      if (configLoadedOnceRef.current) {
+        const accList = await listExportableAccounts();
+        applyAccountSelection(accList);
+        return;
+      }
+
       const [cfg, accList, cat] = await Promise.all([
         getAiAnalysisConfig(),
         listExportableAccounts(),
         getAiModelCatalog(),
       ]);
+      configLoadedOnceRef.current = true;
       setConfig(cfg);
       setCatalog(cat);
       setEnabledDraft(cfg.enabled);
@@ -512,45 +572,29 @@ export function AiAnalysisWorkspace({
         temp: cfg.temperature_x100 !== initRec.recommendedTemperatureX100,
         timeout: cfg.timeout_secs !== initRec.recommendedTimeoutSecs,
       });
-      setAccounts(accList);
-
-      const activePropChanged = lastActivePropRef.current !== activeAccountId;
-      lastActivePropRef.current = activeAccountId;
-      const readyList = accList.filter((a) => a.has_decrypted_db);
-      const preferredReady =
-        readyList.find((a) => a.account_id === activeAccountId) ??
-        readyList.find((a) => a.is_active) ??
-        readyList[0];
-
-      setSelectedAccountId((prev) => {
-        const prevValid = Boolean(prev && readyList.some((a) => a.account_id === prev));
-        if (activePropChanged && preferredReady) {
-          if (prev !== preferredReady.account_id) {
-            setSelectedSessionIds([]);
-            setSessionPickerOpen(false);
-            setSessionFilterQuery("");
-            previewReqSeqRef.current += 1;
-            setPreview(null);
-            setPreviewConfirmed(false);
-            setPreviewError(null);
-            setRunError(null);
-            setResult(null);
-          }
-          return preferredReady.account_id;
-        }
-        if (prevValid) {
-          return prev;
-        }
-        return preferredReady ? preferredReady.account_id : "";
-      });
+      applyAccountSelection(accList);
     } catch (err) {
       setConfigError(parseAppError(err));
     }
-  }, [activeAccountId]);
+  }, [applyAccountSelection]);
 
   useEffect(() => {
     void loadInitialState();
-  }, [loadInitialState, refreshNonce]);
+  }, [loadInitialState]);
+
+  useEffect(() => {
+    if (prevRefreshNonceRef.current === refreshNonce) {
+      return;
+    }
+    prevRefreshNonceRef.current = refreshNonce;
+    void listExportableAccounts()
+      .then((accList) => {
+        applyAccountSelection(accList);
+      })
+      .catch(() => {
+        // 静默刷新账号失败不打断当前分析与编辑状态
+      });
+  }, [applyAccountSelection, refreshNonce]);
 
   useEffect(() => {
     if (!selectedAccountId) {
@@ -572,7 +616,7 @@ export function AiAnalysisWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [selectedAccountId]);
+  }, [refreshNonce, selectedAccountId]);
 
   useEffect(() => {
     if (!modelDropdownOpen) {
@@ -625,13 +669,7 @@ export function AiAnalysisWorkspace({
   }, [sessionPickerOpen]);
 
   const invalidatePreview = useCallback(() => {
-    previewReqSeqRef.current += 1;
-    setPreview(null);
-    setPreviewConfirmed(false);
-    setPreviewError(null);
     setRunError(null);
-    setResult(null);
-    setHtmlExportState({ exporting: false, exported: null, error: null });
   }, []);
 
   const currentRecommendation = useMemo(
@@ -1051,12 +1089,20 @@ export function AiAnalysisWorkspace({
     }
   };
 
-  const handlePreparePreview = async () => {
-    if (!selectedAccountId || previewLoading || running) {
+  const handleStartAnalysis = async () => {
+    if (!selectedAccountId || runningRef.current || togglingEnabled) {
+      return;
+    }
+    if (!enabledDraft) {
+      setRunError({
+        code: "AI_ANALYSIS_DISABLED",
+        message: "AI 对话分析功能默认关闭，请先开启顶部总开关后再发起分析。",
+        hint: "点击页面顶部右侧「启用 AI 对话分析」开关即可启用。",
+      });
       return;
     }
     if (startDate && !ISO_DATE_RE.test(startDate)) {
-      setPreviewError({
+      setRunError({
         code: "INVALID_ARGUMENT",
         message: `起始日期格式无效（${startDate}）。`,
         hint: "请输入完整 4 位年份日期（YYYY-MM-DD）。",
@@ -1064,7 +1110,7 @@ export function AiAnalysisWorkspace({
       return;
     }
     if (endDate && !ISO_DATE_RE.test(endDate)) {
-      setPreviewError({
+      setRunError({
         code: "INVALID_ARGUMENT",
         message: `结束日期格式无效（${endDate}）。`,
         hint: "请输入完整 4 位年份日期（YYYY-MM-DD）。",
@@ -1072,10 +1118,10 @@ export function AiAnalysisWorkspace({
       return;
     }
     if (startDate && endDate && startDate > endDate) {
-      setPreviewError({
+      setRunError({
         code: "INVALID_ARGUMENT",
         message: `起始日期 (${startDate}) 不能晚于结束日期 (${endDate})。`,
-        hint: "请调整日期筛选区间后再生成脱敏预览。",
+        hint: "请调整日期筛选区间后再发起分析。",
       });
       return;
     }
@@ -1085,13 +1131,14 @@ export function AiAnalysisWorkspace({
       (startMs !== null && !Number.isFinite(startMs)) ||
       (endMs !== null && !Number.isFinite(endMs))
     ) {
-      setPreviewError({
+      setRunError({
         code: "INVALID_ARGUMENT",
         message: "日期区间解析失败，请重新选择有效的起止日期。",
         hint: "请确认年份为 4 位数字且日期合法。",
       });
       return;
     }
+
     let resolvedTask: AiAnalysisTaskKind = "comprehensive_analysis";
     let resolvedCustomQuestion: string | null = null;
     if (taskMode === "custom") {
@@ -1100,10 +1147,10 @@ export function AiAnalysisWorkspace({
       );
       const trimmedQ = customQuestion.trim();
       if (selectedDims.length === 0 && !trimmedQ) {
-        setPreviewError({
+        setRunError({
           code: "INVALID_ARGUMENT",
           message: "在「自定义」模式下请至少勾选一个分析维度，或填写具体提问。",
-          hint: "勾选维度或输入问题后再生成脱敏预览。",
+          hint: "勾选维度或输入问题后再开始分析。",
         });
         return;
       }
@@ -1131,13 +1178,34 @@ export function AiAnalysisWorkspace({
       }
     }
 
-    const reqSeq = ++previewReqSeqRef.current;
-    setPreviewLoading(true);
-    setPreviewError(null);
+    cancelRequestedRef.current = false;
+    setCancelling(false);
     setRunError(null);
-    setPreviewConfirmed(false);
-    setResult(null);
+    setCopiedResult(false);
+
     try {
+      if (isConfigDirty) {
+        setRunPhase("saving");
+        const ok = await handleSaveConfig(false);
+        if (!ok) {
+          setRunError({
+            code: "AI_CONFIG_INVALID",
+            message: "模型端点配置保存失败，请检查上方端点与密钥配置。",
+            hint: "修正配置错误后可再次点击「保存并开始分析」。",
+          });
+          return;
+        }
+        if (cancelRequestedRef.current) {
+          setRunError({
+            code: "AI_ANALYSIS_CANCELLED",
+            message: "分析请求已在发送前取消。",
+            hint: "可随时重新点击「开始分析」。",
+          });
+          return;
+        }
+      }
+
+      setRunPhase("preparing");
       const startUnix = startMs !== null ? Math.floor(startMs / 1000) : null;
       const endUnix = endMs !== null ? Math.floor(endMs / 1000) : null;
       const options: AiCorpusOptions = {
@@ -1158,7 +1226,8 @@ export function AiAnalysisWorkspace({
                 custom_keywords: parseCustomKeywords(customKeywordsText),
               },
       };
-      const res = await prepareAiAnalysisPreview({
+
+      const prepared = await prepareAiAnalysisPreview({
         account_ids: [selectedAccountId],
         session_ids: selectedSessionIds.length > 0 ? selectedSessionIds : null,
         start_timestamp: startUnix,
@@ -1167,25 +1236,40 @@ export function AiAnalysisWorkspace({
         custom_question: resolvedCustomQuestion,
         options,
       });
-      if (reqSeq !== previewReqSeqRef.current) {
-        return;
-      }
-      setPreview(res);
-      requestAnimationFrame(() => {
-        previewCardRef.current?.scrollIntoView({
-          behavior: "smooth",
-          block: "nearest",
+
+      if (cancelRequestedRef.current) {
+        setRunError({
+          code: "AI_ANALYSIS_CANCELLED",
+          message: "分析请求已在本地脱敏阶段取消，未向模型发出数据。",
+          hint: "可随时重新点击「开始分析」。",
         });
-      });
-    } catch (err) {
-      if (reqSeq !== previewReqSeqRef.current) {
         return;
       }
-      setPreviewError(parseAppError(err));
-    } finally {
-      if (reqSeq === previewReqSeqRef.current) {
-        setPreviewLoading(false);
+
+      setRunPhase("requesting");
+      const res = await runAiAnalysis({
+        confirmed_preview_hash: prepared.preview_hash,
+      });
+      setResult(res);
+      setLastAnalysisMeta(prepared);
+      setResultViewMode("rendered");
+      setHtmlExportState({ exporting: false, exported: null, error: null });
+      if (autoExportHtml) {
+        void runHtmlAutoExport(res);
       }
+      if (isActiveRef.current) {
+        requestAnimationFrame(() => {
+          resultCardRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+          });
+        });
+      }
+    } catch (err) {
+      setRunError(parseAppError(err));
+    } finally {
+      setRunPhase("idle");
+      setCancelling(false);
     }
   };
 
@@ -1272,41 +1356,18 @@ export function AiAnalysisWorkspace({
     }
   };
 
-  const handleRunAnalysis = async () => {
-    if (!preview || !previewConfirmed || running) {
-      return;
-    }
-    setRunning(true);
-    setCancelling(false);
-    setRunError(null);
-    setCopiedResult(false);
-    setResultViewMode("rendered");
-    setHtmlExportState({ exporting: false, exported: null, error: null });
-    try {
-      const res = await runAiAnalysis({
-        confirmed_preview_hash: preview.preview_hash,
-      });
-      setResult(res);
-      if (autoExportHtml) {
-        void runHtmlAutoExport(res);
-      }
-    } catch (err) {
-      setRunError(parseAppError(err));
-    } finally {
-      setRunning(false);
-      setCancelling(false);
-    }
-  };
-
   const handleCancelAnalysis = async () => {
-    if (!running || cancelling) {
+    if (!runningRef.current || cancelling) {
       return;
     }
+    cancelRequestedRef.current = true;
     setCancelling(true);
-    try {
-      await cancelAiAnalysis();
-    } catch {
-      setCancelling(false);
+    if (runPhaseRef.current === "requesting") {
+      try {
+        await cancelAiAnalysis();
+      } catch {
+        setCancelling(false);
+      }
     }
   };
 
@@ -1449,12 +1510,16 @@ export function AiAnalysisWorkspace({
     invalidatePreview();
   };
 
-  const handleSaveAndPreview = async () => {
-    const ok = await handleSaveConfig(false);
-    if (ok) {
-      await handlePreparePreview();
-    }
-  };
+  const runPhaseLabel =
+    runPhase === "saving"
+      ? "正在保存配置..."
+      : runPhase === "preparing"
+        ? "本地脱敏整理中..."
+        : runPhase === "requesting"
+          ? "正在分析中..."
+          : isConfigDirty
+            ? "保存并开始分析"
+            : "开始分析";
   const formattedCatalogDate = useMemo(() => {
     if (!catalog?.updated_at_unix) {
       return null;
@@ -1510,7 +1575,7 @@ export function AiAnalysisWorkspace({
                 </span>
               </div>
               <div className="leading-relaxed text-muted-foreground">
-                核心数据层严格零联网；仅开启并点击「确认发送并开始分析」后，才会向已配置端点提交脱敏正文。
+                核心数据层严格零联网；仅开启并点击「开始分析」后，才会先在本地自动完成非聊天群过滤与隐私脱敏，再向已配置端点提交脱敏文本。
                 {!desktopHost && " 当前为浏览器演示模式，仅使用合成样本且不发起真实网络请求。"}
               </div>
             </div>
@@ -2488,7 +2553,7 @@ export function AiAnalysisWorkspace({
                 <span>2. 选择对话窗口、分析任务与脱敏规则</span>
               </CardTitle>
               <CardDescription>
-                纯本地零网络完成隐私脱敏与 Token 预算估算，确认无误后再提交给模型。
+                点击开始分析后将在本地自动完成非聊天群过滤与隐私脱敏，再提交给模型。
               </CardDescription>
             </div>
             {readyAccounts.length === 1 && selectedAccountMeta && (
@@ -2530,7 +2595,7 @@ export function AiAnalysisWorkspace({
                       ariaLabel="选择目标账号"
                       searchable={readyAccounts.length > 8}
                       value={selectedAccountId}
-                      disabled={running || previewLoading}
+                      disabled={running}
                       options={readyAccounts.map(
                         (acc): SelectOption => ({
                           value: acc.account_id,
@@ -2573,7 +2638,7 @@ export function AiAnalysisWorkspace({
                       type="button"
                       aria-label="选择会话范围"
                       aria-expanded={sessionPickerOpen}
-                      disabled={running || previewLoading}
+                      disabled={running}
                       onClick={() => setSessionPickerOpen((prev) => !prev)}
                       className={cn(
                         "flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-background px-3.5 text-left text-sm shadow-xs transition-colors hover:border-foreground/25 disabled:cursor-not-allowed disabled:opacity-50",
@@ -2754,7 +2819,7 @@ export function AiAnalysisWorkspace({
                             <button
                               type="button"
                               aria-label={`移除会话 ${label}`}
-                              disabled={running || previewLoading}
+                              disabled={running}
                               onClick={() => handleToggleSessionSelection(sid)}
                               className="cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-50"
                             >
@@ -2765,7 +2830,7 @@ export function AiAnalysisWorkspace({
                       })}
                       <button
                         type="button"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setSelectedSessionIds([]);
                           invalidatePreview();
@@ -2793,7 +2858,7 @@ export function AiAnalysisWorkspace({
                         <button
                           key={opt.id}
                           type="button"
-                          disabled={running || previewLoading}
+                          disabled={running}
                           onClick={() => handleApplyDatePreset(opt.id)}
                           className={cn(
                             "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50",
@@ -2829,7 +2894,7 @@ export function AiAnalysisWorkspace({
                         id="ai-start-date"
                         ariaLabel="起始日期"
                         value={startDate}
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onChange={(next) => {
                           setStartDate(next);
                           invalidatePreview();
@@ -2860,7 +2925,7 @@ export function AiAnalysisWorkspace({
                         id="ai-end-date"
                         ariaLabel="结束日期"
                         value={endDate}
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onChange={(next) => {
                           setEndDate(next);
                           invalidatePreview();
@@ -2913,7 +2978,7 @@ export function AiAnalysisWorkspace({
                             <button
                               key={opt.value}
                               type="button"
-                              disabled={running || previewLoading}
+                              disabled={running}
                               onClick={() => {
                                 setSessionGapSecs(opt.value);
                                 invalidatePreview();
@@ -2938,7 +3003,7 @@ export function AiAnalysisWorkspace({
                             <button
                               key={opt.value}
                               type="button"
-                              disabled={running || previewLoading}
+                              disabled={running}
                               onClick={() => {
                                 setMinTurnsPerWindow(opt.value);
                                 invalidatePreview();
@@ -2962,7 +3027,7 @@ export function AiAnalysisWorkspace({
                         <Switch
                           aria-label="过滤系统提示消息"
                           checked={filterSystemNoise}
-                          disabled={running || previewLoading}
+                          disabled={running}
                           onCheckedChange={(checked) => {
                             setFilterSystemNoise(checked);
                             invalidatePreview();
@@ -2974,7 +3039,7 @@ export function AiAnalysisWorkspace({
                         <Switch
                           aria-label="过滤纯图片表情占位"
                           checked={filterMediaOnly}
-                          disabled={running || previewLoading}
+                          disabled={running}
                           onCheckedChange={(checked) => {
                             setFilterMediaOnly(checked);
                             invalidatePreview();
@@ -2986,7 +3051,7 @@ export function AiAnalysisWorkspace({
                         <Switch
                           aria-label="过滤非聊天会话与广告推送群"
                           checked={filterNonChatSessions}
-                          disabled={running || previewLoading}
+                          disabled={running}
                           onCheckedChange={(checked) => {
                             setFilterNonChatSessions(checked);
                             invalidatePreview();
@@ -3017,7 +3082,7 @@ export function AiAnalysisWorkspace({
                     type="button"
                     role="tab"
                     aria-selected={taskMode === "comprehensive"}
-                    disabled={running || previewLoading}
+                    disabled={running}
                     onClick={() => {
                       setTaskMode("comprehensive");
                       invalidatePreview();
@@ -3036,7 +3101,7 @@ export function AiAnalysisWorkspace({
                     type="button"
                     role="tab"
                     aria-selected={taskMode === "custom"}
-                    disabled={running || previewLoading}
+                    disabled={running}
                     onClick={() => {
                       setTaskMode("custom");
                       invalidatePreview();
@@ -3069,7 +3134,7 @@ export function AiAnalysisWorkspace({
                         variant="ghost"
                         size="sm"
                         className="h-6 px-2 text-[11px]"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setCustomDimensions({ ...DEFAULT_CUSTOM_DIMENSIONS });
                           invalidatePreview();
@@ -3082,7 +3147,7 @@ export function AiAnalysisWorkspace({
                         variant="ghost"
                         size="sm"
                         className="h-6 px-2 text-[11px]"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setCustomDimensions({
                             relationship_summary: false,
@@ -3106,7 +3171,7 @@ export function AiAnalysisWorkspace({
                           key={dim.id}
                           type="button"
                           aria-pressed={active}
-                          disabled={running || previewLoading}
+                          disabled={running}
                           onClick={() => {
                             setCustomDimensions((prev) => ({
                               ...prev,
@@ -3147,7 +3212,7 @@ export function AiAnalysisWorkspace({
                     className="min-h-20 text-xs leading-relaxed"
                     placeholder="例如：双方最终确定的交付时间和分工是什么？留空则仅按上方勾选维度输出..."
                     value={customQuestion}
-                    disabled={running || previewLoading}
+                    disabled={running}
                     onChange={(e) => {
                       setCustomQuestion(e.target.value);
                       invalidatePreview();
@@ -3159,7 +3224,7 @@ export function AiAnalysisWorkspace({
                       <button
                         key={tpl.label}
                         type="button"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setCustomQuestion(tpl.question);
                           invalidatePreview();
@@ -3193,7 +3258,7 @@ export function AiAnalysisWorkspace({
                     type="button"
                     role="tab"
                     aria-selected={privacyMode === "default"}
-                    disabled={running || previewLoading}
+                    disabled={running}
                     onClick={() => {
                       setPrivacyMode("default");
                       invalidatePreview();
@@ -3212,7 +3277,7 @@ export function AiAnalysisWorkspace({
                     type="button"
                     role="tab"
                     aria-selected={privacyMode === "custom"}
-                    disabled={running || previewLoading}
+                    disabled={running}
                     onClick={() => {
                       setPrivacyMode("custom");
                       invalidatePreview();
@@ -3247,7 +3312,7 @@ export function AiAnalysisWorkspace({
                         variant="ghost"
                         size="sm"
                         className="h-6 px-2 text-[11px]"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setRedaction((prev) => ({
                             ...ALL_REDACTION,
@@ -3263,7 +3328,7 @@ export function AiAnalysisWorkspace({
                         variant="ghost"
                         size="sm"
                         className="h-6 px-2 text-[11px]"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setRedaction((prev) => ({
                             ...KEEP_NAMES_URLS_REDACTION,
@@ -3285,7 +3350,7 @@ export function AiAnalysisWorkspace({
                           key={field.key}
                           type="button"
                           aria-pressed={active}
-                          disabled={running || previewLoading}
+                          disabled={running}
                           onClick={() => {
                             setRedaction((prev) => ({
                               ...prev,
@@ -3325,7 +3390,7 @@ export function AiAnalysisWorkspace({
                       className="h-9 text-xs"
                       placeholder="输入敏感词，英文逗号分隔（将统一替换为 [已脱敏]）"
                       value={customKeywordsText}
-                      disabled={running || previewLoading}
+                      disabled={running}
                       onChange={(e) => {
                         setCustomKeywordsText(e.target.value);
                         invalidatePreview();
@@ -3337,7 +3402,7 @@ export function AiAnalysisWorkspace({
                         variant="ghost"
                         size="sm"
                         className="h-9 shrink-0 px-2.5 text-xs text-muted-foreground"
-                        disabled={running || previewLoading}
+                        disabled={running}
                         onClick={() => {
                           setCustomKeywordsText("");
                           invalidatePreview();
@@ -3358,7 +3423,7 @@ export function AiAnalysisWorkspace({
                           <button
                             type="button"
                             aria-label={`移除敏感词 ${kw}`}
-                            disabled={running || previewLoading}
+                            disabled={running}
                             onClick={() => handleRemoveCustomKeyword(kw)}
                             className="cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-50"
                           >
@@ -3373,224 +3438,33 @@ export function AiAnalysisWorkspace({
             )}
           </div>
 
-          {previewError && (
+          {runError && (
             <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                [{previewError.code}] {previewError.message}
-                {previewError.hint ? `（${previewError.hint}）` : ""}
+              <div className="flex-1 space-y-1.5">
+                <div>
+                  [{runError.code}] {runError.message}
+                  {runError.hint ? `（${runError.hint}）` : ""}
+                </div>
+                {runError.code === "AI_ANALYSIS_BUSY" && (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={cancelling}
+                    onClick={() => void handleCancelAnalysis()}
+                  >
+                    <Square className="h-3 w-3" />
+                    <span>{cancelling ? "正在中止..." : "中止当前运行中的分析"}</span>
+                  </Button>
+                )}
               </div>
             </div>
           )}
         </CardContent>
 
-        <CardFooter className="flex-wrap justify-between gap-3 border-t pt-4">
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            {isConfigDirty ? (
-              <>
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>端点或模型有未保存修改，可一键保存并生成预览</span>
-              </>
-            ) : (
-              <>
-                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <span>纯本地完成脱敏与 Token 估算，不会发起网络请求</span>
-              </>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {isConfigDirty ? (
-              <>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={!selectedAccountId || previewLoading || running}
-                  onClick={() => void handlePreparePreview()}
-                >
-                  {previewLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Eye className="h-3.5 w-3.5" />
-                  )}
-                  <span>仅生成预览</span>
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  className="gap-1.5 px-4"
-                  disabled={!selectedAccountId || savingConfig || previewLoading || running}
-                  onClick={() => void handleSaveAndPreview()}
-                >
-                  {savingConfig || previewLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Save className="h-3.5 w-3.5" />
-                  )}
-                  <span>保存并生成预览</span>
-                </Button>
-              </>
-            ) : (
-              <Button
-                type="button"
-                variant={preview ? "outline" : "default"}
-                size="sm"
-                className="gap-1.5 px-4"
-                disabled={!selectedAccountId || previewLoading || running}
-                onClick={() => void handlePreparePreview()}
-              >
-                {previewLoading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : preview ? (
-                  <RefreshCw className="h-3.5 w-3.5" />
-                ) : (
-                  <Eye className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {previewLoading
-                    ? "生成预览中..."
-                    : preview
-                      ? "重新生成预览"
-                      : "生成脱敏预览"}
-                </span>
-              </Button>
-            )}
-          </div>
-        </CardFooter>
-      </Card>
-
-      {/* 3. 发送前强制脱敏预览确认区 */}
-      {preview && (
-        <Card ref={previewCardRef} className="border-primary/35">
-          <CardHeader className="pb-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="flex items-center gap-2 text-base">
-                <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                <span>3. 强制发送前脱敏预览与二次确认</span>
-              </CardTitle>
-              <Badge variant="outline" className="font-mono text-[11px]">
-                hash: {preview.preview_hash.slice(0, 12)}
-              </Badge>
-            </div>
-            <CardDescription>
-              目标端点：{preview.endpoint_summary}（{preview.model}）·{" "}
-              {preview.is_local_endpoint ? "本机回环推理" : "远端 HTTPS 接口"}
-            </CardDescription>
-          </CardHeader>
-
-          <CardContent className="space-y-3">
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">
-              <div className="rounded border bg-background/70 px-2.5 py-1.5">
-                <div className="text-[11px] text-muted-foreground">估算 Token / 字符</div>
-                <div className="font-mono font-semibold">
-                  ~{preview.estimated_tokens.toLocaleString()} / {preview.estimated_chars.toLocaleString()}
-                </div>
-              </div>
-              <div className="rounded border bg-background/70 px-2.5 py-1.5">
-                <div className="text-[11px] text-muted-foreground">纳入窗口</div>
-                <div className="font-mono font-semibold">
-                  {preview.included_windows} / {preview.total_windows} 窗口
-                  {preview.truncated ? "（已按预算截断）" : ""}
-                </div>
-              </div>
-              <div className="rounded border bg-background/70 px-2.5 py-1.5">
-                <div className="text-[11px] text-muted-foreground">源消息清洗</div>
-                <div className="font-mono font-semibold">
-                  {preview.source_message_count} 条 · 滤 {preview.filtered_noise_count} · 合 {preview.merged_burst_count}
-                </div>
-              </div>
-              <div className="rounded border bg-background/70 px-2.5 py-1.5">
-                <div className="text-[11px] text-muted-foreground">隐私脱敏命中</div>
-                <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
-                  {sumRedactionHits(preview.redaction_stats)} 处
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
-              {(preview.filtered_sessions_count ?? 0) > 0 && (
-                <Badge
-                  variant="secondary"
-                  className="border-amber-500/35 bg-amber-500/10 font-sans text-amber-800 dark:text-amber-200 tabular-nums"
-                >
-                  已过滤 {preview.filtered_sessions_count} 个折叠/推送/广告群
-                </Badge>
-              )}
-              {(
-                [
-                  { label: "手机号", count: preview.redaction_stats.phones_redacted },
-                  { label: "邮箱", count: preview.redaction_stats.emails_redacted },
-                  { label: "身份证", count: preview.redaction_stats.id_cards_redacted },
-                  { label: "银行卡", count: preview.redaction_stats.bank_cards_redacted },
-                  { label: "wxid", count: preview.redaction_stats.wxids_redacted },
-                  { label: "URL", count: preview.redaction_stats.urls_redacted },
-                  { label: "昵称匿名", count: preview.redaction_stats.names_anonymized },
-                  { label: "自定义词", count: preview.redaction_stats.custom_keywords_redacted },
-                ] as const
-              ).map((stat) => (
-                <Badge
-                  key={stat.label}
-                  variant={stat.count > 0 ? "secondary" : "outline"}
-                  className={cn(
-                    "tabular-nums",
-                    stat.count > 0
-                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                      : "opacity-55",
-                  )}
-                >
-                  {stat.label} {stat.count}
-                </Badge>
-              ))}
-            </div>
-
-            <div className="space-y-1">
-              <div className="text-xs font-medium text-muted-foreground">
-                以下为将实际提交给模型的完整脱敏对话正文（请仔细审阅）：
-              </div>
-              <pre className="max-h-72 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
-                {preview.redacted_payload}
-              </pre>
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-2.5 rounded-md border bg-background px-3 py-2 text-xs font-medium">
-              <input
-                type="checkbox"
-                checked={previewConfirmed}
-                disabled={running}
-                onChange={(e) => setPreviewConfirmed(e.target.checked)}
-                className="h-4 w-4 accent-primary"
-              />
-              <span>
-                我已审阅上述脱敏后的待发正文与目标端点（{preview.endpoint_summary}），确认发送执行分析。
-              </span>
-            </label>
-
-            {runError && (
-              <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <div className="flex-1 space-y-1.5">
-                  <div>
-                    [{runError.code}] {runError.message}
-                    {runError.hint ? `（${runError.hint}）` : ""}
-                  </div>
-                  {runError.code === "AI_ANALYSIS_BUSY" && (
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="sm"
-                      disabled={cancelling}
-                      onClick={() => void handleCancelAnalysis()}
-                    >
-                      <Square className="h-3 w-3" />
-                      <span>{cancelling ? "正在中止..." : "中止当前运行中的分析"}</span>
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-          </CardContent>
-
-          <CardFooter className="flex-wrap items-center justify-between gap-3 border-t pt-4">
+        <CardFooter className="flex-wrap items-center justify-between gap-3 border-t pt-4">
+          <div className="flex flex-wrap items-center gap-3">
             <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
               <Switch
                 aria-label="分析完成后自动导出 HTML 报告"
@@ -3600,40 +3474,80 @@ export function AiAnalysisWorkspace({
               />
               <span>分析完成后自动导出离线 HTML 报告</span>
             </label>
-            <div className="flex items-center gap-2">
-              {running && (
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  disabled={cancelling}
-                  onClick={() => void handleCancelAnalysis()}
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  <span>{cancelling ? "正在中止..." : "中止分析"}</span>
-                </Button>
-              )}
+            {!enabledDraft && (
+              <span className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>请先在顶部开启「启用 AI 对话分析」</span>
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {running && (
               <Button
                 type="button"
+                variant="destructive"
                 size="sm"
-                disabled={!previewConfirmed || running || previewLoading || !config?.enabled}
-                onClick={() => void handleRunAnalysis()}
+                disabled={cancelling}
+                onClick={() => void handleCancelAnalysis()}
               >
-                {running ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Send className="h-3.5 w-3.5" />
-                )}
-                <span>{running ? "正在分析中..." : "确认发送并开始分析"}</span>
+                <Square className="h-3.5 w-3.5" />
+                <span>{cancelling ? "正在中止..." : "中止分析"}</span>
               </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              className="gap-1.5 px-4"
+              disabled={!selectedAccountId || running || togglingEnabled || savingConfig}
+              onClick={() => void handleStartAnalysis()}
+            >
+              {running ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              <span>{runPhaseLabel}</span>
+            </Button>
+          </div>
+        </CardFooter>
+      </Card>
+
+      {running && (
+        <Card className="border-primary/35 bg-primary/5">
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3.5 text-xs">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
+              <div className="space-y-0.5">
+                <div className="font-medium text-foreground">
+                  {runPhase === "saving"
+                    ? "正在保存模型端点配置..."
+                    : runPhase === "preparing"
+                      ? "正在本地过滤非聊天群并执行隐私脱敏..."
+                      : `正在向 ${modelDraft || "模型端点"} 发起对话分析...`}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  切换至其他页面会在后台继续完成，侧边栏将保持运行提示。
+                </div>
+              </div>
             </div>
-          </CardFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              disabled={cancelling}
+              onClick={() => void handleCancelAnalysis()}
+            >
+              <Square className="h-3 w-3" />
+              <span>{cancelling ? "正在中止..." : "中止分析"}</span>
+            </Button>
+          </CardContent>
         </Card>
       )}
 
-      {/* 4. 分析结果安全 Markdown 渲染与 HTML 报告导出 */}
+      {/* 3. 分析结果安全 Markdown 渲染与 HTML 报告导出 */}
       {result && (
-        <Card className="border-emerald-500/35">
+        <Card ref={resultCardRef} className="border-emerald-500/35">
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle className="flex items-center gap-2 text-base">
@@ -3708,6 +3622,28 @@ export function AiAnalysisWorkspace({
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
+            {lastAnalysisMeta && lastAnalysisMeta.preview_hash === result.preview_hash && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <Badge variant="outline" className="tabular-nums">
+                  纳入 {lastAnalysisMeta.included_windows}/{lastAnalysisMeta.total_windows} 窗口
+                </Badge>
+                {(lastAnalysisMeta.filtered_sessions_count ?? 0) > 0 && (
+                  <Badge
+                    variant="secondary"
+                    className="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 tabular-nums"
+                  >
+                    已过滤 {lastAnalysisMeta.filtered_sessions_count} 个折叠/推送/广告群
+                  </Badge>
+                )}
+                <Badge
+                  variant="secondary"
+                  className="border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums"
+                >
+                  本地脱敏 {sumRedactionHits(lastAnalysisMeta.redaction_stats)} 处
+                </Badge>
+              </div>
+            )}
+
             {htmlExportState.exporting && (
               <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />

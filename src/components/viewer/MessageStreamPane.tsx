@@ -46,6 +46,7 @@ import type {
 import { cn } from "@/lib/utils";
 
 export interface MessageStreamPaneProps {
+  isActive?: boolean;
   accountContext: ViewerAccountContextDto | null;
   session: ViewerSessionDto | null;
   messages: ViewerMessageDto[];
@@ -107,6 +108,7 @@ interface ProgrammaticBottomScrollState {
 }
 
 export function MessageStreamPane({
+  isActive = true,
   accountContext,
   session,
   messages,
@@ -171,6 +173,11 @@ export function MessageStreamPane({
   const programmaticBottomSeqRef = useRef(0);
   const messagesCountRef = useRef(messages.length);
   messagesCountRef.current = messages.length;
+  const savedScrollRef = useRef<{ sessionId: string | null; top: number }>({
+    sessionId: null,
+    top: 0,
+  });
+  const wasActiveRef = useRef(isActive);
 
   const virtualizer = useVirtualizer({
     count: messages.length,
@@ -566,6 +573,48 @@ export function MessageStreamPane({
     startProgrammaticBottomScroll,
   ]);
 
+  useLayoutEffect(() => {
+    const justActivated = !wasActiveRef.current && isActive;
+    wasActiveRef.current = isActive;
+    if (!justActivated) {
+      return;
+    }
+    const currentSessionId = session?.session_id ?? null;
+    if (!currentSessionId || messagesCountRef.current === 0) {
+      return;
+    }
+    const pendingHighlight =
+      highlightedAnchor &&
+      scrolledAnchorNonceRef.current !== highlightedAnchor.nonce;
+    if (pendingHighlight) {
+      return;
+    }
+
+    anchorSuppressLoadOlderUntilRef.current = performance.now() + 250;
+    const saved = savedScrollRef.current;
+    const shouldStayBottom = isNearBottomRef.current && !hasNewer;
+
+    const restore = () => {
+      const el = scrollRef.current;
+      if (!el || el.clientHeight === 0 || activeSessionIdRef.current !== currentSessionId) {
+        return;
+      }
+      virtualizer.measure();
+      if (shouldStayBottom && messagesCountRef.current > 0) {
+        virtualizer.scrollToIndex(messagesCountRef.current - 1, {
+          align: "end",
+          behavior: "instant",
+        });
+      } else if (saved.sessionId === currentSessionId) {
+        el.scrollTop = saved.top;
+      }
+    };
+
+    restore();
+    const rafId = window.requestAnimationFrame(restore);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [hasNewer, highlightedAnchor, isActive, session?.session_id, virtualizer]);
+
   const triggerLoadOlder = useCallback(async () => {
     if (
       !session ||
@@ -634,9 +683,13 @@ export function MessageStreamPane({
 
   const handleScroll = useCallback(() => {
     const scrollEl = scrollRef.current;
-    if (!scrollEl) {
+    if (!scrollEl || !isActive || scrollEl.clientHeight === 0) {
       return;
     }
+    savedScrollRef.current = {
+      sessionId: activeSessionIdRef.current,
+      top: scrollEl.scrollTop,
+    };
 
     const distanceFromBottom =
       scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
@@ -681,6 +734,7 @@ export function MessageStreamPane({
     triggerLoadOlder,
     triggerLoadNewer,
     hasNewer,
+    isActive,
   ]);
 
   const handleScrollToBottom = () => {

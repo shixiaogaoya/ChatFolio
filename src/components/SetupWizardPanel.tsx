@@ -68,6 +68,8 @@ import { cn } from "@/lib/utils";
 
 export interface SetupWizardPanelProps {
   activeAccountId: string | null;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   onAccountActivated: (updatedConfig?: GlobalConfig) => Promise<void> | void;
 }
 
@@ -136,6 +138,8 @@ function formatDiagnosticMessage(err: SetupErrorDto): string {
 
 export function SetupWizardPanel({
   activeAccountId,
+  isActive = true,
+  onBusyChange,
   onAccountActivated,
 }: SetupWizardPanelProps) {
   const desktopHost = isDesktopHost();
@@ -339,6 +343,22 @@ export function SetupWizardPanel({
       setIsDiagnosingRules(false);
     }
   }, []);
+
+  useEffect(() => {
+    void isActive;
+  }, [isActive]);
+
+  useEffect(() => {
+    onBusyChange?.(
+      isAcquiringKey || isScanningMemory || isDecrypting || isImportingPlaintext,
+    );
+  }, [
+    isAcquiringKey,
+    isDecrypting,
+    isImportingPlaintext,
+    isScanningMemory,
+    onBusyChange,
+  ]);
 
   useEffect(() => {
     void loadAccounts(null, initialActiveAccountIdRef.current);

@@ -21,7 +21,14 @@ import {
   UserRound,
 } from "lucide-react";
 import type { ComponentType } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import chatfolioLogo from "@/assets/chatfolio-logo.png";
 import { SetupWizardPanel } from "@/components/SetupWizardPanel";
 import { AiAnalysisWorkspace } from "@/components/ai/AiAnalysisWorkspace";
@@ -131,6 +138,15 @@ const PRIMARY_NAV: NavItem[] = [
   },
 ];
 
+const NAV_BUSY_LABELS: Partial<Record<NavId, string>> = {
+  wizard: "后台处理中...",
+  search: "后台索引中...",
+  stats: "后台统计中...",
+  sync: "后台同步中...",
+  export: "后台导出中...",
+  ai: "后台分析中...",
+};
+
 const SIDEBAR_NAV: NavItem[] = PRIMARY_NAV.filter(
   (item) => item.id !== "wizard" && item.id !== "overview",
 );
@@ -219,9 +235,65 @@ export default function App() {
   const [pendingJumpTarget, setPendingJumpTarget] =
     useState<ChatJumpTarget | null>(null);
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState<number>(0);
-  const [statsMounted, setStatsMounted] = useState<boolean>(false);
-  const [statsBusy, setStatsBusy] = useState<boolean>(false);
+  const [mountedTabs, setMountedTabs] = useState<Partial<Record<NavId, boolean>>>({});
+  const [busyTabs, setBusyTabs] = useState<Partial<Record<NavId, boolean>>>({});
   const nonChatMainRef = useRef<HTMLElement | null>(null);
+  const nonChatScrollMapRef = useRef<Partial<Record<NavId, number>>>({});
+  const activeNavRef = useRef<NavId>(activeNav);
+  activeNavRef.current = activeNav;
+
+  const setTabBusy = useCallback((tab: NavId, busy: boolean) => {
+    setBusyTabs((prev) => {
+      if (Boolean(prev[tab]) === busy) {
+        return prev;
+      }
+      if (!busy) {
+        const next = { ...prev };
+        delete next[tab];
+        return next;
+      }
+      return { ...prev, [tab]: true };
+    });
+  }, []);
+
+  const handleWizardBusyChange = useCallback(
+    (busy: boolean) => setTabBusy("wizard", busy),
+    [setTabBusy],
+  );
+  const handleSearchBusyChange = useCallback(
+    (busy: boolean) => setTabBusy("search", busy),
+    [setTabBusy],
+  );
+  const handleStatsBusyChange = useCallback(
+    (busy: boolean) => setTabBusy("stats", busy),
+    [setTabBusy],
+  );
+  const handleSyncBusyChange = useCallback(
+    (busy: boolean) => setTabBusy("sync", busy),
+    [setTabBusy],
+  );
+  const handleExportBusyChange = useCallback(
+    (busy: boolean) => setTabBusy("export", busy),
+    [setTabBusy],
+  );
+  const handleAiBusyChange = useCallback(
+    (busy: boolean) => setTabBusy("ai", busy),
+    [setTabBusy],
+  );
+
+  const selectNav = useCallback(
+    (nextNav: NavId, markUserPicked = true) => {
+      if (markUserPicked) {
+        userPickedNavRef.current = true;
+      }
+      const prevNav = activeNavRef.current;
+      if (prevNav !== nextNav && prevNav !== "chat" && nonChatMainRef.current) {
+        nonChatScrollMapRef.current[prevNav] = nonChatMainRef.current.scrollTop;
+      }
+      setActiveNav(nextNav);
+    },
+    [],
+  );
   const [updateCheckResult, setUpdateCheckResult] =
     useState<UpdateCheckResultDto | null>(null);
   const [themeDrawerOpen, setThemeDrawerOpen] = useState<boolean>(false);
@@ -269,11 +341,12 @@ export default function App() {
   }, [accountMenuOpen]);
 
   useEffect(() => {
-    if (activeNav === "stats") {
-      setStatsMounted(true);
-    }
+    setMountedTabs((prev) => (prev[activeNav] ? prev : { ...prev, [activeNav]: true }));
+  }, [activeNav]);
+
+  useLayoutEffect(() => {
     if (activeNav !== "chat" && nonChatMainRef.current) {
-      nonChatMainRef.current.scrollTop = 0;
+      nonChatMainRef.current.scrollTop = nonChatScrollMapRef.current[activeNav] ?? 0;
     }
   }, [activeNav]);
 
@@ -294,7 +367,7 @@ export default function App() {
       if (!initialNavResolvedRef.current) {
         initialNavResolvedRef.current = true;
         if (!userPickedNavRef.current) {
-          setActiveNav(config.active_account_id ? "chat" : "wizard");
+          selectNav(config.active_account_id ? "chat" : "wizard", false);
         }
       }
 
@@ -750,20 +823,16 @@ export default function App() {
             {SIDEBAR_NAV.map((item) => {
               const Icon = item.icon;
               const isActive = activeNav === item.id;
-              const showStatsBusy = item.id === "stats" && statsBusy;
-              const navTitle = showStatsBusy
-                ? `${item.label}（后台统计中...）`
-                : item.label;
+              const isBusy = Boolean(busyTabs[item.id]);
+              const busyLabel = NAV_BUSY_LABELS[item.id] ?? "后台运行中...";
+              const navTitle = isBusy ? `${item.label}（${busyLabel}）` : item.label;
               return (
                 <button
                   key={item.id}
                   type="button"
                   title={navTitle}
                   aria-label={navTitle}
-                  onClick={() => {
-                    userPickedNavRef.current = true;
-                    setActiveNav(item.id);
-                  }}
+                  onClick={() => selectNav(item.id)}
                   className={cn(
                     "relative flex w-full cursor-pointer items-center justify-center rounded-lg px-2 py-2.5 text-left text-[15px] transition-colors md:justify-between md:px-3 md:py-2.5",
                     isActive
@@ -775,7 +844,7 @@ export default function App() {
                     <Icon className="h-[18px] w-[18px] shrink-0" />
                     <span className="hidden truncate md:inline">{item.label}</span>
                   </span>
-                  {showStatsBusy && (
+                  {isBusy && (
                     <>
                       <span
                         className="absolute right-2 top-2 h-2 w-2 rounded-full bg-primary animate-pulse md:hidden"
@@ -807,8 +876,7 @@ export default function App() {
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  userPickedNavRef.current = true;
-                  setActiveNav("wizard");
+                  selectNav("wizard");
                   setAccountMenuOpen(false);
                 }}
                 className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent"
@@ -843,8 +911,7 @@ export default function App() {
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  userPickedNavRef.current = true;
-                  setActiveNav("wizard");
+                  selectNav("wizard");
                   setAccountMenuOpen(false);
                 }}
                 className={cn(
@@ -874,8 +941,7 @@ export default function App() {
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  userPickedNavRef.current = true;
-                  setActiveNav("overview");
+                  selectNav("overview");
                   setAccountMenuOpen(false);
                 }}
                 className={cn(
@@ -929,6 +995,12 @@ export default function App() {
                 accountMenuOpen && "-rotate-90",
               )}
             />
+            {busyTabs.wizard && (
+              <Loader2
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-primary"
+                aria-hidden="true"
+              />
+            )}
           </button>
         </div>
       </aside>
@@ -949,10 +1021,7 @@ export default function App() {
               updateCheckResult.available_version && (
                 <button
                   type="button"
-                  onClick={() => {
-                    userPickedNavRef.current = true;
-                    setActiveNav("overview");
-                  }}
+                  onClick={() => selectNav("overview")}
                   className="cursor-pointer"
                   title="前往设置查看更新"
                 >
@@ -999,22 +1068,25 @@ export default function App() {
           </div>
         </header>
 
-        {/* 主内容区（非聊天容器常驻并通过 hidden 切换，保障数据洞察后台统计不被路由切换打断） */}
-        {activeNav === "chat" && (
-          <main className="flex min-w-0 flex-1 overflow-hidden">
+        {/* 主内容区（全部页面首次访问后常驻并通过 hidden 切换，保障各页面状态与后台任务不因切页中断） */}
+        {(mountedTabs.chat || activeNav === "chat") && (
+          <main
+            className={cn(
+              "flex min-w-0 flex-1 overflow-hidden",
+              activeNav !== "chat" && "hidden",
+            )}
+          >
             <ChatViewerWorkspace
               activeAccountId={
                 savedConfig?.active_account_id ??
                 draftConfig?.active_account_id ??
                 null
               }
+              isActive={activeNav === "chat"}
               jumpTarget={pendingJumpTarget}
               onJumpTargetConsumed={() => setPendingJumpTarget(null)}
               refreshNonce={workspaceRefreshNonce}
-              onNavigateToWizard={() => {
-                userPickedNavRef.current = true;
-                setActiveNav("wizard");
-              }}
+              onNavigateToWizard={() => selectNav("wizard")}
             />
           </main>
         )}
@@ -1045,8 +1117,8 @@ export default function App() {
               </div>
             )}
 
-            {activeNav === "overview" && (
-              <div className="space-y-5">
+            {(mountedTabs.overview || activeNav === "overview") && (
+              <div className={cn("space-y-5", activeNav !== "overview" && "hidden")}>
                 {/* 工作区与当前账号 */}
                 <Card>
                   <CardHeader className="pb-3">
@@ -1062,7 +1134,7 @@ export default function App() {
                       <div className="flex shrink-0 items-center gap-2">
                         <Button
                           size="sm"
-                          onClick={() => setActiveNav("wizard")}
+                          onClick={() => selectNav("wizard")}
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                           <span>切换账号</span>
@@ -1354,38 +1426,46 @@ export default function App() {
               </div>
             )}
 
-            {activeNav === "wizard" && (
-              <SetupWizardPanel
-                activeAccountId={
-                  savedConfig?.active_account_id ??
-                  draftConfig?.active_account_id ??
-                  null
-                }
-                onAccountActivated={handleAccountActivated}
-              />
+            {(mountedTabs.wizard || activeNav === "wizard") && (
+              <div className={cn(activeNav !== "wizard" && "hidden")}>
+                <SetupWizardPanel
+                  activeAccountId={
+                    savedConfig?.active_account_id ??
+                    draftConfig?.active_account_id ??
+                    null
+                  }
+                  isActive={activeNav === "wizard"}
+                  onBusyChange={handleWizardBusyChange}
+                  onAccountActivated={handleAccountActivated}
+                />
+              </div>
             )}
 
-            {activeNav === "search" && (
-              <FtsSearchWorkspace
-                key={workspaceRefreshNonce}
-                activeAccountId={
-                  savedConfig?.active_account_id ??
-                  draftConfig?.active_account_id ??
-                  null
-                }
-                onNavigateToWizard={() => setActiveNav("wizard")}
-                onJumpToMessage={(target) => {
-                  const nonce = ++jumpNonceRef.current;
-                  setPendingJumpTarget({
-                    ...target,
-                    nonce,
-                  });
-                  setActiveNav("chat");
-                }}
-              />
+            {(mountedTabs.search || activeNav === "search") && (
+              <div className={cn(activeNav !== "search" && "hidden")}>
+                <FtsSearchWorkspace
+                  activeAccountId={
+                    savedConfig?.active_account_id ??
+                    draftConfig?.active_account_id ??
+                    null
+                  }
+                  refreshNonce={workspaceRefreshNonce}
+                  isActive={activeNav === "search"}
+                  onBusyChange={handleSearchBusyChange}
+                  onNavigateToWizard={() => selectNav("wizard")}
+                  onJumpToMessage={(target) => {
+                    const nonce = ++jumpNonceRef.current;
+                    setPendingJumpTarget({
+                      ...target,
+                      nonce,
+                    });
+                    selectNav("chat");
+                  }}
+                />
+              </div>
             )}
 
-            {(statsMounted || activeNav === "stats") && (
+            {(mountedTabs.stats || activeNav === "stats") && (
               <div className={cn(activeNav !== "stats" && "hidden")}>
                 <ChatStatsWorkspace
                   activeAccountId={
@@ -1395,51 +1475,63 @@ export default function App() {
                   }
                   refreshNonce={workspaceRefreshNonce}
                   isActive={activeNav === "stats"}
-                  onBusyChange={setStatsBusy}
-                  onNavigateToWizard={() => setActiveNav("wizard")}
+                  onBusyChange={handleStatsBusyChange}
+                  onNavigateToWizard={() => selectNav("wizard")}
                 />
               </div>
             )}
 
-            {activeNav === "sync" && (
-              <SyncManagerWorkspace
-                activeAccountId={
-                  savedConfig?.active_account_id ??
-                  draftConfig?.active_account_id ??
-                  null
-                }
-                onNavigateToWizard={() => setActiveNav("wizard")}
-                onNavigateToSearch={() => setActiveNav("search")}
-                onNavigateToChat={() => setActiveNav("chat")}
-                onSyncCompleted={() =>
-                  setWorkspaceRefreshNonce((prev) => prev + 1)
-                }
-              />
+            {(mountedTabs.sync || activeNav === "sync") && (
+              <div className={cn(activeNav !== "sync" && "hidden")}>
+                <SyncManagerWorkspace
+                  activeAccountId={
+                    savedConfig?.active_account_id ??
+                    draftConfig?.active_account_id ??
+                    null
+                  }
+                  isActive={activeNav === "sync"}
+                  onBusyChange={handleSyncBusyChange}
+                  onNavigateToWizard={() => selectNav("wizard")}
+                  onNavigateToSearch={() => selectNav("search")}
+                  onNavigateToChat={() => selectNav("chat")}
+                  onSyncCompleted={() =>
+                    setWorkspaceRefreshNonce((prev) => prev + 1)
+                  }
+                />
+              </div>
             )}
 
-            {activeNav === "export" && (
-              <ExportWorkspace
-                activeAccountId={
-                  savedConfig?.active_account_id ??
-                  draftConfig?.active_account_id ??
-                  null
-                }
-                defaultTheme={activeTheme}
-                refreshNonce={workspaceRefreshNonce}
-                onNavigateToWizard={() => setActiveNav("wizard")}
-              />
+            {(mountedTabs.export || activeNav === "export") && (
+              <div className={cn(activeNav !== "export" && "hidden")}>
+                <ExportWorkspace
+                  activeAccountId={
+                    savedConfig?.active_account_id ??
+                    draftConfig?.active_account_id ??
+                    null
+                  }
+                  defaultTheme={activeTheme}
+                  refreshNonce={workspaceRefreshNonce}
+                  isActive={activeNav === "export"}
+                  onBusyChange={handleExportBusyChange}
+                  onNavigateToWizard={() => selectNav("wizard")}
+                />
+              </div>
             )}
 
-            {activeNav === "ai" && (
-              <AiAnalysisWorkspace
-                activeAccountId={
-                  savedConfig?.active_account_id ??
-                  draftConfig?.active_account_id ??
-                  null
-                }
-                refreshNonce={workspaceRefreshNonce}
-                onNavigateToWizard={() => setActiveNav("wizard")}
-              />
+            {(mountedTabs.ai || activeNav === "ai") && (
+              <div className={cn(activeNav !== "ai" && "hidden")}>
+                <AiAnalysisWorkspace
+                  activeAccountId={
+                    savedConfig?.active_account_id ??
+                    draftConfig?.active_account_id ??
+                    null
+                  }
+                  refreshNonce={workspaceRefreshNonce}
+                  isActive={activeNav === "ai"}
+                  onBusyChange={handleAiBusyChange}
+                  onNavigateToWizard={() => selectNav("wizard")}
+                />
+              </div>
             )}
           </div>
         </main>

@@ -94,6 +94,8 @@ export interface ExportWorkspaceProps {
   activeAccountId: string | null;
   defaultTheme?: ThemePreference;
   refreshNonce?: number;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   onNavigateToWizard: () => void;
 }
 
@@ -444,6 +446,8 @@ export function ExportWorkspace({
   activeAccountId,
   defaultTheme = "system",
   refreshNonce = 0,
+  isActive = true,
+  onBusyChange,
   onNavigateToWizard,
 }: ExportWorkspaceProps) {
   const desktopHost = isDesktopHost();
@@ -518,6 +522,14 @@ export function ExportWorkspace({
   useEffect(() => {
     setExportTheme(defaultTheme);
   }, [defaultTheme]);
+
+  useEffect(() => {
+    onBusyChange?.(isExporting);
+  }, [isExporting, onBusyChange]);
+
+  useEffect(() => {
+    void isActive;
+  }, [isActive]);
 
   useEffect(() => {
     if (!desktopHost) {

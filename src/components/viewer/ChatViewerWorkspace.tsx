@@ -67,6 +67,7 @@ export interface ChatJumpTarget {
 
 export interface ChatViewerWorkspaceProps {
   activeAccountId: string | null;
+  isActive?: boolean;
   onNavigateToWizard: () => void;
   jumpTarget?: ChatJumpTarget | null;
   onJumpTargetConsumed?: () => void;
@@ -128,6 +129,7 @@ const INITIAL_VOICE_STATE: VoicePlaybackState = {
 
 export function ChatViewerWorkspace({
   activeAccountId,
+  isActive = true,
   onNavigateToWizard,
   jumpTarget = null,
   onJumpTargetConsumed,
@@ -1896,6 +1898,7 @@ export function ChatViewerWorkspace({
 
       <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden">
         <SessionListPane
+          isActive={isActive}
           sessions={sessions}
           selectedSessionId={selectedSessionId}
           unreadSessionIds={unreadSessionIds}
@@ -1922,6 +1925,7 @@ export function ChatViewerWorkspace({
         />
 
         <MessageStreamPane
+          isActive={isActive}
           accountContext={accountContext}
           session={selectedSession}
           messages={messages}

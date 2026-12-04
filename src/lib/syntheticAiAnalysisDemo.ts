@@ -444,13 +444,15 @@ export async function runSyntheticAiAnalysis(
   demoRunning = true;
   demoCancelRequested = false;
   try {
-    await new Promise((r) => setTimeout(r, 180));
-    if (demoCancelRequested) {
-      throw {
-        code: "AI_ANALYSIS_CANCELLED",
-        message: "AI 对话分析请求已被用户取消。",
-        hint: "可重新确认后发起。",
-      } satisfies AppError;
+    for (let step = 0; step < 6; step += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+      if (demoCancelRequested) {
+        throw {
+          code: "AI_ANALYSIS_CANCELLED",
+          message: "AI 对话分析请求已被用户取消。",
+          hint: "可重新发起分析。",
+        } satisfies AppError;
+      }
     }
 
     const sessions = listSyntheticExportAccountSessions("wxid_synthetic_demo_01");

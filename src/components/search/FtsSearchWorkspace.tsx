@@ -64,6 +64,9 @@ export interface FtsJumpTargetInput {
 
 export interface FtsSearchWorkspaceProps {
   activeAccountId: string | null;
+  refreshNonce?: number;
+  isActive?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   onNavigateToWizard: () => void;
   onJumpToMessage: (target: FtsJumpTargetInput) => void;
 }
@@ -146,11 +149,15 @@ function formatProgressPhase(phase: string): string {
 
 export function FtsSearchWorkspace({
   activeAccountId,
+  refreshNonce = 0,
+  isActive = true,
+  onBusyChange,
   onNavigateToWizard,
   onJumpToMessage,
 }: FtsSearchWorkspaceProps) {
   const accountSeqRef = useRef(0);
   const searchReqSeqRef = useRef(0);
+  const prevRefreshNonceRef = useRef(refreshNonce);
 
   const [status, setStatus] = useState<FtsStatusDto | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -277,6 +284,25 @@ export function FtsSearchWorkspace({
 
     void loadStatusAndSessions();
   }, [activeAccountId, loadStatusAndSessions]);
+
+  // 仅在同步完成后静默刷新 FTS 状态，保留已有检索关键字与结果
+  useEffect(() => {
+    if (prevRefreshNonceRef.current === refreshNonce) {
+      return;
+    }
+    prevRefreshNonceRef.current = refreshNonce;
+    void loadStatusAndSessions();
+  }, [loadStatusAndSessions, refreshNonce]);
+
+  useEffect(() => {
+    if (!isActive) {
+      setShowIndexMenu(false);
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    onBusyChange?.(isSyncing || Boolean(status?.is_indexing));
+  }, [isSyncing, onBusyChange, status?.is_indexing]);
 
   // 订阅索引构建进度事件
   useEffect(() => {
