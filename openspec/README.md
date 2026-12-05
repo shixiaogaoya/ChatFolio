@@ -18,7 +18,7 @@
 
 ## 小切片变更对照表
 
-> 说明：6-crate Cargo Workspace 与 M0–M4 全部 18 个规划/修复切片均已完成本地门禁验收并归档至 `openspec/specs/`（其中需真实微信 4.x 真机环境或真实 GitHub Actions 打包发布的验收项均在各自归档 `tasks.md` 中如实保留 `[ ]` 留痕）。
+> 说明：6-crate Cargo Workspace 与 M0–M8、V2.1 实时同步及纯净版双轨发布共 31 个切片均已完成本地门禁验收并归档至 `openspec/specs/`（其中需真实微信 4.x 真机环境或真实 GitHub Actions 打包发布的验收项均在各自归档 `tasks.md` 中如实保留 `[ ]` 留痕）。
 
 | 变更切片 | 所属阶段 | 对应能力域 | 中文说明与范围 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -93,10 +93,10 @@ workspace/
 | `key-provider` | 密钥获取与保险库 | `crates/core-key` | 统一 `KeySet` 模型（单主/Per-DB/离线 V2 兜底）、只读内存扫描、手动填 Key、`providers/*/provider.json`（`stdin`/`stdout` JSON）、HMAC 自检与 `vault.dpapi` |
 | `message-db` | 聊天库读取与检索 | `crates/core-db` | 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`，Zstd/XML 解码、`Emoji`（仅本地缓存）/`MergedForward`/只读卡片及独立 `fts.db` 预分词检索 |
 | `media-decode` | 媒体离线解码 | `crates/core-media` | V1 异或与动态 V2（`kvcomm` 或离线 `KeySet` 兜底+样本头校验）、WxAM（`wxgf`）拆包交外部 LGPL `ffmpeg` 与缩略图降级、内嵌 SILK v3 双入口（内存 BLOB/文件）直转 WAV |
-| `exporter` | 离线归档导出 | `crates/core-export` | 单/多选/全账号与时间区间导出：`file://` 按月/JSONP 分片 HTML（哈希去重 `assets/` 与媒体开关）、Markdown 归档、游标 JSON |
-| `updater` | 签名检查与发布 | `src-tauri` | 基于 `tauri-plugin-updater` 的 GitHub Releases 检查、minisign 验签、代理/开关控制，以及 NSIS / Portable ZIP 发布核验 |
-| `analytics` | 离线统计与年报（V2 规划中） | `crates/core-analytics`（规划） | 纯离线消息统计、互动排行、本地分词词云及个人/双人年度报告生成与静态导出 |
-| `ai-analysis` | 对话分析工作台（V2 规划中） | `src-tauri` / `src`（规划） | 基于脱敏语料的对话摘要、话题/待办提取与可选本机 Ollama / BYOK 云端问答（核心层仍严格零联网） |
+| `exporter` | 离线归档导出 | `crates/core-export` | 单/多选/全账号与时间区间导出：`file://` 按月/JSONP 分片 HTML（哈希去重 `assets/`、跨月搜索、时间轴、媒体开关）、Markdown 归档、游标 JSON、Office（CSV/XLSX/DOCX/TXT/联系人）、静态年报及 AI 脱敏语料（JSONL/Prompt） |
+| `updater` | 签名检查与发布 | `src-tauri` | 基于 `tauri-plugin-updater` 的完整版 / 纯净版双轨 `minisign` 验签更新、代理/开关控制，以及 NSIS 原地覆盖与 Portable ZIP 发布核验 |
+| `analytics` | 离线统计与年报 | `crates/core-db` / `src-tauri` / `src` | 纯离线消息统计、群成员发言占比、互动排行、本地分词词云及个人/双人年度报告生成与静态导出 |
+| `ai-analysis` | 对话分析工作台 | `src-tauri` / `src` | 默认关闭；开启后一键串联本地非聊天群过滤、隐私脱敏校验与本机 Ollama / BYOK HTTPS 接口分析，支持安全 Markdown 渲染与离线 HTML 报告导出（核心层仍严格零联网） |
 | `live-sync` | 实时自动同步 | `src-tauri` / `src` | 微信本机账号被动只读监听、防抖单飞、非侵入瞬时切换、延迟 FTS 追平及聊天界面无感增量刷新 |
 
 ## 常用校验与工作流命令

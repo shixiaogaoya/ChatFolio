@@ -812,7 +812,7 @@ export default function App() {
             </span>
           </div>
           <Badge variant="outline" className="hidden font-mono text-[11px] md:inline-flex">
-            v{shellStatus?.app_version ?? "0.1.0"}
+            v{shellStatus?.app_version ?? __APP_VERSION__}
           </Badge>
         </div>
 

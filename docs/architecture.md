@@ -9,15 +9,15 @@
 ```mermaid
 flowchart TD
     UI["src/ 前端界面 (React + TypeScript + Vite + Tailwind + shadcn/ui)"]
-    Host["src-tauri/ 桌面宿主 (Tauri v2、便携隔离、LGPL ffmpeg sidecar、minisign updater)"]
+    Host["src-tauri/ 桌面宿主 (Tauri v2、便携隔离、实时同步、AI 分析工作台、FFmpeg、双轨 updater)"]
     UI -->|"受控 Tauri IPC / 二进制流"| Host
 
     subgraph crates["crates/ Rust 纯离线核心层与 CLI（严格零网络）"]
-        Crypto["core-crypto (SQLCipher 4 并行解密、-wal 合并、HMAC、原子落盘)"]
-        Key["core-key (KeySet、只读扫描、手填、providers/、vault.dpapi)"]
-        Db["core-db (分片库/附属库读取、Zstd/XML 解码、独立 fts.db)"]
-        Media["core-media (V1/V2/4.x 表情解密、WxAM 拆包降级、SILK 转 WAV)"]
-        Export["core-export (file:// 分片 HTML、Markdown、游标 JSON)"]
+        Crypto["core-crypto (SQLCipher 4 并行解密、WAL 快路径、HMAC、原子落盘)"]
+        Key["core-key (KeySet、只读扫描、规则表、providers/、vault.dpapi)"]
+        Db["core-db (分片库/附属库读取、Zstd/XML 解码、fts.db、离线统计与年报)"]
+        Media["core-media (V1/V2/4.x 表情解密、WxAM 动图拆包、SILK 转 WAV)"]
+        Export["core-export (分片 HTML、Markdown、JSON、Office、年报与 AI 脱敏语料)"]
         Cli["cli (chatfolio-cli 探针与自检入口)"]
     end
 
@@ -28,13 +28,13 @@ flowchart TD
 
 | 模块 | 核心职责 | 关键实现与技术边界 | 对应切片 |
 | :--- | :--- | :--- | :--- |
-| `core-crypto` | 数据库解密与完整性校验 | SQLCipher 4 并行增量解密、运行期 `-wal` 帧解密合并、`raw_enc_key` 与 `passphrase` 双模式兼容、首页 HMAC-SHA512 校验、`.tmp` 原子落盘 | [add-db-decrypt](../openspec/changes/archive/2026-11-29-add-db-decrypt/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) |
-| `core-key` | 密钥模型与分级获取 | `KeySet`（单主 / Per-DB / 离线 V2 兜底）、`0x0410` 只读内存扫描（含 4.1.10+/4.2 规则表）、手填、DPAPI `vault.dpapi`、`providers/*/provider.json` 扩展协议 | [add-key-provider](../openspec/changes/archive/2026-11-29-add-key-provider/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md) |
-| `core-db` | 消息分片库读取与检索 | 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`；Zstd/XML 解码、16 种消息类型与合并转发递归；独立 `fts.db`（Rust CJK 单字 + 英数原词预分词写入 SQLite FTS5，游标增量同步） | [add-message-db](../openspec/changes/archive/2026-11-29-add-message-db/proposal.md)、[add-fts-search](../openspec/changes/archive/2026-11-29-add-fts-search/proposal.md) |
-| `core-media` | 离线媒体解码与降级 | V1 异或、动态 V2（`kvcomm` 或离线 `KeySet` 兜底 + 样本魔数头校验）、微信 4.x `AES-128-CBC` 自定义表情、WxAM（`wxgf`）拆包交外部 LGPL `ffmpeg`（不可解返回 `FallbackThumbnail`）、内嵌 SILK v3 双入口直转 24kHz WAV 及缓存统计清理 | [add-media-decode](../openspec/changes/archive/2026-11-29-add-media-decode/proposal.md)、[fix-emoji-cache](../openspec/changes/archive/2026-11-29-fix-emoji-cache/proposal.md) |
-| `core-export` | 多格式离线导出 | 单/多/全账号与时间区间筛选；纯 `file://` 按月 JSONP 分片 HTML（跨账号内容哈希去重 `assets/`、防 XSS 注入与媒体携带开关）、Markdown 归档及带 `next_since` 游标的结构化 JSON | [add-html-export](../openspec/changes/archive/2026-11-29-add-html-export/proposal.md)、[add-data-export](../openspec/changes/archive/2026-11-29-add-data-export/proposal.md) |
-| `cli` | 本地自检与核心探针 | `chatfolio-cli` 提供 `doctor`、`decrypt`、`scan-key`、`inspect-db`、`decode-media` 与 `export` 子命令，用于离线自检与合成样本验证 | M0–M3 各切片 |
-| `src-tauri` | 桌面宿主、sidecar 与更新 | 引导初始化、三栏浏览与增量刷新读写守卫、`Custom > Sidecar > None` LGPL `ffmpeg` 解析、便携模式（`.chatfolio-portable`）路径隔离及默认关闭的 minisign 验签更新器（唯一允许按用户授权外连的模块） | [add-ffmpeg-ci](../openspec/changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md)、[add-auto-updater](../openspec/changes/archive/2026-11-30-add-auto-updater/proposal.md)、[add-release-bundle](../openspec/changes/archive/2026-11-30-add-release-bundle/proposal.md) |
+| `core-crypto` | 数据库解密与完整性校验 | SQLCipher 4 并行增量解密、运行期 `-wal` 帧解密合并与 WAL-only 增量快路径（`.cfpatch` 崩断自愈）、`raw_enc_key` 与 `passphrase` 双模式兼容、首页 HMAC-SHA512 校验、`.tmp` 原子落盘 | [add-db-decrypt](../openspec/changes/archive/2026-11-29-add-db-decrypt/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md)、[add-wal-fastsync](../openspec/changes/archive/2026-12-03-add-wal-fastsync/proposal.md) |
+| `core-key` | 密钥模型与分级获取 | `KeySet`（单主 / Per-DB / 离线 V2 兜底 / 表情密钥）、`0x0410` 只读内存扫描与外置 JSON 规则表、手填、明文 SQLite 直导、DPAPI `vault.dpapi`、`providers/*/provider.json` 扩展协议 | [add-key-provider](../openspec/changes/archive/2026-11-29-add-key-provider/proposal.md)、[fix-v42-key](../openspec/changes/archive/2026-11-29-fix-v42-key/proposal.md)、[add-key-rules](../openspec/changes/archive/2026-12-01-add-key-rules/proposal.md) |
+| `core-db` | 消息分片库读取、检索与统计 | 读取 `contact`/`session`/`message_*`/`media_*`/`head_image`/`hardlink`/`emoticon`；Zstd/XML 解码、16 种消息类型、语音转文字缓存与合并转发递归；独立 `fts.db`（Rust CJK 单字 + 英数原词预分词写入 SQLite FTS5）；纯离线数据洞察统计与多年度报告引擎 | [add-message-db](../openspec/changes/archive/2026-11-29-add-message-db/proposal.md)、[add-fts-search](../openspec/changes/archive/2026-11-29-add-fts-search/proposal.md)、[add-chat-stats](../openspec/changes/archive/2026-12-01-add-chat-stats/proposal.md)、[add-annual-report](../openspec/changes/archive/2026-12-01-add-annual-report/proposal.md) |
+| `core-media` | 离线媒体解码与降级 | V1 异或、动态 V2（`kvcomm` 或离线 `KeySet` 兜底 + 样本魔数头校验）、微信 4.x `AES-128-CBC` 自定义表情、WxAM（`wxgf`）拆包交外部 LGPL `ffmpeg`（支持动图，不可解返回 `FallbackThumbnail`）、内嵌 SILK v3 双入口直转 24kHz WAV（支持倍速/连播/另存）及缓存统计清理 | [add-media-decode](../openspec/changes/archive/2026-11-29-add-media-decode/proposal.md)、[fix-emoji-cache](../openspec/changes/archive/2026-11-29-fix-emoji-cache/proposal.md)、[add-image-emoji](../openspec/changes/archive/2026-12-01-add-image-emoji/proposal.md)、[add-voice-enhance](../openspec/changes/archive/2026-12-01-add-voice-enhance/proposal.md)、[add-video-file](../openspec/changes/archive/2026-12-01-add-video-file/proposal.md) |
+| `core-export` | 多格式离线导出 | 单/多/全账号与时间区间筛选；`file://` 按月 JSONP 分片 HTML（跨账号内容哈希去重 `assets/`、跨月搜索、时间轴、防 XSS 注入与媒体开关）、Markdown 归档、带 `next_since` 游标 JSON、Office（CSV/XLSX/DOCX/TXT/联系人）、静态年报与 AI 脱敏语料（JSONL/Prompt） | [add-html-export](../openspec/changes/archive/2026-11-29-add-html-export/proposal.md)、[add-data-export](../openspec/changes/archive/2026-11-29-add-data-export/proposal.md)、[add-office-export](../openspec/changes/archive/2026-12-01-add-office-export/proposal.md)、[add-html-enhance](../openspec/changes/archive/2026-12-01-add-html-enhance/proposal.md)、[add-ai-corpus](../openspec/changes/archive/2026-12-01-add-ai-corpus/proposal.md) |
+| `cli` | 本地自检与核心探针 | `chatfolio-cli` 提供 `doctor`、`decrypt`、`scan-key`、`inspect-db`、`decode-media` 与 `export` 子命令，用于离线自检与合成样本验证 | M0–M5 各切片 |
+| `src-tauri` | 桌面宿主、实时同步、AI 与双轨更新 | 引导初始化、三栏浏览与实时被动监听增量同步、读写守卫、`Custom > Sidecar > SystemPath > None` LGPL `ffmpeg` 解析、便携模式（`.chatfolio-portable`）隔离、默认关闭的完整版/纯净版双轨 `minisign` 验签更新与 NSIS 原地覆盖，以及默认关闭的可选 AI 分析工作台（`ai-api-key.dpapi`、`models.dev` 离线模型库、本地过滤脱敏校验、安全 Markdown 与离线 HTML 报告导出） | [add-ffmpeg-ci](../openspec/changes/archive/2026-11-30-add-ffmpeg-ci/proposal.md)、[add-auto-updater](../openspec/changes/archive/2026-11-30-add-auto-updater/proposal.md)、[add-release-bundle](../openspec/changes/archive/2026-11-30-add-release-bundle/proposal.md)、[add-ai-analysis](../openspec/changes/archive/2026-12-01-add-ai-analysis/proposal.md)、[add-live-sync](../openspec/changes/archive/2026-12-03-add-live-sync/proposal.md)、[add-lite-bundle](../openspec/changes/archive/2026-12-04-add-lite-bundle/proposal.md) |
 
 ## 密钥获取与验真流程
 
@@ -77,7 +77,9 @@ sequenceDiagram
 
 ```text
 workspace/
-├── config.json                  # 全局配置（工作目录、当前账号、更新与代理偏好等）
+├── config.json                  # 全局配置（工作目录、当前账号、主题、实时同步与更新偏好等）
+├── ai-analysis.json             # （可选）AI 对话分析配置与模型端点（不含明文 API Key）
+├── ai-api-key.dpapi             # （可选）Windows DPAPI 加密保存的 BYOK API Key
 ├── providers/                   # 外部 KeyProvider 扩展目录（安装目录或工作目录下）
 │   └── <provider_id>/
 │       └── provider.json        # 扩展元数据与可执行入口声明
@@ -100,7 +102,7 @@ workspace/
 
 ## 相关文档
 
-- 全部 18 个小切片规划与能力域总索引：[openspec/README.md](../openspec/README.md)
+- 全部 31 个已归档小切片与能力域总索引：[openspec/README.md](../openspec/README.md)
 - 工程红线、Rust 安全规范与代码审查清单：[AGENTS.md](../AGENTS.md)
 - Windows 双形态发布、minisign 密钥与首发脱敏核验指南：[docs/release.md](./release.md)
 - 第三方开源组件与 LGPL FFmpeg 随包分发声明：[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)

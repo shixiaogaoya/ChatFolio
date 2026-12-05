@@ -938,7 +938,7 @@ const DEMO_WORKSPACE_DIR = "C:\\ChatFolio\\workspace";
 const DEMO_CONFIG_PATH = "C:\\ChatFolio\\workspace\\config.json";
 
 const DEMO_SHELL_STATUS: AppShellStatus = {
-  app_version: "0.1.0",
+  app_version: __APP_VERSION__,
   platform: "browser-demo",
   build_flavor: "full",
   default_workspace_dir: DEMO_WORKSPACE_DIR,
