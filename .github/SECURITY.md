@@ -4,7 +4,7 @@
 
 ## 安全与工程边界
 
-本项目通过自动化静态审计脚本（[`scripts/ci/audit_redlines.py`](scripts/ci/audit_redlines.py)）在每次 CI 构建中强制守卫以下边界：
+本项目通过自动化静态审计脚本（[`scripts/ci/audit_redlines.py`](../scripts/ci/audit_redlines.py)）在每次 CI 构建中强制守卫以下边界：
 
 1. **核心层严格零联网**：`crates/core-*`（解密、密钥、数据库、媒体解码、离线导出、本地统计）不包含任何 HTTP/TLS 网络依赖，所有聊天内容核心处理均在本地完成；仅 `src-tauri` 桌面宿主层可在用户显式开启并触发分析后，先经本地非聊天群过滤与隐私脱敏管道（内部仍带脱敏校验）再向本机推理服务（Ollama / LM Studio）或自填 BYOK 云端 HTTPS 接口发送脱敏文本。
 2. **微信原目录严格只读**：绝不写入、锁定或修改 `xwechat_files` 原目录，所有副本、索引与缓存隔离存放在用户指定的工作目录或便携目录内。

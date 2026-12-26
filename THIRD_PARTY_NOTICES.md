@@ -1,6 +1,6 @@
 # 第三方开源组件与随包分发声明（THIRD_PARTY_NOTICES）
 
-本文件汇总 **ChatFolio（语册）** 自身许可证及随源码编入或随 Windows 正式安装包/便携版分发的第三方组件许可与源码获取说明。另可参阅 [LICENSE](./LICENSE) 与 [NOTICE.md](./NOTICE.md)。
+本文件汇总 **ChatFolio（语册）** 自身许可证及随源码编入或随 Windows 正式安装包/便携版分发的第三方组件许可与源码获取说明。另可参阅 [LICENSE](./LICENSE) 与 [NOTICE.md](./docs/NOTICE.md)。
 
 ---
 
@@ -10,7 +10,7 @@
 - **版权声明**：
   - `Copyright (c) 2026 ChatFolio Contributors`
 - **对应源码**：从 [GitHub Releases](https://github.com/shixiaogaoya/ChatFolio/releases) 打开与你下载的二进制相同版本的发行页，获取该版本的 **Source code**。
-- **项目沿革**：见 [NOTICE.md](./NOTICE.md)。
+- **项目沿革**：见 [NOTICE.md](./docs/NOTICE.md)。
 
 ---
 

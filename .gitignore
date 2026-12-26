@@ -46,6 +46,7 @@ providers/*/
 Thumbs.db
 *.log
 .playwright-mcp/
+.agents/
 output/
 __pycache__/
 *.py[cod]

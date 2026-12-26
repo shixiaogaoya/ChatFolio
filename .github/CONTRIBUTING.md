@@ -25,7 +25,7 @@ flowchart LR
 
 - **目录命名规则**：严格遵循 `<init|add|fix|refactor>-<1~2词>`（全小写 kebab-case，例如 `add-db-decrypt`、`init-tauri-shell`、`fix-wxam-header`）。
 - **文档语言**：除 OpenSpec 校验器必需的英文结构关键字外，所有规格标题、正文与表格统一使用精简中文。
-- 完整切片索引与当前进度见 [openspec/README.md](./openspec/README.md)。
+- 完整切片索引与当前进度见 [openspec/README.md](../openspec/README.md)。
 
 ## 五条不可妥协红线（摘要）
 
@@ -35,7 +35,7 @@ flowchart LR
 4. **严禁真隐私与大二进制入库**：禁止提交真实 `wxid`、密钥、`kvcomm` 文件、真实 `.db`/`.dat`/`.silk` 或大二进制。
 5. **FFmpeg 注入边界**：裁剪版 LGPL `ffmpeg` 仅在 CI 构建期下载校验后随包分发，不得提交进源码树。
 
-完整规范与 Rust FFI / `unsafe` 边界要求见 [AGENTS.md](./AGENTS.md)。
+完整规范与 Rust FFI / `unsafe` 边界要求见 [AGENTS.md](../AGENTS.md)。
 
 ## 测试样本与文件门禁规则
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ## 提交前本地检查清单
 
-以下检查与 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 对齐，建议在提交 PR 前全部通过：
+以下检查与 [`.github/workflows/ci.yml`](./workflows/ci.yml) 对齐，建议在提交 PR 前全部通过：
 
 ```powershell
 # 前端类型检查与构建
@@ -66,7 +66,7 @@ npx --yes @fission-ai/openspec validate --all --strict --no-interactive
 
 ## 代码审查与提交约定
 
-- **代码审查标准**：仅关注实质缺陷（`P0` / `P1`，如正确性 Bug、数据损坏风险、安全与隐私越界、OpenSpec `MUST` 条款缺失与跨模块契约回归），格式为 `[P0|P1] 路径:行号 — 根因与影响 + 最小修复建议`。详见 [AGENTS.md](./AGENTS.md#review-guidelinescode-review-规则)。
+- **代码审查标准**：仅关注实质缺陷（`P0` / `P1`，如正确性 Bug、数据损坏风险、安全与隐私越界、OpenSpec `MUST` 条款缺失与跨模块契约回归），格式为 `[P0|P1] 路径:行号 — 根因与影响 + 最小修复建议`。详见 [AGENTS.md](../AGENTS.md#review-guidelinescode-review-规则)。
 - **提交信息风格**：推荐使用 Conventional Commits 搭配简短中文说明，例如：
   - `feat(tauri-shell): 初始化 Tauri v2 桌面壳层、React 前端与 config.json 持久化`
   - `docs(openspec): 归档 init-ci 切片`

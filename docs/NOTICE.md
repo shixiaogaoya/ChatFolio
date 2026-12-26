@@ -8,7 +8,7 @@ Copyright (c) 2026 ChatFolio Contributors
 > License, v. 2.0. If a copy of the MPL was not distributed with this
 > file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-完整许可文本见 [LICENSE](LICENSE)。第三方代码、资源与随包组件适用各自的许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+完整许可文本见 [LICENSE](../LICENSE)。第三方代码、资源与随包组件适用各自的许可，详见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
 
 ## 项目沿革
 

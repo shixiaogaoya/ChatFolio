@@ -194,8 +194,8 @@ npm run tauri dev
 
 - [架构与技术说明](docs/architecture.md) · Rust 核心 crates 分层、工作目录布局与外部 `KeyProvider` 协议
 - [OpenSpec 规范索引](openspec/README.md) · 能力域规格与 31 个已归档小切片（M0–M8、V2.1 实时同步与纯净版双轨发布）的验收留痕
-- [参与贡献](CONTRIBUTING.md) · 开发环境、合成测试样本规范与提交前本地门禁
-- [安全政策](SECURITY.md) · 工程红线与漏洞私密报告渠道
+- [参与贡献](.github/CONTRIBUTING.md) · 开发环境、合成测试样本规范与提交前本地门禁
+- [安全政策](.github/SECURITY.md) · 工程红线与漏洞私密报告渠道
 - [发布指南](docs/release.md) · minisign 密钥、CI 双段打包与首发脱敏核验
 - [第三方组件声明](THIRD_PARTY_NOTICES.md) · SILK v3 SDK 与随包 LGPL FFmpeg 合规说明
 
@@ -221,4 +221,4 @@ ChatFolio 自有代码采用 [Mozilla Public License 2.0（MPL-2.0）](LICENSE)�
 
 ### 项目沿革与致谢
 
-旧版 [MemoTrace](https://github.com/shixiaogaoya/MemoTrace) 源自 [WeChatMsg（留痕）](https://github.com/LC044/WeChatMsg)。ChatFolio 延续这一项目方向，以 Tauri v2、Rust 和 React 重新实现面向微信 PC 4.x 的本地聊天归档工具。感谢原作者 SiYuan、各代项目的贡献者，以及公开分享微信存储和媒体格式研究资料的社区成员。更多说明见 [NOTICE.md](NOTICE.md)。
+旧版 [MemoTrace](https://github.com/shixiaogaoya/MemoTrace) 源自 [WeChatMsg（留痕）](https://github.com/LC044/WeChatMsg)。ChatFolio 延续这一项目方向，以 Tauri v2、Rust 和 React 重新实现面向微信 PC 4.x 的本地聊天归档工具。感谢原作者 SiYuan、各代项目的贡献者，以及公开分享微信存储和媒体格式研究资料的社区成员。更多说明见 [NOTICE.md](docs/NOTICE.md)。
