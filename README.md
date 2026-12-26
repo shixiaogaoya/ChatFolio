@@ -1,3 +1,6 @@
+> [!TIP]
+> **防失联提示**：由于外部环境与不可抗力影响（比如「大手子」）等原因，本仓库和 Releases 随时可能会寄，无法保证一直在线。有需要的朋友建议及时把 **[最新安装包 / 便携版](https://github.com/shixiaogaoya/ChatFolio/releases/latest)** 和**源码**保存到本地，顺手 Fork 或本地 clone 留份备份以防万一。
+
 <p align="center">
   <img src="src-tauri/icons/128x128.png" width="96" height="96" alt="ChatFolio（语册）应用图标">
 </p>
